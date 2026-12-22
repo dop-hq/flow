@@ -35,6 +35,19 @@ class BacklogError(RuntimeError):
     pass
 
 
+_TAKE_OVER = re.compile(r"--take-over (\w+)")
+"""The revision Backlog.md names when it guards an existing assignment against `-a`."""
+
+
+def _takeover_note(note: str | None, holders: list[str], owner: str) -> str | None:
+    """`note`, followed by the holders `owner` takes the task over from."""
+    previous = [h for h in holders if h != owner]
+    if not previous:
+        return note
+    line = f"{owner} took the task over from {', '.join(previous)}."
+    return f"{note}\n{line}" if note else line
+
+
 def default_backlog_command(args: Sequence[str], cwd: Path) -> str:
     # backlog.md honours BACKLOG_CWD over the working directory; pin it to *this* board so an
     # inherited value (e.g. a shell profile pointing at another project) can't redirect writes.
@@ -251,8 +264,14 @@ def parse_task_file(
     )
 
 
-def _id_key(task_id: str) -> str:
-    return re.sub(r"^0+(?=\d)", "", re.sub(r"^task-", "", task_id.strip(), flags=re.IGNORECASE))
+def _task_prefix(board_dir: Path) -> str:
+    """The `task_prefix` of the board's `config.yml`, else `task`."""
+    try:
+        config = yaml.safe_load((board_dir / "config.yml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return "task"
+    prefix = config.get("task_prefix") if isinstance(config, dict) else None
+    return str(prefix) if prefix else "task"
 
 
 def find_backlog_dir(root: Path) -> Path:
@@ -336,6 +355,7 @@ class BacklogMdProvider:
     ) -> None:
         self.root = root.resolve()
         self.board_dir = find_backlog_dir(self.root)
+        self.task_prefix = _task_prefix(self.board_dir)
         self.command: BacklogCommand = command or default_backlog_command
         self.user_status_map: dict[str, StatusEntry] = dict(status_map or {})
         self.status_map = write_status_map(status_map)
@@ -355,13 +375,32 @@ class BacklogMdProvider:
 
     # -------------------------------------------------------------- reads
 
+    def _id_key(self, task_id: str) -> str:
+        """An ID without the board's prefix and leading zeros, so `TASK-0007`, `task-7` and `7` match."""
+        number = re.sub(rf"^{re.escape(self.task_prefix)}-", "", task_id.strip(), flags=re.IGNORECASE)
+        return re.sub(r"^0+(?=\d)", "", number)
+
     def _task_files_in(self, directory: Path) -> list[Path]:
         if not directory.is_dir():
             return []
-        return sorted(p for p in directory.glob("*.md") if re.match(r"^task-\d", p.name, re.IGNORECASE))
+        return sorted(p for p in directory.glob("*.md") if re.match(rf"^{re.escape(self.task_prefix)}-\d", p.name, re.IGNORECASE))
 
     def _task_files(self) -> list[Path]:
         return self._task_files_in(self.board_dir / "tasks")
+
+    def _find_completed(self, key: str) -> Task | None:
+        """The task in `completed/` whose file name carries `key`. Only that file is read: the folder
+        holds every finished task of the board."""
+        for path in self._task_files_in(self.board_dir / "completed"):
+            if self._id_key(path.stem.split(" ")[0]) != key:
+                continue
+            try:
+                return parse_task_file(
+                    path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
+                )
+            except (ValueError, TypeError, yaml.YAMLError):
+                return None
+        return None
 
     def _load_archived(self) -> dict[str, Task]:
         if self._archived is None:
@@ -375,7 +414,7 @@ class BacklogMdProvider:
                     continue
                 task.meta["file"] = str(path)
                 task.meta["archived"] = True
-                archived[_id_key(task.id)] = task
+                archived[self._id_key(task.id)] = task
             self._archived = archived
         return self._archived
 
@@ -398,7 +437,7 @@ class BacklogMdProvider:
                     tasks[key] = task
                 continue
             task.meta["file"] = str(path)
-            tasks[_id_key(task.id)] = task
+            tasks[self._id_key(task.id)] = task
         self._tasks = tasks
 
     def list_tasks(self, query: dict[str, Any] | None = None) -> list[Task]:
@@ -415,10 +454,13 @@ class BacklogMdProvider:
         return out
 
     def get_task(self, task_id: str) -> Task:
-        key = _id_key(task_id)
+        key = self._id_key(task_id)
         task = self._tasks.get(key)
         if task is not None:
             return task
+        completed = self._find_completed(key)
+        if completed is not None:
+            return completed
         archived = self._load_archived().get(key)
         if archived is not None:
             return archived
@@ -427,8 +469,16 @@ class BacklogMdProvider:
     # -------------------------------------------------------------- writes (backlog CLI)
 
     def _edit(self, task_id: str, *args: str) -> str:
-        out = self.command(["task", "edit", task_id, *args], self.root)
-        self._written.add(_id_key(task_id))
+        call = ["task", "edit", task_id, *args]
+        try:
+            out = self.command(call, self.root)
+        except BacklogError as exc:
+            # a task that has an assignee takes `-a` only with the revision the refusal names
+            guard = _TAKE_OVER.search(str(exc))
+            if guard is None or "-a" not in args:
+                raise
+            out = self.command([*call, "--take-over", guard.group(1)], self.root)
+        self._written.add(self._id_key(task_id))
         return out
 
     def claim(self, task_id: str, owner: str) -> bool:
@@ -436,7 +486,10 @@ class BacklogMdProvider:
         if task.status != "ready":
             return False
         assignee = owner if owner.startswith("@") else f"@{owner}"
-        self._edit(task.id, "-s", self.status_map["in_progress"], "-a", assignee)
+        args = ["-s", self.status_map["in_progress"], "-a", assignee]
+        if note := _takeover_note(None, task.meta.get("assignees") or [], assignee):
+            args += ["--append-notes", note]
+        self._edit(task.id, *args)
         task.status = "in_progress"
         task.meta["status_raw"] = self.status_map["in_progress"]
         task.meta["assignees"] = [assignee]
@@ -467,6 +520,7 @@ class BacklogMdProvider:
         if owner:
             assignee = owner if owner.startswith("@") else f"@{owner}"
             args += ["-a", assignee]
+            note = _takeover_note(note, task.meta.get("assignees") or [], assignee)
         if note:
             args += ["--append-notes", note]
         self._edit(task.id, *args)
@@ -548,7 +602,7 @@ class BacklogMdProvider:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(updated, encoding="utf-8")
         tmp.replace(path)
-        self._written.add(_id_key(task_id))
+        self._written.add(self._id_key(task_id))
 
     def check_criteria(self, task_id: str, ac: list[int], dod: list[int]) -> None:
         task = self.get_task(task_id)
@@ -588,12 +642,12 @@ class BacklogMdProvider:
         if spec.dependencies:
             args += ["--depends-on", ",".join(str(dep) for dep in spec.dependencies)]
         out = self.command(args, self.root)
-        m = re.search(r"\b(TASK-\d+(?:\.\d+)*)\b", out, re.IGNORECASE)
+        m = re.search(rf"\b({re.escape(self.task_prefix)}-\d+(?:\.\d+)*)\b", out, re.IGNORECASE)
         if not m:
             raise BacklogError(f"backlog task create printed no task ID: {out.strip()[:200]}")
         self.sync()
         created = self.get_task(m.group(1))
-        self._written.add(_id_key(created.id))
+        self._written.add(self._id_key(created.id))
         return CreatedTask(task=created)
 
     # -------------------------------------------------------------- version control

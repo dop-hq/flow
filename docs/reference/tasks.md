@@ -15,6 +15,7 @@ A yaml task lists its acceptance criteria under `criteria:` and its definition-o
 A task without `dod:` reads `meta.definition_of_done` as its definition of done.
 Saving the file writes each item as a mapping.
 `backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file.
+Its task files and IDs carry the board's `task_prefix` (`config.yml`, default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
 
 ## Provider options
 
@@ -103,7 +104,7 @@ An admitted task starts only when its start rules pass:
 - every task in its `dependencies` is `done`;
 - with `tasks.conflict_rule: hard-paths` (the default), its `paths` overlap no running task's paths.
 
-When a dependency ID is absent from the active board list, dopflow looks it up through `TaskProvider.get_task` (`backlog-md` falls back to `.backlog/archive/tasks/` while keeping `list_tasks` on `.backlog/tasks/`):
+When a dependency ID is absent from the active board list, dopflow looks it up through `TaskProvider.get_task` (`backlog-md` falls back to `.backlog/completed/` and `.backlog/archive/tasks/` while keeping `list_tasks` on `.backlog/tasks/`):
 
 - if found with status `done`, it counts as met and dopflow logs an `INFO` message (naming archived tasks);
 - if found with any other status, it blocks the task as usual;
@@ -167,6 +168,7 @@ flowchart LR
 
 - `start`: a fresh run the intake admitted, before the first node.
   Default `to: in_progress` with the lane as owner.
+  backlog-md takes over an assignment the task already has and names the previous holder in the task's notes.
 - `success`: the run ends ok without landing.
   Default `to: in_review`, after checking met criteria.
 - `landed`: the run ends ok and its `scheduler.land` flow merged the lane, after checking met criteria, provided every acceptance criterion and definition-of-done item is satisfied ([Criteria](#criteria)).
