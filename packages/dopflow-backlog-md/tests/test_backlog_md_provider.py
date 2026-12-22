@@ -305,6 +305,19 @@ def test_provider_reads_and_creates_tasks_under_the_boards_task_prefix(tmp_path:
     assert provider.create_task(TaskSpec(title="new", status="ready")).task.id == "FLOW-0008"
 
 
+def test_get_task_finds_a_completed_task_while_list_tasks_stays_active(tmp_path: Path) -> None:
+    _board(tmp_path, {"TASK-2": ("Ready", [])})
+    completed = tmp_path / ".backlog" / "completed"
+    completed.mkdir()
+    (completed / "task-0001.02 - t.md").write_text(
+        "---\nid: TASK-0001.02\ntitle: t\nstatus: Done\n---\n", encoding="utf-8"
+    )
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+    task = provider.get_task("task-1.02")
+    assert (task.id, task.status) == ("TASK-0001.02", "done")
+    assert [t.id for t in provider.list_tasks()] == ["TASK-2"]
+
+
 def test_backlog_command_pins_board_over_inherited_backlog_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

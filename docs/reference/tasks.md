@@ -104,7 +104,7 @@ An admitted task starts only when its start rules pass:
 - every task in its `dependencies` is `done`;
 - with `tasks.conflict_rule: hard-paths` (the default), its `paths` overlap no running task's paths.
 
-When a dependency ID is absent from the active board list, dopflow looks it up through `TaskProvider.get_task` (`backlog-md` falls back to `.backlog/archive/tasks/` while keeping `list_tasks` on `.backlog/tasks/`):
+When a dependency ID is absent from the active board list, dopflow looks it up through `TaskProvider.get_task` (`backlog-md` falls back to `.backlog/completed/` and `.backlog/archive/tasks/` while keeping `list_tasks` on `.backlog/tasks/`):
 
 - if found with status `done`, it counts as met and dopflow logs an `INFO` message (naming archived tasks);
 - if found with any other status, it blocks the task as usual;
