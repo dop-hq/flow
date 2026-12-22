@@ -11,7 +11,7 @@ entry: wave
 tasks:
   provider: backlog-md
   options:
-    board: ../home  # the sibling folder that holds the Backlog.md board
+    board: ../home/flow  # the sibling folder that holds the Backlog.md board
     commit: wave
   blocked_label: blocked
   # start (In Progress, lane as owner) and success (In Review) keep their defaults: a run that ends

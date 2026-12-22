@@ -148,7 +148,7 @@ def test_dopflow_yaml_sets_note_and_plan_shows_it(tmp_path: Path) -> None:
             (checkout / entry.name).symlink_to(entry)
     workflow = checkout / "dopflow.yaml"
     workflow.write_text((REPO / "dopflow.yaml").read_text(encoding="utf-8"), encoding="utf-8")
-    board = tmp_path / "home" / ".backlog"
+    board = tmp_path / "home" / "flow" / ".backlog"
     (board / "tasks").mkdir(parents=True)
     (board / "config.yml").write_text('project_name: "board"\n', encoding="utf-8")
 
