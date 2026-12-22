@@ -73,6 +73,7 @@ class EngineHost:
         accept_changes: bool
         lock_counts: dict[str, int]
         _locks: dict[str, asyncio.Semaphore]
+        _land_locks: dict[tuple[Path | None, str], asyncio.Lock]
         _board_lock: threading.Lock
         _wave_by_run: dict[str, WaveInfo]
         _unit_by_run: dict[str, tuple[str, list[str]]]
@@ -231,6 +232,8 @@ class EngineHost:
         def _acquire_land_branch(self, branch: str, base_ref: str) -> Workspace: ...
 
         def _land_tip(self, run: LiveRun) -> str | None: ...
+
+        def _land_lock(self, ws: Workspace) -> asyncio.Lock: ...
 
         def _notify_round_started(self, journal: EventJournal, units: list[str]) -> None: ...
 

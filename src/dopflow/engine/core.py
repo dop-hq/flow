@@ -235,6 +235,8 @@ class StepEngine(
         self.lock_counts: dict[str, int] = dict(raw_locks)
         # named semaphores of `lock:`, shared by every lane this engine runs
         self._locks: dict[str, asyncio.Semaphore] = {}
+        # per-target-branch locks serialising concurrent unit `scheduler.land` runs in a wave
+        self._land_locks: dict[tuple[Path | None, str], asyncio.Lock] = {}
         # engine-wide lock serialising live board writes across parallel lanes
         self._board_lock: threading.Lock = threading.Lock()
         # the wave of each wave run and unit run this engine runs, by run id
@@ -645,10 +647,14 @@ class StepEngine(
             try:
                 for flow_name in flows:
                     if flow_name == land:
-                        tip = self._land_tip(run)  # what the land flow rebases and merges
-                    await self._run_flow(run, flow_name=flow_name)
-                    # the land flow ran to its end: its merge node merged the lane
-                    landed = flow_name == land
+                        held_land: Any = self._land_lock(run.ws) if unit is not None else contextlib.nullcontext()
+                        async with held_land:
+                            tip = self._land_tip(run)  # what the land flow rebases and merges
+                            await self._run_flow(run, flow_name=flow_name)
+                        # the land flow ran to its end: its merge node merged the lane
+                        landed = True
+                    else:
+                        await self._run_flow(run, flow_name=flow_name)
             except _FlowFailure as exc:
                 ok = False
                 error = str(exc)

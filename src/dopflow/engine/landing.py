@@ -3,6 +3,7 @@ residual findings note, the run summary note, and the lane's release."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,17 @@ class LandingMixin(EngineHost):
     def _head_of(self, ws: Workspace) -> str | None:
         head = getattr(self.workspace, "head", None)
         return head(ws) if head is not None else None
+
+    def _land_lock(self, ws: Workspace) -> asyncio.Lock:
+        """Per-target-branch lock serializing concurrent unit `scheduler.land` runs onto the same
+        wave/base branch."""
+        base_dir = ws.base_dir.resolve() if ws.base_dir is not None else None
+        key = (base_dir, ws.base_name or self.base_ref)
+        lock = self._land_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._land_locks[key] = lock
+        return lock
 
     def _land_tip(self, run: LiveRun) -> str | None:
         """The lane's head when the land flow first started, kept in the run directory so a run

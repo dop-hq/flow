@@ -59,9 +59,10 @@ A unit run:
 - has its own journal, with `wave_run` naming the wave run, and walks the pool's flow, an experiment arm's `flow` replacing it ([policy.md](policy.md#experiments)), then the `scheduler.land` flow;
   a unit of several tasks walks them once per pass, and the pool's `split` module may join its tasks into packages first ([workflow.md](workflow.md#packages));
 - reads the outputs of the wave steps that ended before its pool under their keys, as `{{prep.note}}` or in `when:`, and its `run_started` journals them as `wave_outputs`;
-- runs on the unit lane `lane-<unit-id>` (`lane-<task-id>` for a unit of one task), where `base.*` names the wave lane: `{{base.dir}}` is the wave lane's worktree and `{{base.ref}}` its branch, so a land flow's `base-write` node and `lock: base` act on the wave lane and units land on it one at a time;
-  the units of a pool are cut from the same wave-lane head, so a land flow that fast-forwards rebases onto `{{base.ref}}` first under the same lock, as `examples/build.yaml`'s `merge` does, or every unit after the first fails to land;
-- lands on the wave lane through `scheduler.land` even with `--no-land`, which skips only the wave's own landing on its base.
+- runs on the unit lane `lane-<unit-id>` (`lane-<task-id>` for a unit of one task), where `base.*` names the wave lane: `{{base.dir}}` is the wave lane's worktree and `{{base.ref}}` its branch, so a land flow's `base-write` node and `lock: base` act on the wave lane;
+  the units of a pool are cut from the same wave-lane head, so a land flow that fast-forwards rebases onto `{{base.ref}}` first, as `examples/build.yaml`'s `merge` does, or every unit after the first fails to land;
+- lands on the wave lane through `scheduler.land` even with `--no-land`, which skips only the wave's own landing on its base;
+  unit runs targeting the same wave branch serialize their `scheduler.land` flow so at most one unit runs `scheduler.land` against that target branch at a time while other units keep running their pool flow in parallel, and the lock is released on every exit path (success, failure, park or cancellation).
 
 A unit run that fails, runs out of attempts or parks its task leaves its siblings running.
 Its unit does not land, and its lane stays with its commits.
@@ -167,7 +168,8 @@ flows:
 ```
 
 `{{base.dir}}`, `{{base.ref}}` and `{{lane.branch}}` are described in [workflow.md](workflow.md#placeholders).
-Only the merge holds `lock: base`; gate and review need no lock, so lanes land optimistically.
+In scheduler mode, only the merge holds `lock: base`; gate and review need no lock, so lanes land optimistically.
+In a wave, unit landings onto a shared target branch serialize the entire `scheduler.land` flow per target branch so one unit finishes rebasing, gating and merging before the next enters `scheduler.land`, while other units continue their pool flow in parallel.
 
 ### Integration branch and wave pull request
 
