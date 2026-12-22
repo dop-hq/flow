@@ -167,6 +167,7 @@ flowchart LR
 
 - `start`: a fresh run the intake admitted, before the first node.
   Default `to: in_progress` with the lane as owner.
+  backlog-md takes over an assignment the task already has and names the previous holder in the task's notes.
 - `success`: the run ends ok without landing.
   Default `to: in_review`, after checking met criteria.
 - `landed`: the run ends ok and its `scheduler.land` flow merged the lane, after checking met criteria, provided every acceptance criterion and definition-of-done item is satisfied ([Criteria](#criteria)).
