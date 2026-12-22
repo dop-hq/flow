@@ -195,6 +195,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- `backlog-md` finds finished tasks in `.backlog/completed/`, where Backlog.md 2.0 keeps them, so a dependency on one resolves as done instead of as missing.
+
 - `backlog-md` reads and creates tasks under the board's `task_prefix` (`config.yml`, default `task`). A board with another prefix needs no configuration in the workflow.
 
 - The `backlog-md` adapter starts a task that already has an assignee: Backlog.md 2.0 guards an assignment, and the adapter confirms the take-over and names the previous holder in the task's notes.

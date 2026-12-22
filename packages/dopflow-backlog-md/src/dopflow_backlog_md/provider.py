@@ -388,6 +388,20 @@ class BacklogMdProvider:
     def _task_files(self) -> list[Path]:
         return self._task_files_in(self.board_dir / "tasks")
 
+    def _find_completed(self, key: str) -> Task | None:
+        """The task in `completed/` whose file name carries `key`. Only that file is read: the folder
+        holds every finished task of the board."""
+        for path in self._task_files_in(self.board_dir / "completed"):
+            if self._id_key(path.stem.split(" ")[0]) != key:
+                continue
+            try:
+                return parse_task_file(
+                    path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
+                )
+            except (ValueError, TypeError, yaml.YAMLError):
+                return None
+        return None
+
     def _load_archived(self) -> dict[str, Task]:
         if self._archived is None:
             archived: dict[str, Task] = {}
@@ -444,6 +458,9 @@ class BacklogMdProvider:
         task = self._tasks.get(key)
         if task is not None:
             return task
+        completed = self._find_completed(key)
+        if completed is not None:
+            return completed
         archived = self._load_archived().get(key)
         if archived is not None:
             return archived
