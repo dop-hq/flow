@@ -15,6 +15,7 @@ A yaml task lists its acceptance criteria under `criteria:` and its definition-o
 A task without `dod:` reads `meta.definition_of_done` as its definition of done.
 Saving the file writes each item as a mapping.
 `backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file.
+Its task files and IDs carry the board's `task_prefix` (`config.yml`, default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
 
 ## Provider options
 
