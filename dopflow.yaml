@@ -1,6 +1,6 @@
 # dopflow developing itself: `dop run dopflow.yaml` runs the Ready tasks as one wave run on a wave
 # lane, lands the integrated wave on the integration branch wave/<wave id> and opens a pull request
-# from it onto main; `--only TASK-N` runs a one-task wave. Nothing lands on the local main.
+# from it onto main; `--only <task-id>` runs a one-task wave. Nothing lands on the local main.
 # Pull requests are only landed for the GitHub login in `$DOP_TRUSTED_AUTHOR`; unset, none is trusted.
 # A task labelled `pr:<nr>` lands an existing pull request instead of building one (see
 # docs/recipes/pr-landing.md); `examples/recipes/pr_land.py collect` queues pull requests as such tasks.
@@ -11,7 +11,7 @@ entry: wave
 tasks:
   provider: backlog-md
   options:
-    board: ../home/flow  # the sibling folder that holds the Backlog.md board
+    board: ../home/flow  # the board in the maintainers' private repo; set your own path
     commit: wave
   blocked_label: blocked
   # start (In Progress, lane as owner) and success (In Review) keep their defaults: a run that ends

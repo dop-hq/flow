@@ -5,7 +5,7 @@ A benchmark runs the same tasks under two workflow variants, A and B, and scores
 ## Setup
 
 - **Use the same tasks at the same base commit.**
-  - Run each variant from a clean lane: `dop run <variant>.yaml --only TASK-N --no-land`. Run both variants of a task from the same main commit.
+  - Run each variant from a clean lane: `dop run <variant>.yaml --only <task-id> --no-land`. Run both variants of a task from the same main commit.
   - Landing would move main between the two variants.
   - A task that one variant already finished must go back to Ready before the other variant runs it. That reset is a board edit, so ask the user first.
 - **Change one thing per variant pair.** Two changes at once make the result impossible to attribute.
