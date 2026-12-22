@@ -11,8 +11,9 @@ import dataclasses
 import inspect
 import json
 import sys
+import types
 from pathlib import Path
-from typing import Any, ForwardRef, Generic, Protocol
+from typing import Any, ForwardRef, Generic, Protocol, Union, get_args, get_origin
 
 from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
@@ -31,6 +32,14 @@ def _format_annotation(ann: Any) -> str:
         return ann.__forward_arg__
     if ann is None or ann is type(None):
         return "None"
+    if ann is Ellipsis:
+        return "..."
+    # Python versions spell a union differently (`typing.Union[a, b]` or `a | b`): write one form
+    origin, args = get_origin(ann), get_args(ann)
+    if origin is Union or origin is types.UnionType:
+        return " | ".join(_format_annotation(arg) for arg in args)
+    if origin in (list, dict, set, frozenset, tuple) and args:
+        return f"{origin.__name__}[{', '.join(_format_annotation(arg) for arg in args)}]"
     if isinstance(ann, type):
         return ann.__qualname__ if ann.__module__ == "builtins" else f"{ann.__module__}.{ann.__qualname__}"
     return str(ann)

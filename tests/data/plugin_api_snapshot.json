@@ -1580,7 +1580,7 @@
         "dependencies": {
           "default_factory": "list",
           "required": false,
-          "type": "list[typing.Union[typing.Annotated[int, Strict(strict=True), FieldInfo(annotation=NoneType, required=True, metadata=[Ge(ge=0)])], typing.Annotated[str, Strict(strict=True)]]]"
+          "type": "list[typing.Annotated[int, Strict(strict=True), FieldInfo(annotation=NoneType, required=True, metadata=[Ge(ge=0)])] | typing.Annotated[str, Strict(strict=True)]]"
         },
         "description": {
           "default": "''",
