@@ -685,3 +685,199 @@ def test_quoted_redirect_in_dop_output_is_no_write_while_real_redirect_still_cou
     found = collect.scan_logs(run_dir, {"review": "read-only"}, {"build/review": "review"})
     assert found["writes_outside_lane"] == []
     assert found["writes_by_read_only_nodes"] == []
+
+
+def test_agent_message_uses_last_commit_message_including_resolve_reword(tmp_path: Path) -> None:
+    collect = _load_collector()
+    repo = _init_repo(tmp_path)
+    run_id = "20261222-1146-1232"
+    unit = "TASK-0277"
+    initial_msg = "Initial commit message\n\nBefore resolve reword.\n"
+    resolved_msg = "Resolved commit message\n\nAfter resolve reword.\n"
+
+    _commit_file(
+        repo,
+        "feature.py",
+        "x = 1\n",
+        f"{resolved_msg}\nDopflow: {unit} | {run_id} | Works-on: every machine",
+        "2026-12-22T12:13:05Z",
+    )
+
+    run_dir = tmp_path / "runs" / run_id
+    (run_dir / "logs").mkdir(parents=True)
+    for node_dir, msg, mtime in (
+        (f"build_commit-message-{unit}-1", initial_msg, 1000),
+        (f"resolve_lane-commit-message-{unit}-1", resolved_msg, 2000),
+    ):
+        out_dir = run_dir / "outputs" / node_dir
+        out_dir.mkdir(parents=True)
+        out_file = out_dir / "commit.message.json"
+        out_file.write_text(json.dumps(msg), encoding="utf-8")
+        os.utime(out_file, (mtime, mtime))
+
+    evs = [
+        {
+            "ts": "2026-12-22T11:46:00.000000Z",
+            "event": "run_started",
+            "run_id": run_id,
+            "workflow": "dopflow-dev",
+            "entry": "build",
+            "only_task": unit,
+            "resumed": False,
+        },
+        {
+            "ts": "2026-12-22T12:03:53.000000Z",
+            "event": "node_completed",
+            "node_id": "build/commit-message",
+            "task_id": unit,
+            "duration_ms": 1000,
+            "cost_usd": 0.05,
+            "outputs": {"commit.message": initial_msg},
+        },
+        {
+            "ts": "2026-12-22T12:13:02.000000Z",
+            "event": "node_completed",
+            "node_id": "resolve/lane-commit-message",
+            "task_id": unit,
+            "duration_ms": 1000,
+            "cost_usd": 0.05,
+            "outputs": {"commit.message": resolved_msg},
+        },
+        {
+            "ts": "2026-12-22T12:13:10.000000Z",
+            "event": "run_completed",
+            "run_id": run_id,
+            "ok": True,
+        },
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8"
+    )
+
+    assert collect.agent_message(run_dir) == resolved_msg
+    collected = collect.collect_run(run_dir, repo, {})
+    commit = collected["tasks"][0]["commit"]
+    assert commit["message_amended"] is False
+
+
+def test_agent_message_prefers_journal_order_over_filename_order(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = tmp_path / "runs" / "20261222-1200-aaaa"
+    (run_dir / "logs").mkdir(parents=True)
+    # Earlier node name sorts after later node name alphabetically
+    evs = [
+        {
+            "ts": "2026-12-22T12:01:00.000000Z",
+            "event": "node_completed",
+            "node_id": "z-early/commit-message",
+            "task_id": "TASK-0314",
+            "outputs": {"commit.message": "Early message\n"},
+        },
+        {
+            "ts": "2026-12-22T12:02:00.000000Z",
+            "event": "node_completed",
+            "node_id": "a-late/lane-commit-message",
+            "task_id": "TASK-0314",
+            "outputs": {"commit.message": "Late message\n"},
+        },
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8"
+    )
+    assert collect.agent_message(run_dir, unit="TASK-0314") == "Late message\n"
+
+
+def test_candidate_fixes_excludes_commits_from_unrelated_branch(tmp_path: Path) -> None:
+    collect = _load_collector()
+    repo = _init_repo(tmp_path)
+
+    # Create wave branch where the unit commit lands
+    _git(repo, "checkout", "-b", "wave/20261222-1043-7943")
+    unit_sha = _commit_file(
+        repo,
+        "feature.py",
+        "x = 1\n",
+        "Implement feature\n\nDopflow: TASK-0277 | 20261222-1146-1232 | Approved",
+        "2026-12-22T12:13:00Z",
+    )
+    follow_up_sha = _commit_file(
+        repo,
+        "follow_up.py",
+        "y = 2\n",
+        "Follow-up tweak on wave branch",
+        "2026-12-22T12:20:00Z",
+    )
+
+    # Switch HEAD to an unrelated branch with its own commit inside the follow-up window
+    _git(repo, "checkout", "main")
+    _git(repo, "checkout", "-b", "feat/route-after-account")
+    unrelated_sha = _commit_file(
+        repo,
+        "unrelated.py",
+        "z = 3\n",
+        "Add route after: branches",
+        "2026-12-22T12:15:00Z",
+    )
+
+    found = collect.run_commit(
+        repo,
+        "TASK-0277",
+        "2026-12-22T11:46:00Z",
+        "2026-12-22T12:14:00Z",
+        run_id="20261222-1146-1232",
+    )
+    assert found is not None
+    assert found["sha"] == unit_sha[:12]
+    assert found["landed"] is False
+    candidate_shas = [c["sha"] for c in found["followed_by"]["candidate_fixes"]]
+    assert not any(unrelated_sha.startswith(s) for s in candidate_shas)
+    assert any(follow_up_sha.startswith(s) for s in candidate_shas)
+
+    # Direct call to commits_until_done when HEAD is on an unrelated branch must not leak HEAD commits
+    direct = collect.commits_until_done(repo, unit_sha, "TASK-0277")
+    assert direct == {"done_commit": None, "candidate_fixes": []}
+
+
+def test_run_commit_ignores_detached_head_line_when_picking_follow_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collect = _load_collector()
+    repo = _init_repo(tmp_path)
+
+    _git(repo, "checkout", "-b", "wave/20261222-1043-7943")
+    unit_sha = _commit_file(
+        repo,
+        "feature.py",
+        "x = 1\n",
+        "Implement feature\n\nDopflow: TASK-0277 | 20261222-1146-1232 | Approved",
+        "2026-12-22T12:13:00Z",
+    )
+    follow_up_sha = _commit_file(
+        repo,
+        "follow_up.py",
+        "y = 2\n",
+        "Follow-up tweak on wave branch",
+        "2026-12-22T12:20:00Z",
+    )
+    _git(repo, "checkout", "main")
+
+    # Simulate git branch --contains reporting a detached HEAD line before the real branch
+    real_sh = collect.sh
+
+    def fake_sh(*cmd: str, cwd: Path) -> str:
+        if cmd[:3] == ("git", "branch", "--contains"):
+            return f"(HEAD detached at {unit_sha[:7]})\nwave/20261222-1043-7943\n"
+        return real_sh(*cmd, cwd=cwd)
+
+    monkeypatch.setattr(collect, "sh", fake_sh)
+    found = collect.run_commit(
+        repo,
+        "TASK-0277",
+        "2026-12-22T11:46:00Z",
+        "2026-12-22T12:14:00Z",
+        run_id="20261222-1146-1232",
+    )
+    assert found is not None
+    assert found["landed"] is False
+    candidate_shas = [c["sha"] for c in found["followed_by"]["candidate_fixes"]]
+    assert any(follow_up_sha.startswith(s) for s in candidate_shas)

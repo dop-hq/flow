@@ -134,21 +134,31 @@ def run_commit(
             files += 1
             added += int(parts[0]) if parts[0].isdigit() else 0
             deleted += int(parts[1]) if parts[1].isdigit() else 0
-    on_main = sh("git", "branch", "--contains", sha, "--format=%(refname:short)", cwd=repo).split()
+    on_main = [b.strip() for b in sh("git", "branch", "--contains", sha, "--format=%(refname:short)", cwd=repo).splitlines() if b.strip()]
+    real_branches = [b for b in on_main if not b.startswith("(")]
+    follow_ref = "HEAD" if landed else ("main" if "main" in real_branches else (real_branches[0] if real_branches else None))
     return {
         "sha": sha[:12], "subject": subject, "author_date": a, "committer_date": c,
         "landed": landed, "rebased_or_amended": a != c, "added": added, "deleted": deleted, "files": files, "branches": on_main,
         "body": sh("git", "log", "-1", "--format=%B", sha, cwd=repo),
         "trailers": sh("git", "log", "-1", "--format=%(trailers:only)", sha, cwd=repo).strip(),
-        "followed_by": commits_until_done(repo, sha, unit),
+        "followed_by": commits_until_done(repo, sha, unit, ref=follow_ref),
     }
 
 
-def commits_until_done(repo: Path, sha: str, unit: str) -> dict[str, Any]:
-    """Commits on the first-parent line after the run's commit, up to the board commit that closes the
-    unit (subject `chore(board): <unit> Done…`, this repo's convention). Non-board commits in between are
-    candidate operator fixes; read each one before counting it."""
-    out = sh("git", "log", "--reverse", "--first-parent", "--format=%h%x00%s", f"{sha}..HEAD", cwd=repo)
+def commits_until_done(repo: Path, sha: str, unit: str, ref: str | None = "HEAD") -> dict[str, Any]:
+    """Commits on the first-parent line of `ref` after the run's commit, up to the board commit that
+    closes the unit (subject `chore(board): <unit> Done…`, this repo's convention). Non-board commits
+    in between are candidate operator fixes; read each one before counting it. Returns empty when
+    `ref` is missing or does not contain `sha`, so commits on unrelated branches are excluded."""
+    if ref is None:
+        return {"done_commit": None, "candidate_fixes": []}
+    is_anc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", sha, ref], cwd=repo, capture_output=True, check=False
+    ).returncode == 0
+    if not is_anc:
+        return {"done_commit": None, "candidate_fixes": []}
+    out = sh("git", "log", "--reverse", "--first-parent", "--format=%h%x00%s", f"{sha}..{ref}", cwd=repo)
     between = []
     for line in out.splitlines():
         h, subject = line.split("\0", 1)
@@ -373,10 +383,34 @@ def bash_write_targets(cmd: str, inside: tuple[str, ...] = INSIDE) -> list[str]:
     return [t for t in targets if t.startswith("/") and is_outside(t, inside)]
 
 
-def agent_message(run_dir: Path) -> str | None:
-    for f in sorted(run_dir.glob("outputs/*/commit.message.json")):
+def agent_message(run_dir: Path, unit: str | None = None, evs: list[dict[str, Any]] | None = None) -> str | None:
+    """The last `commit.message` output produced by the run (for `unit` when given).
+
+    Reads `node_completed` events in journal order first, so a later flow such as
+    `resolve/lane-commit-message` overrides an earlier `build/commit-message` or
+    `pr-land/commit-message`. Falls back to `outputs/*/commit.message.json` ordered
+    by modification time when the journal carries no `commit.message` output.
+    """
+    if evs is None and (run_dir / "events.jsonl").exists():
+        evs = events(run_dir)
+    for e in reversed(evs or []):
+        if e.get("event") != "node_completed":
+            continue
+        if unit is not None and e.get("task_id") != unit:
+            continue
+        outputs = e.get("outputs") or {}
+        if "commit.message" in outputs:
+            val = outputs["commit.message"]
+            if isinstance(val, str):
+                return val
+            if isinstance(val, dict) and isinstance(val.get("value"), str):
+                return val["value"]
+    files = sorted(run_dir.glob("outputs/*/commit.message.json"), key=lambda f: (f.stat().st_mtime_ns, f.name))
+    for f in reversed(files):
         d = json.loads(f.read_text())
-        return d if isinstance(d, str) else d.get("value") if isinstance(d, dict) else None
+        val = d if isinstance(d, str) else d.get("value") if isinstance(d, dict) else None
+        if isinstance(val, str):
+            return val
     return None
 
 
@@ -471,7 +505,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
                         for f in e.get("open_findings") or []
                     ]
         commit = run_commit(repo, unit, start_ts, end_ts, run_id=run_dir.name)
-        msg = agent_message(run_dir)
+        msg = agent_message(run_dir, unit=unit, evs=evs)
         if commit and msg is not None:
             commit["message_amended"] = _norm(msg, unit) != _norm(commit["body"], unit)
             commit["message_has_body"] = len(_norm(msg, unit)) > 1
