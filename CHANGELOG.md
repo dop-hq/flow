@@ -195,8 +195,13 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
-- `backlog-md` finds finished tasks in `.backlog/completed/`, where Backlog.md 2.0 keeps them, so a dependency on one resolves as done instead of as missing.
+- `backlog-md` finds finished tasks in `.backlog/completed/`, where Backlog.md 2.0 moves them when they are archived or cleaned up, so a dependency on one resolves by its status instead of as missing.
+  A task written during a run and moved there before the board commit enters that commit.
 
-- `backlog-md` reads and creates tasks under the board's `task_prefix` (`config.yml`, default `task`). A board with another prefix needs no configuration in the workflow.
+- A task whose dependency cannot be read, such as one with a broken file in `.backlog/completed/`, waits with the error as its reason.
 
-- The `backlog-md` adapter starts a task that already has an assignee: Backlog.md 2.0 guards an assignment, and the adapter confirms the take-over and names the previous holder in the task's notes.
+- `backlog-md` reads and creates tasks under the board's `task_prefix` (`backlog.config.yml` or `config.yml`, default `task`).
+  A board with another prefix needs no configuration in the workflow, and a board config that cannot be read is an error.
+
+- `backlog-md` starts a task that already has an assignee: it confirms the take-over Backlog.md 2.0 asks for and names the previous holder in the task's notes.
+  A task that was reassigned or moved on the board since dopflow read it stays with its new holder, and the start fails.

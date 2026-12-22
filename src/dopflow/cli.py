@@ -1094,6 +1094,9 @@ def plan(
             except KeyError as exc:
                 err_console.print(f"[red]task not found:[/red] {escape(str(exc))}")
                 raise typer.Exit(code=1) from exc
+            except Exception as exc:
+                err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}")
+                raise typer.Exit(code=1) from exc
             reason = rules.intake(selected)
             if reason is not None:
                 skipped = [(selected, reason)]

@@ -169,6 +169,8 @@ class BuiltinRules:
                                 dep,
                             )
                         continue
+                    except Exception as exc:  # noqa: BLE001 - whether the dependency is met is unknown
+                        return f"dependency {dep} cannot be read: {exc}"
                     if other.status == "done":
                         if other.meta.get("archived"):
                             log.info(

@@ -1,4 +1,4 @@
-"""Backlog.md TaskProvider: reads `.backlog/tasks/*.md` directly, writes through the `backlog` CLI."""
+"""Backlog.md TaskProvider: reads the board's task files directly, writes through the `backlog` CLI."""
 
 from __future__ import annotations
 
@@ -35,13 +35,27 @@ class BacklogError(RuntimeError):
     pass
 
 
+class AssignmentChangedError(BacklogError):
+    """The board assigned or moved a task since dopflow read it, so dopflow leaves it alone."""
+
+
+_UNREADABLE = (OSError, ValueError, TypeError, yaml.YAMLError)
+"""What reading and parsing a board file raises."""
+
+
 _TAKE_OVER = re.compile(r"--take-over (\w+)")
 """The revision Backlog.md names when it guards an existing assignment against `-a`."""
 
 
+def _holders(task: Task) -> set[str]:
+    """The assignees of `task` without the leading `@`, which a board file may leave out."""
+    return {str(h).removeprefix("@") for h in task.meta.get("assignees") or []}
+
+
 def _takeover_note(note: str | None, holders: list[str], owner: str) -> str | None:
-    """`note`, followed by the holders `owner` takes the task over from."""
-    previous = [h for h in holders if h != owner]
+    """`note` plus a line naming the holders `owner` takes the task over from; `note` unchanged when
+    nobody else holds it."""
+    previous = [h for h in holders if h.removeprefix("@") != owner.removeprefix("@")]
     if not previous:
         return note
     line = f"{owner} took the task over from {', '.join(previous)}."
@@ -264,14 +278,23 @@ def parse_task_file(
     )
 
 
-def _task_prefix(board_dir: Path) -> str:
-    """The `task_prefix` of the board's `config.yml`, else `task`."""
-    try:
-        config = yaml.safe_load((board_dir / "config.yml").read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+def _task_prefix(root: Path, board_dir: Path) -> str:
+    """The `task_prefix` of the board's config, else `task`. A `backlog.config.yml` in `root` wins over
+    the `config.yml` in `board_dir`, as in the `backlog` CLI.
+
+    Raises:
+        BacklogError: the config cannot be read, so the board's tasks cannot be told from other files.
+    """
+    path = next((p for p in (root / "backlog.config.yml", board_dir / "config.yml") if p.is_file()), None)
+    if path is None:
         return "task"
-    prefix = config.get("task_prefix") if isinstance(config, dict) else None
-    return str(prefix) if prefix else "task"
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(config, dict):
+            raise TypeError("the config is not a mapping")
+    except _UNREADABLE as exc:
+        raise BacklogError(f"cannot read the board config {path}: {exc}") from exc
+    return str(config.get("task_prefix") or "task")
 
 
 def find_backlog_dir(root: Path) -> Path:
@@ -355,7 +378,7 @@ class BacklogMdProvider:
     ) -> None:
         self.root = root.resolve()
         self.board_dir = find_backlog_dir(self.root)
-        self.task_prefix = _task_prefix(self.board_dir)
+        self.task_prefix = _task_prefix(self.root, self.board_dir)
         self.command: BacklogCommand = command or default_backlog_command
         self.user_status_map: dict[str, StatusEntry] = dict(status_map or {})
         self.status_map = write_status_map(status_map)
@@ -367,7 +390,8 @@ class BacklogMdProvider:
             # the setting is off: the provider no longer declares the capability, so the engine never asks
             self.capabilities.discard("can_check_criteria")
         self.commit = commit
-        self._written: set[str] = set()
+        self._written: dict[str, str | None] = {}
+        """Task key -> the task's file at its first write since the last commit."""
         self.problems: list[tuple[Path, str]] = []
         self._tasks: dict[str, Task] = {}
         self._archived: dict[str, Task] | None = None
@@ -376,30 +400,40 @@ class BacklogMdProvider:
     # -------------------------------------------------------------- reads
 
     def _id_key(self, task_id: str) -> str:
-        """An ID without the board's prefix and leading zeros, so `TASK-0007`, `task-7` and `7` match."""
+        """An ID without the board's prefix and leading zeros: with the prefix `task`, `TASK-0007`,
+        `task-7` and `7` match."""
         number = re.sub(rf"^{re.escape(self.task_prefix)}-", "", task_id.strip(), flags=re.IGNORECASE)
         return re.sub(r"^0+(?=\d)", "", number)
 
     def _task_files_in(self, directory: Path) -> list[Path]:
         if not directory.is_dir():
             return []
-        return sorted(p for p in directory.glob("*.md") if re.match(rf"^{re.escape(self.task_prefix)}-\d", p.name, re.IGNORECASE))
+        name = re.compile(rf"{re.escape(self.task_prefix)}-\d", re.IGNORECASE)
+        return sorted(p for p in directory.glob("*.md") if name.match(p.name))
+
+    def _read_task(self, path: Path) -> Task:
+        """The task in `path`, with the path in `meta["file"]`."""
+        task = parse_task_file(path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules)
+        task.meta["file"] = str(path)
+        return task
 
     def _task_files(self) -> list[Path]:
         return self._task_files_in(self.board_dir / "tasks")
 
     def _find_completed(self, key: str) -> Task | None:
         """The task in `completed/` whose file name carries `key`. Only that file is read: the folder
-        holds every finished task of the board."""
+        holds every finished task of the board.
+
+        Raises:
+            BacklogError: the file does not read as a task.
+        """
         for path in self._task_files_in(self.board_dir / "completed"):
             if self._id_key(path.stem.split(" ")[0]) != key:
                 continue
             try:
-                return parse_task_file(
-                    path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
-                )
-            except (ValueError, TypeError, yaml.YAMLError):
-                return None
+                return self._read_task(path)
+            except _UNREADABLE as exc:
+                raise BacklogError(f"cannot read {path}: {exc}") from exc
         return None
 
     def _load_archived(self) -> dict[str, Task]:
@@ -407,12 +441,9 @@ class BacklogMdProvider:
             archived: dict[str, Task] = {}
             for path in self._task_files_in(self.board_dir / "archive" / "tasks"):
                 try:
-                    task = parse_task_file(
-                        path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
-                    )
+                    task = self._read_task(path)
                 except (ValueError, TypeError, yaml.YAMLError):
                     continue
-                task.meta["file"] = str(path)
                 task.meta["archived"] = True
                 archived[self._id_key(task.id)] = task
             self._archived = archived
@@ -427,16 +458,13 @@ class BacklogMdProvider:
         self.problems = []
         for path in self._task_files():
             try:
-                task = parse_task_file(
-                    path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
-                )
+                task = self._read_task(path)
             except (ValueError, TypeError, yaml.YAMLError) as exc:
                 self.problems.append((path, str(exc)))
                 if str(path) in known:
                     key, task = known[str(path)]
                     tasks[key] = task
                 continue
-            task.meta["file"] = str(path)
             tasks[self._id_key(task.id)] = task
         self._tasks = tasks
 
@@ -468,17 +496,37 @@ class BacklogMdProvider:
 
     # -------------------------------------------------------------- writes (backlog CLI)
 
+    def _mark_written(self, task: Task) -> None:
+        self._written.setdefault(self._id_key(task.id), task.meta.get("file"))
+
+    def _check_unchanged(self, task: Task, refusal: BacklogError) -> None:
+        """Raise `AssignmentChangedError` when the board holds other assignees or another status for
+        `task` than dopflow last read: someone else took the task on in the meantime."""
+        try:
+            board = self._read_task(Path(str(task.meta["file"])))
+        except _UNREADABLE as exc:
+            raise BacklogError(f"cannot read {task.id} again before taking it over: {exc}") from refusal
+        if _holders(board) != _holders(task) or board.status != task.status:
+            holders = ", ".join(board.meta["assignees"]) or "nobody"
+            raise AssignmentChangedError(
+                f"{task.id} changed on the board since dopflow read it: "
+                f"it is {board.meta['status_raw']!r} and assigned to {holders}"
+            ) from refusal
+
     def _edit(self, task_id: str, *args: str) -> str:
+        """Run `backlog task edit`. Backlog.md 2.0 refuses `-a` on a task that has an assignee and names
+        a revision; the call repeats with it while the task is as dopflow last read it."""
+        task = self.get_task(task_id)
         call = ["task", "edit", task_id, *args]
         try:
             out = self.command(call, self.root)
         except BacklogError as exc:
-            # a task that has an assignee takes `-a` only with the revision the refusal names
             guard = _TAKE_OVER.search(str(exc))
             if guard is None or "-a" not in args:
                 raise
+            self._check_unchanged(task, exc)
             out = self.command([*call, "--take-over", guard.group(1)], self.root)
-        self._written.add(self._id_key(task_id))
+        self._mark_written(task)
         return out
 
     def claim(self, task_id: str, owner: str) -> bool:
@@ -489,7 +537,10 @@ class BacklogMdProvider:
         args = ["-s", self.status_map["in_progress"], "-a", assignee]
         if note := _takeover_note(None, task.meta.get("assignees") or [], assignee):
             args += ["--append-notes", note]
-        self._edit(task.id, *args)
+        try:
+            self._edit(task.id, *args)
+        except AssignmentChangedError:
+            return False
         task.status = "in_progress"
         task.meta["status_raw"] = self.status_map["in_progress"]
         task.meta["assignees"] = [assignee]
@@ -602,7 +653,7 @@ class BacklogMdProvider:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(updated, encoding="utf-8")
         tmp.replace(path)
-        self._written.add(self._id_key(task_id))
+        self._mark_written(task)
 
     def check_criteria(self, task_id: str, ac: list[int], dod: list[int]) -> None:
         task = self.get_task(task_id)
@@ -647,7 +698,7 @@ class BacklogMdProvider:
             raise BacklogError(f"backlog task create printed no task ID: {out.strip()[:200]}")
         self.sync()
         created = self.get_task(m.group(1))
-        self._written.add(self._id_key(created.id))
+        self._mark_written(created)
         return CreatedTask(task=created)
 
     # -------------------------------------------------------------- version control
@@ -657,7 +708,8 @@ class BacklogMdProvider:
 
         With `commit: wave`, unit runs of a wave (`scope="unit"`) leave their writes uncommitted
         for the wave run to commit once when it ends. Only written task files enter the commit,
-        whatever else is changed or staged in the board's repo. With `commit: true`, tasks of units
+        whatever else is changed or staged in the board's repo; a task whose file moved since, such as
+        into `completed/`, enters it with both paths. With `commit: true`, tasks of units
         that still run enter it as they stand. A failed commit raises `BacklogError` and keeps the
         tasks for the next one."""
         if not self.commit or not self._written:
@@ -665,7 +717,13 @@ class BacklogMdProvider:
         if self.commit == "wave" and scope == "unit":
             return
         tasks = [self.get_task(key) for key in sorted(self._written)]
+        if not all(Path(str(t.meta["file"])).is_file() for t in tasks):
+            self.sync()
+            tasks = [self.get_task(key) for key in sorted(self._written)]
         files = [str(t.meta["file"]) for t in tasks]
+        moved = [f for f in self._written.values() if f and f not in files]
+        # git refuses a path it neither tracks nor finds, such as a new task's file that moved on
+        files += [f for f in moved if self._git("ls-files", "--", f)]
         if self._git("status", "--porcelain", "--", *files):
             named = ", ".join(f"{t.id} {t.status}" for t in tasks[:_NAMED_TASKS])
             rest = f" and {len(tasks) - _NAMED_TASKS} more" if len(tasks) > _NAMED_TASKS else ""
