@@ -593,3 +593,36 @@ def test_status_map_list_makes_in_review_count_as_done() -> None:
     assert status("Done") == "done"
     assert status("In Review") == "done"
     assert status("To Do") == "todo"
+
+
+def test_a_guarded_assignment_is_taken_over_and_the_previous_holder_noted(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tmp_path / ".backlog" / "config.yml").write_text("project: demo\n", encoding="utf-8")
+    (tasks_dir / "task-1 - a.md").write_text(
+        "---\nid: TASK-1\ntitle: a\nstatus: Ready\nassignee:\n  - '@lane-old'\n---\n", encoding="utf-8"
+    )
+    calls: list[list[str]] = []
+
+    def guarded(args: Sequence[str], cwd: Path) -> str:
+        calls.append(list(args))
+        if "--take-over" not in args:
+            raise BacklogError("TASK-1 is assigned to @lane-old. Repeat this command with --take-over abc123 to confirm.")
+        return ""
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=guarded)
+    provider.set_status("TASK-1", "in_progress", note="run started", owner="lane-new")
+
+    assert calls[-1] == [*calls[0], "--take-over", "abc123"]
+    assert "run started\n@lane-new took the task over from @lane-old." in calls[0]
+
+
+def test_another_refused_write_still_fails(tmp_path: Path) -> None:
+    root = _board(tmp_path, {"TASK-1": ("Ready", [])})
+
+    def refused(args: Sequence[str], cwd: Path) -> str:
+        raise BacklogError("Unchecked acceptance criteria: 1.")
+
+    provider = BacklogMdProvider(root, rules=FakeStatusRule(), command=refused)
+    with pytest.raises(BacklogError, match="Unchecked"):
+        provider.set_status("TASK-1", "done", owner="lane-1")

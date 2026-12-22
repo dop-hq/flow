@@ -192,3 +192,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   `CONTRACT_VERSION` is `3.1`; adapters built against `3.0` keep loading without change.
 - `SessionRequest` gains `settings_files` and `hooks`, which the engine fills from the routed account's `settings:` and `hooks:` in policy.yaml, and a runner adapter that merges them declares `merges_settings = True`.
   `CONTRACT_VERSION` is `2.1`; an adapter built against `2.0` still loads, and a node whose account names extra settings fails on an adapter without `merges_settings`.
+
+### Fixed
+
+- The `backlog-md` adapter starts a task that already has an assignee: Backlog.md 2.0 guards an assignment, and the adapter confirms the take-over and names the previous holder in the task's notes.

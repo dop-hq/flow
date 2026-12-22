@@ -35,6 +35,19 @@ class BacklogError(RuntimeError):
     pass
 
 
+_TAKE_OVER = re.compile(r"--take-over (\w+)")
+"""The revision Backlog.md names when it guards an existing assignment against `-a`."""
+
+
+def _takeover_note(note: str | None, holders: list[str], owner: str) -> str | None:
+    """`note`, followed by the holders `owner` takes the task over from."""
+    previous = [h for h in holders if h != owner]
+    if not previous:
+        return note
+    line = f"{owner} took the task over from {', '.join(previous)}."
+    return f"{note}\n{line}" if note else line
+
+
 def default_backlog_command(args: Sequence[str], cwd: Path) -> str:
     # backlog.md honours BACKLOG_CWD over the working directory; pin it to *this* board so an
     # inherited value (e.g. a shell profile pointing at another project) can't redirect writes.
@@ -427,7 +440,15 @@ class BacklogMdProvider:
     # -------------------------------------------------------------- writes (backlog CLI)
 
     def _edit(self, task_id: str, *args: str) -> str:
-        out = self.command(["task", "edit", task_id, *args], self.root)
+        call = ["task", "edit", task_id, *args]
+        try:
+            out = self.command(call, self.root)
+        except BacklogError as exc:
+            # a task that has an assignee takes `-a` only with the revision the refusal names
+            guard = _TAKE_OVER.search(str(exc))
+            if guard is None or "-a" not in args:
+                raise
+            out = self.command([*call, "--take-over", guard.group(1)], self.root)
         self._written.add(_id_key(task_id))
         return out
 
@@ -436,7 +457,10 @@ class BacklogMdProvider:
         if task.status != "ready":
             return False
         assignee = owner if owner.startswith("@") else f"@{owner}"
-        self._edit(task.id, "-s", self.status_map["in_progress"], "-a", assignee)
+        args = ["-s", self.status_map["in_progress"], "-a", assignee]
+        if note := _takeover_note(None, task.meta.get("assignees") or [], assignee):
+            args += ["--append-notes", note]
+        self._edit(task.id, *args)
         task.status = "in_progress"
         task.meta["status_raw"] = self.status_map["in_progress"]
         task.meta["assignees"] = [assignee]
@@ -467,6 +491,7 @@ class BacklogMdProvider:
         if owner:
             assignee = owner if owner.startswith("@") else f"@{owner}"
             args += ["-a", assignee]
+            note = _takeover_note(note, task.meta.get("assignees") or [], assignee)
         if note:
             args += ["--append-notes", note]
         self._edit(task.id, *args)
