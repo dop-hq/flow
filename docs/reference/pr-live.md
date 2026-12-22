@@ -18,7 +18,7 @@ flowchart LR
 Install the package and name the notifier in `policy.yaml`:
 
 ```bash
-uv pip install dopflow-pr-live   # or: uv sync --extra pr-live
+uv pip install "dopflow-pr-live @ git+https://github.com/dop-hq/flow#subdirectory=packages/dopflow-pr-live"   # or: uv sync --extra pr-live
 ```
 
 ```yaml

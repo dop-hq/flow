@@ -10,7 +10,7 @@
 ## Context
 
 `<repo>/.dopflow/` holds two kinds of content today.
-Project configuration (`workflow.yaml`, `prompts/`, `pult.toml`) belongs in git.
+Project configuration (`workflow.yaml`, `prompts/`, `yard-tui.toml`) belongs in git.
 Runtime state (`runs/`, `worktrees/`) is ephemeral, large and per machine.
 
 Keeping both under one directory costs three things:
@@ -85,7 +85,7 @@ Placement by the test for a new feature: the layout, the key and the lifecycle h
    - `dop state path [runs|worktrees|root]` prints one absolute path and nothing else, for scripts and `cd "$(dop state path runs)"`;
    - `dop state show` prints the key, the repository path, the source of the base directory (`env`, `policy`, `xdg`, `legacy`) and the size of both directories;
    - `dop state list` and `dop state adopt` as above.
-   `dop init` writes `paths.runs` only when a flag asks for it, and `examples/pult.toml` reads the directory through `dop state path runs` instead of a repo-relative literal.
+   `dop init` writes `paths.runs` only when a flag asks for it, and `examples/yard-tui.toml` reads the directory through `dop state path runs` instead of a repo-relative literal.
    A run's journal records the absolute runs directory it ran in, so a report from another checkout still finds it.
 
 7. **A tracked `.dopflow/`.**
@@ -151,7 +151,7 @@ Placement by the test for a new feature: the layout, the key and the lifecycle h
 
 ## Consequences
 
-- `<repo>/.dopflow/` can be tracked whole, with `workflow.yaml`, `prompts/` and `pult.toml`, and no ignore rule is needed.
+- `<repo>/.dopflow/` can be tracked whole, with `workflow.yaml`, `prompts/` and `yard-tui.toml`, and no ignore rule is needed.
 - Lanes are no longer under the repository tree, so tools that walk it no longer see them.
 - `schema.py` gains `paths.state` and `paths.state_warn`, the two placeholders and new defaults; `paths.py` gains the key function and the state-root resolution; `docs/reference/policy.md` and `docs/reference/runs.md` describe them, and `CHANGELOG.md` records the changed default.
 - The CLI gains `dop state` (`path`, `show`, `list`, `adopt`, `migrate`) and `dop prune` gains `--worktrees`, `--orphans` and `--all`; `docs/reference/cli.md` is regenerated.

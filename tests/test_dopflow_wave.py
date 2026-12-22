@@ -416,8 +416,9 @@ elif args[:2] == ["pr", "create"]:
 
 @pytest.mark.usefixtures("pool_order")
 def test_dopflow_yaml_lands_a_pull_request_task_and_closes_the_pull_request_after_opening_the_waves(
-    tmp_path: Path, wave_stub: _WaveStub
+    tmp_path: Path, wave_stub: _WaveStub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DOP_TRUSTED_AUTHOR", "alice")
     repo = _repo(tmp_path)
     origin = tmp_path / "origin.git"
     _git(tmp_path, "init", "-q", "--bare", str(origin))

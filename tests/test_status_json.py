@@ -1,4 +1,4 @@
-"""`dop status --json`: the scheduler, else the latest run, as one JSON object; and the pult example over it."""
+"""`dop status --json`: the scheduler, else the latest run, as one JSON object; and the yard-tui example over it."""
 
 import asyncio
 import json
@@ -29,7 +29,7 @@ STATUS_KEYS = {
     "accounts",
 }
 UNIT_KEYS = {"id", "title", "status", "lane", "run_id", "current_node", "error"}
-PULT = Path(__file__).resolve().parent.parent / "examples" / "pult.toml"
+YARD_TUI = Path(__file__).resolve().parent.parent / "examples" / "yard-tui.toml"
 
 
 def _status(runs_dir: Path) -> dict[str, Any]:
@@ -174,12 +174,12 @@ def test_status_json_context_returns_stages_and_next(
     assert "load " in data["next"]
 
 
-def test_pult_example_views_match_the_json_dop_prints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    text = PULT.read_text(encoding="utf-8")
+def test_yard_tui_example_views_match_the_json_dop_prints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    text = YARD_TUI.read_text(encoding="utf-8")
     manifest = tomllib.loads(text)
     # relative to the manifest: the project root, from examples/ and from a copy in .dopflow/
-    assert manifest["pult"]["cwd"] == ".."
-    assert "dopflow" in manifest["pult"]["title"]
+    assert manifest["yard-tui"]["cwd"] == ".."
+    assert "dopflow" in manifest["yard-tui"]["title"]
     views = {v["title"]: v for v in manifest["views"]}
     assert set(views) == {"Scheduler", "Waiting", "Accounts", "Runs", "Sessions"}
     assert views["Scheduler"]["source"]["command"] == ["dop", "status", "--json"]

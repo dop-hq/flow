@@ -48,7 +48,7 @@ dop validate [OPTIONS] [workflow]
 
 ## `dop init`
 
-Set dopflow up in a repository. Writes a starter `workflow.yaml`, its `prompts/` and a pult manifest under `.dopflow/` (`--dir`; `--workflow`, `--prompts-dir` and `--pult` place each file elsewhere), adds `.dopflow/runs/` and `.dopflow/worktrees/` to `.gitignore`, and writes `paths.runs`, `paths.worktrees`, `paths.feedback`, `paths.findings`, `paths.evaluations`, `paths.expectations`, `paths.audit` and `paths.audit_checks` to the policy (`--policy`, else `$DOP_POLICY`, else `~/.config/dop/policy.yaml`, created when missing; the rest of the file stays as it is). It asks for the paths with their defaults, unless a flag (`--runs-dir`, `--worktrees-dir`, `--feedback-file`, `--findings-file`, `--evaluations-dir`, `--expectations-dir`, `--audit-dir`, `--audit-checks-dir`) or `--yes` answers. The values may contain `{repo}` (the repository's main checkout) or `{checkout}` (the root of the checkout `dop` runs in). It refuses to overwrite an existing scaffold file and writes nothing then, unless `--force`. `--dry-run` prints the plan only. The generated workflow is validated.
+Set dopflow up in a repository. Writes a starter `workflow.yaml`, its `prompts/` and a yard-tui manifest under `.dopflow/` (`--dir`; `--workflow`, `--prompts-dir` and `--yard-tui` place each file elsewhere), adds `.dopflow/runs/` and `.dopflow/worktrees/` to `.gitignore`, and writes `paths.runs`, `paths.worktrees`, `paths.feedback`, `paths.findings`, `paths.evaluations`, `paths.expectations`, `paths.audit` and `paths.audit_checks` to the policy (`--policy`, else `$DOP_POLICY`, else `~/.config/dop/policy.yaml`, created when missing; the rest of the file stays as it is). It asks for the paths with their defaults, unless a flag (`--runs-dir`, `--worktrees-dir`, `--feedback-file`, `--findings-file`, `--evaluations-dir`, `--expectations-dir`, `--audit-dir`, `--audit-checks-dir`) or `--yes` answers. The values may contain `{repo}` (the repository's main checkout) or `{checkout}` (the root of the checkout `dop` runs in). It refuses to overwrite an existing scaffold file and writes nothing then, unless `--force`. `--dry-run` prints the plan only. The generated workflow is validated.
 
 ```text
 dop init [OPTIONS]
@@ -58,8 +58,8 @@ dop init [OPTIONS]
 - `--dir`: Config directory, relative to the repository root
 - `--workflow`: Starter workflow path (default: <dir>/workflow.yaml)
 - `--prompts-dir`: Starter prompts directory (default: <dir>/prompts)
-- `--pult`: pult manifest path (default: <dir>/pult.toml)
-- `--no-pult`: Do not write a pult manifest
+- `--yard-tui`: yard-tui manifest path (default: <dir>/yard-tui.toml)
+- `--no-yard-tui`: Do not write a yard-tui manifest
 - `--runs-dir`: Runs directory to write to the policy as paths.runs; {repo} names the main checkout, {checkout} the current checkout
 - `--worktrees-dir`: Lane directory to write to the policy as paths.worktrees
 - `--feedback-file`: Feedback file to write to the policy as paths.feedback
@@ -239,7 +239,7 @@ dop status [OPTIONS]
 
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--json`: Print the scheduler, or else the latest run, as one JSON object, once
-- `--context`: With --json, print compact `{stages, next}` header summary for pult
+- `--context`: With --json, print compact `{stages, next}` header summary for yard-tui
 
 ## `dop tail`
 

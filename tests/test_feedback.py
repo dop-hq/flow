@@ -6,7 +6,6 @@ Effort and True Cost per Clean Task when the file exists.
 """
 
 import json
-import shutil
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any

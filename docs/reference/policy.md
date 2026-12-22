@@ -463,8 +463,8 @@ An unfinished run that started in a linked worktree keeps its lane under that wo
 
 `dop init` sets dopflow up in a repository:
 
-- It writes a starter `workflow.yaml`, `prompts/` and an opt-in `pult.toml` under `.dopflow/`.
-  `--dir` names another directory, and `--workflow`, `--prompts-dir` and `--pult` place each of them on its own; `--no-pult` leaves the manifest out.
+- It writes a starter `workflow.yaml`, `prompts/` and an opt-in `yard-tui.toml` under `.dopflow/`.
+  `--dir` names another directory, and `--workflow`, `--prompts-dir` and `--yard-tui` place each of them on its own; `--no-yard-tui` leaves the manifest out.
   The manifest's `cwd` names the repository relative to the manifest.
 - It asks for `paths.runs`, `paths.worktrees`, `paths.feedback`, `paths.findings`, `paths.evaluations`, `paths.expectations`, `paths.audit` and `paths.audit_checks` with their current values as the defaults, and writes the answers to the policy (`--policy`, else `$DOP_POLICY`, else `~/.config/dop/policy.yaml`), creating the file when missing.
   `--runs-dir`, `--worktrees-dir`, `--feedback-file`, `--findings-file`, `--evaluations-dir`, `--expectations-dir`, `--audit-dir` and `--audit-checks-dir` answer one question each, and `--yes` takes the defaults for the rest.

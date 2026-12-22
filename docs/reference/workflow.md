@@ -6,7 +6,7 @@ It names no provider, account or cost; those come from the policy ([policy.md](p
 
 Commands to see a workflow:
 
-- `dop init` writes a starter workflow, prompts and pult manifest, and the `paths` of the policy ([policy.md](policy.md#dop-init)).
+- `dop init` writes a starter workflow, prompts and yard-tui manifest, and the `paths` of the policy ([policy.md](policy.md#dop-init)).
 - `dop schema workflow` prints the JSON Schema of `workflow.yaml`, generated from the models.
   The docs site publishes it at `https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json`, where `v1` is the `version` key of the format.
   An editor with the YAML language server completes and checks a file that starts with `# yaml-language-server: $schema=<that URL>`.

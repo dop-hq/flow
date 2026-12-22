@@ -172,9 +172,9 @@ Without a live scheduler the object describes the latest run with `live: false`:
 For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
 With no runs it prints the same keys with `null` values and empty lists, and exits 0.
 
-[examples/pult.toml](https://github.com/dop-hq/flow/blob/main/examples/pult.toml) is a manifest for pult, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
+[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
 Its `[context]` header reads `dop status --json --context` for pipeline stages, scheduler counts, optional burst profile and spend, and host load.
-`dop init` writes this manifest to `.dopflow/pult.toml` of a project ([policy.md](policy.md#dop-init)); start `pult --manifest .dopflow/pult.toml`.
+`dop init` writes this manifest to `.dopflow/yard-tui.toml` of a project ([policy.md](policy.md#dop-init)); start `yard-tui --manifest .dopflow/yard-tui.toml`.
 Its `cwd = ".."` is relative to the manifest and names the project root, where the commands run and find the runs directory.
 
 ## Actor

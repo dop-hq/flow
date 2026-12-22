@@ -1,9 +1,9 @@
-# A pult console over dopflow: live scheduler lanes, waiting queue, account quotas, run history and
+# A yard-tui console over dopflow: live scheduler lanes, waiting queue, account quotas, run history and
 # agent sessions, read from the JSON `dop status`, `dop report` and `dop session list` print.
-# Start it with `pult --manifest <this file>`.
-# Every command runs in cwd, which pult reads relative to this file: it names the project root.
+# Start it with `yard-tui --manifest <this file>`.
+# Every command runs in cwd, which yard-tui reads relative to this file: it names the project root.
 
-[pult]
+[yard-tui]
 title = "dopflow"
 cwd = "@CWD@"
 

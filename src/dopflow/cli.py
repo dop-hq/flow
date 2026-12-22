@@ -740,10 +740,10 @@ def init_command(
     prompts: Annotated[
         Path | None, typer.Option("--prompts-dir", help="Starter prompts directory (default: <dir>/prompts)")
     ] = None,
-    pult: Annotated[
-        Path | None, typer.Option("--pult", help="pult manifest path (default: <dir>/pult.toml)")
+    yard_tui: Annotated[
+        Path | None, typer.Option("--yard-tui", help="yard-tui manifest path (default: <dir>/yard-tui.toml)")
     ] = None,
-    no_pult: Annotated[bool, typer.Option("--no-pult", help="Do not write a pult manifest")] = False,
+    no_yard_tui: Annotated[bool, typer.Option("--no-yard-tui", help="Do not write a yard-tui manifest")] = False,
     runs_dir: Annotated[
         str | None,
         typer.Option("--runs-dir", help="Runs directory to write to the policy as paths.runs; {repo} names the main checkout, {checkout} the current checkout"),
@@ -789,8 +789,8 @@ def init_command(
 ) -> None:
     """Set dopflow up in a repository.
 
-    Writes a starter `workflow.yaml`, its `prompts/` and a pult manifest under `.dopflow/` (`--dir`;
-    `--workflow`, `--prompts-dir` and `--pult` place each file elsewhere), adds `.dopflow/runs/` and
+    Writes a starter `workflow.yaml`, its `prompts/` and a yard-tui manifest under `.dopflow/` (`--dir`;
+    `--workflow`, `--prompts-dir` and `--yard-tui` place each file elsewhere), adds `.dopflow/runs/` and
     `.dopflow/worktrees/` to `.gitignore`, and writes `paths.runs`, `paths.worktrees`, `paths.feedback`,
     `paths.findings`, `paths.evaluations`, `paths.expectations`, `paths.audit` and `paths.audit_checks` to the policy (`--policy`, else `$DOP_POLICY`, else
     `~/.config/dop/policy.yaml`, created when missing; the rest of the file stays as it is). It asks
@@ -804,12 +804,12 @@ def init_command(
     base = root / config_dir
     workflow_path = root / workflow if workflow else base / "workflow.yaml"
     prompts_path = root / prompts if prompts else base / "prompts"
-    pult_path = None if no_pult else root / pult if pult else base / "pult.toml"
+    yard_tui_path = None if no_yard_tui else root / yard_tui if yard_tui else base / "yard-tui.toml"
     policy_file = _policy_path(policy) or DEFAULT_POLICY_PATH
 
     try:
         current = read_paths(policy_file)
-        files = plan_scaffold(root, workflow=workflow_path, prompts=prompts_path, pult=pult_path)
+        files = plan_scaffold(root, workflow=workflow_path, prompts=prompts_path, yard_tui=yard_tui_path)
         existing = [f.path for f in files if f.path.exists()]
         if existing and not force:
             names = ", ".join(str(p) for p in existing)
@@ -3021,7 +3021,7 @@ def _burst_header_parts(policy_path: Path | None) -> list[str]:
 
 
 def _status_context(runs_dir: Path, policy_path: Path | None = None) -> dict[str, Any]:
-    """Build compact pult `[context]` payload (`stages` and `next`) from `status_json` and burst cache."""
+    """Build compact yard-tui `[context]` payload (`stages` and `next`) from `status_json` and burst cache."""
     data = status_json(runs_dir)
     units = data.get("units", [])
     waiting = data.get("waiting", [])
@@ -3056,7 +3056,7 @@ def status(
     ] = False,
     context: Annotated[
         bool,
-        typer.Option("--context", help="With --json, print compact `{stages, next}` header summary for pult"),
+        typer.Option("--context", help="With --json, print compact `{stages, next}` header summary for yard-tui"),
     ] = False,
 ) -> None:
     """Show the running scheduler, or else the latest run reconstructed from `events.jsonl`, and any unfinished runs.

@@ -33,9 +33,9 @@ class ScaffoldFile:
 
 
 def plan_scaffold(
-    repo: Path, *, workflow: Path, prompts: Path, pult: Path | None
+    repo: Path, *, workflow: Path, prompts: Path, yard_tui: Path | None
 ) -> list[ScaffoldFile]:
-    """The starter workflow, its prompts and, with `pult`, the pult manifest, at the given absolute
+    """The starter workflow, its prompts and, with `yard-tui`, the yard-tui manifest, at the given absolute
     paths. The workflow names its prompts relative to itself and the manifest's `cwd` names the
     repository relative to the manifest, so a custom directory still validates and runs.
     """
@@ -44,9 +44,9 @@ def plan_scaffold(
     out = [ScaffoldFile(workflow, text)]
     for entry in sorted((STARTER / "prompts").iterdir(), key=lambda e: e.name):
         out.append(ScaffoldFile(prompts / entry.name, entry.read_text(encoding="utf-8")))
-    if pult is not None:
-        cwd = Path(os.path.relpath(repo, pult.parent)).as_posix()
-        out.append(ScaffoldFile(pult, (STARTER / "pult.toml").read_text(encoding="utf-8").replace("@CWD@", cwd)))
+    if yard_tui is not None:
+        cwd = Path(os.path.relpath(repo, yard_tui.parent)).as_posix()
+        out.append(ScaffoldFile(yard_tui, (STARTER / "yard-tui.toml").read_text(encoding="utf-8").replace("@CWD@", cwd)))
     return out
 
 

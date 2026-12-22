@@ -1,0 +1,489 @@
+# dopflow developing itself: `dop run dopflow.yaml` runs the Ready tasks as one wave run on a wave
+# lane, lands the integrated wave on the integration branch wave/<wave id> and opens a pull request
+# from it onto main; `--only TASK-N` runs a one-task wave. Nothing lands on the local main.
+# Pull requests are only landed for the GitHub login in `$DOP_TRUSTED_AUTHOR`; unset, none is trusted.
+# A task labelled `pr:<nr>` lands an existing pull request instead of building one (see
+# docs/recipes/pr-landing.md); `examples/recipes/pr_land.py collect` queues pull requests as such tasks.
+version: 1
+name: dopflow-dev
+entry: wave
+
+tasks:
+  provider: backlog-md
+  options:
+    board: ../home  # the sibling folder that holds the Backlog.md board
+    commit: wave
+  blocked_label: blocked
+  # start (In Progress, lane as owner) and success (In Review) keep their defaults: a run that ends
+  # ok without landing (--no-land) waits for a person; a run whose land flow merged the lane is Done;
+  # a failed run goes to a person: the task reads `blocked` and carries a comment saying why
+  transitions:
+    landed:
+      to: done
+    failure:
+      to: blocked
+      comment: "dopflow run {{run.id}} failed: {{transition.reason}}"
+    exhausted:
+      to: blocked
+      comment: |-
+        dopflow run {{run.id}} ran out of attempts: {{transition.reason}}
+
+        Open findings:
+        {{transition.findings}}
+  # one board comment per implement and review attempt, from the agent's own summary (empty when
+  # the agent left it out, then nothing is posted); with these entries a run also ends with a note
+  # that summarizes it (cost, time, review rounds, criteria, commit)
+  comments:
+    - node: implement
+      template: "{{output.implement.summary}}"
+    - node: review
+      template: "{{attempt.result}}"
+
+intake:
+  labels: ["repo:dopflow"]
+  exclude_labels: [host]
+
+# each unit run lands on the wave lane through `land`, and the wave run lands the integrated wave
+# lane on the integration branch through `land`: rebase onto the base, resolve conflicts, gate, merge,
+# gate the integration branch, then push it, open its pull request onto main and close the pull
+# requests the wave landed. Who merges the wave's pull request into main stays with a person.
+scheduler:
+  land: land
+  land_branch: "wave/{{wave.id}}"
+
+modules:
+  # pull requests: queue open ones as `pr:<nr>` tasks. Interactive: it runs only when `dop run` is
+  # attached to a terminal and is skipped with a warning under --detach; the pool's live intake takes
+  # in what it, or a `collect` run by hand while the wave runs, sets ready. A task it creates from a
+  # pull request's text is labelled `untrusted`, which the agents' prompts name. It writes the base
+  # checkout's board and calls gh, so it declares lane-push (unchecked, keeps credentials)
+  collect-prs:
+    type: exec
+    access: lane-push
+    interactive: true
+    on_detached: skip
+    cmd: >-
+      uv run --quiet python examples/recipes/pr_land.py collect --no-tty skip --tier standard
+      --label repo:dopflow --match-label repo:dopflow
+      --trusted-author "${DOP_TRUSTED_AUTHOR:-_none_}"
+      --workflow {{base.dir}}/dopflow.yaml --repo {{base.dir}} --base main
+
+  # which arm a unit takes: `land-pr` for a task labelled `pr:<nr>`, else `build`
+  classify:
+    type: exec
+    access: read-only
+    cmd: "python3 examples/recipes/pr_land.py classify {{task.labels}}"
+    outputs:
+      - name: classify.mode
+        enum: [build, land-pr]
+      - pr.number
+
+  # checks the pull request is open, ready and targets main, pins its head and stages its change
+  # uncommitted (squashed), so review and the commit modules treat it like an implement's change and
+  # one commit with the trailer lands; a moved head, a mismatch or a conflict parks the unit (exit 75).
+  # It runs the pull request's code with the operator's credentials (gate, wave-pr, close-prs), so
+  # only pull requests from this repository by a trusted author land; anything else parks: a
+  # stranger's pull request needs a sandbox first
+  fetch-pr:
+    type: exec
+    access: lane-push
+    park_on_exit: 75
+    cmd: >-
+      python3 examples/recipes/pr_land.py fetch --squash --pr {{pr.number}} --base main
+      --trusted-author "${DOP_TRUSTED_AUTHOR:-_none_}"
+    # `dop report` lists the pinned head per task; close-prs reads it from the unit run's journal
+    outputs: [pr.number, {name: pr.head_sha, record: true}]
+
+  implement:
+    type: agent
+    requires: "llm(task:{{task.tier}})"
+    access: worktree-write
+    prompt: prompts/implement.md
+    outputs:
+      - name: implement.summary
+        optional: true
+      # what implement did with each finding that sent it back: fixed, or rejected with a reason
+      - implement.verdicts
+
+  gate:
+    type: exec
+    # `intent-to-add.sh` first marks the new files the commit will hold, so `git grep` sees them here
+    # and not only after `scripts/commit.sh` has committed them (`land/gate` then fails alone)
+    cmd: >-
+      sh scripts/intent-to-add.sh || exit 1;
+      gate='uv run --quiet pytest -q && uv run --quiet ruff check src tests packages
+      && uv run --quiet mypy && uv run --quiet --group docs zensical build --strict';
+      if command -v dop-burst >/dev/null 2>&1; then
+        exec dop-burst --when-busy -- sh -c "$gate";
+      else
+        exec sh -c "$gate";
+      fi
+
+  review:
+    type: agent
+    requires: "llm(review:{{task.tier}})"
+    access: read-only
+    session: fresh
+    prompt: prompts/review.md
+    # findings the loop leaves open (below min_severity, or open at exhausted: pass) go to the board as one note
+    residual_findings: note
+    outputs:
+      - review.findings
+      - review.criteria
+      - name: review.summary
+        optional: true
+
+  # the security lens: runs only for tasks labelled `security`, loops back like review
+  security-review:
+    type: agent
+    requires: "llm(review:{{task.tier}})"
+    access: read-only
+    session: fresh
+    prompt: prompts/security-review.md
+    residual_findings: note
+    outputs: [security.findings]
+
+  # plain commit: task title, no agent. Both commit modules commit through scripts/commit.sh: everything
+  # but the board, with one trailer line `Dopflow: <task id> | <run id> | <joke>` (`dop audit <sha>`
+  # reads the first two fields), the joke picked from the script's list by the task id
+  commit:
+    type: exec
+    cmd: "sh scripts/commit.sh {{task.id}} {{run.id}} {{task.title}}"
+
+  # agent commit: `commit-message` writes the message, `commit-with-message` commits it (use both, in this order)
+  commit-message:
+    type: agent
+    requires: "llm(task:mechanical)"
+    access: read-only
+    session: fresh
+    prompt: prompts/commit-message.md
+    outputs: [commit.message]
+
+  commit-with-message:
+    type: exec
+    cmd: "sh scripts/commit.sh {{task.id}} {{run.id}} {{commit.message}}"
+
+  # resolve flow's commit: after a resolution `lane-commit-message` writes the message again from the rebased
+  # lane's diff against the base; `reword-last-commit` replaces the message of the lane's last commit with it,
+  # trailer as scripts/commit.sh writes it; the lane's other commits stay
+  lane-commit-message:
+    type: agent
+    requires: "llm(task:mechanical)"
+    access: read-only
+    session: fresh
+    prompt: prompts/lane-commit-message.md
+    outputs: [commit.message]
+
+  reword-last-commit:
+    type: exec
+    cmd: "test \"$(git rev-parse HEAD)\" != \"$(git merge-base {{base.ref}} HEAD)\" && git reset -q --soft HEAD~1 && sh scripts/commit.sh \"$DOP_TASK_ID\" {{run.id}} {{commit.message}}"
+
+  # commit modules for repairs inside `land` (runs for both unit lanes and the wave lane, so no task.*)
+  land-commit-message:
+    type: agent
+    requires: "llm(task:mechanical)"
+    access: read-only
+    session: fresh
+    prompt: prompts/land-commit-message.md
+    outputs: [commit.message]
+
+  land-commit:
+    type: exec
+    cmd: "sh scripts/commit.sh \"$DOP_TASK_ID\" {{run.id}} {{commit.message}}"
+
+  # landing: the exit code of `rebase` says whether it conflicts; `rebase.moved` reports whether
+  # `git rebase` moved HEAD (so `land/gate` skips a no-op rebase); `resolve-conflicts` resolves and
+  # finishes the rebase, `rebase-check` confirms no rebase is left open and no conflict marker stays
+  # (markers only: whitespace in the lane's change is no conflict)
+  rebase:
+    type: exec
+    outputs: [rebase.moved]
+    cmd: |
+      before=$(git rev-parse HEAD) || exit 1
+      git rebase {{base.ref}} || exit $?
+      after=$(git rev-parse HEAD) || exit 1
+      if [ "$before" != "$after" ]; then
+        moved=true
+      else
+        moved=false
+      fi
+      printf '\n```json\n{"rebase.moved": %s}\n```\n' "$moved"
+
+  resolve-conflicts:
+    type: agent
+    requires: "llm(task:standard)"
+    access: worktree-write
+    prompt: prompts/resolve-conflicts.md
+
+  resolve-review:
+    type: agent
+    requires: "llm(review:standard)"
+    access: read-only
+    session: fresh
+    prompt: prompts/resolve-review.md
+    residual_findings: note
+    outputs: [resolve.findings]
+
+  rebase-check:
+    type: exec
+    cmd: "test ! -d \"$(git rev-parse --git-path rebase-merge)\" && ! git grep -qE '^(<<<<<<<|>>>>>>>)( |$)' -- . && test -z \"$(git status --porcelain)\""
+
+  # waits briefly until the checkout the lane lands on ({{base.dir}}: the wave lane for a unit, the
+  # integration branch's worktree for the wave) holds no uncommitted edit to a file the lane changes and
+  # no untracked file where the lane adds one: either makes the ff-only merge refuse.
+  # It reads state, not history: a commit, a stash or a reset all clean the base (a commit that
+  # moves the base fails the merge as a diverged base, which goes back to `rebase`). On timeout it
+  # exits 75 (park_on_exit) naming the dirty files, so the run parks and frees its lane for other
+  # units until `dop resume` continues it. It takes no lock, so a waiting lane holds back no other.
+  base-clean:
+    type: exec
+    access: read-only
+    park_on_exit: 75
+    cmd: |
+      wait=60 interval=5
+      export GIT_LITERAL_PATHSPECS=1 GIT_OPTIONAL_LOCKS=0
+      files=$(git -c core.quotepath=off diff --name-only --no-renames {{base.ref}}...{{lane.branch}}) || exit 1
+      [ -n "$files" ] || exit 0
+      set -f; IFS='
+      '
+      dirty() {
+        edited=$(git -C {{base.dir}} -c core.quotepath=off diff --name-only HEAD -- $files) || return 2
+        added=$(git -C {{base.dir}} -c core.quotepath=off ls-files --others --exclude-standard -- $files) || return 2
+        printf '%s\n%s\n' "$edited" "$added" | sed '/^$/d' | sort -u
+      }
+      end=$(( $(date +%s) + wait ))
+      while left=$(dirty) || { echo "base-clean: cannot read the base checkout" {{base.dir}} >&2; exit 2; }; [ -n "$left" ]; do
+        if [ "$(date +%s)" -ge "$end" ]; then
+          listed=$(printf '%s\n' "$left" | awk 'NR>1{printf ", "} {printf "%s", $0}')
+          printf 'base-clean: after %ss the base checkout still holds uncommitted changes to files the lane changes: %s\n' "$wait" "$listed" >&2
+          exit 75
+        fi
+        sleep "$interval"
+      done
+
+  # the wave run only, after the integration branch's gate: push the branch, open its pull request
+  # onto main once (a resumed wave finds it) and mark it ready
+  wave-pr:
+    type: exec
+    access: lane-push
+    lock: base
+    cmd: >-
+      args="--runs-dir {{runs.dir}} --wave {{wave.id}} --branch {{wave.land_branch}}";
+      if ! ${DOP_FORGE_CMD:-gh} pr view {{wave.land_branch}} >/dev/null 2>&1; then
+        uv run --quiet python scripts/wave-pr.py open --push $args --base main || exit $?;
+      fi;
+      uv run --quiet python scripts/wave-pr.py ready --push $args
+
+  # the wave run only: closes each pull request a landed unit fetched, at the head its unit pinned,
+  # naming the wave's pull request, and deletes its branch on origin (a same-repository branch only;
+  # GitHub keeps pull/<nr>/head); one that moved stays open with its branch and is named in the log
+  close-prs:
+    type: exec
+    access: lane-push
+    cmd: >-
+      uv run --quiet python examples/recipes/pr_land.py close --wave {{wave.id}}
+      --runs-dir {{runs.dir}} --reference-branch {{wave.land_branch}} --delete-branch
+
+  # writes the checkout the lane lands on ({{base.dir}}); one lane at a time
+  merge:
+    type: exec
+    access: base-write
+    lock: base
+    cmd: "git -C {{base.dir}} merge --ff-only {{lane.branch}}"
+
+  # the gate where the merge landed: {{base.dir}} as it is, ignored files and uncommitted
+  # edits included; holds the base lock so no other lane merges meanwhile, writes no cache (mypy
+  # writes its cache to /dev/null, the docs site builds from a temporary copy because zensical writes
+  # site/ and .cache/ beside its config) and does not re-resolve the lock file (base-write: `uv run`
+  # may sync that checkout's virtualenv)
+  base-gate:
+    type: exec
+    access: base-write
+    lock: base
+    cmd: >-
+      cd {{base.dir}} && export PYTHONDONTWRITEBYTECODE=1
+      && uv run --frozen --quiet pytest -q -p no:cacheprovider
+      && uv run --frozen --quiet ruff check --no-cache src tests packages
+      && uv run --frozen --quiet mypy --cache-dir=/dev/null
+      && t=$(mktemp -d) && cp -r zensical.toml README.md CONTRIBUTING.md docs src "$t"
+      && (cd "$t" && uv run --frozen --quiet --project {{base.dir}} --group docs zensical build --strict);
+      s=$?; rm -rf "$t"; exit $s
+
+  # repairs a red base in the lane: right after the ff-only merge the lane branch is the base commit
+  # (a module name shadows a flow name in `call`, so the agent and its flow are named apart)
+  repair:
+    type: agent
+    requires: "llm(task:standard)"
+    access: worktree-write
+    prompt: prompts/repair-base.md
+
+  # fails a repair that left the lane worktree as it was
+  repair-changed:
+    type: exec
+    cmd: |
+      changes=$(git status --porcelain) || exit 1
+      [ -n "$changes" ] || { echo "repair-base: the repair left the lane worktree without changes; fix the base checkout, then dop resume" >&2; exit 1; }
+
+  # reviews only the repair against the base gate's failure: the lane's change is on the base
+  # already, and `review.criteria` of the build review stays the one the board is checked from
+  repair-review:
+    type: agent
+    requires: "llm(review:standard)"
+    access: read-only
+    session: fresh
+    prompt: prompts/repair-review.md
+    residual_findings: note
+    outputs: [repair.findings]
+
+  # repairs a lane whose gate fails after a clean rebase onto a moved base
+  lane-repair:
+    type: agent
+    requires: "llm(task:standard)"
+    access: worktree-write
+    prompt: prompts/repair-lane.md
+
+  # reviews only the repair against the gate's failure after the rebase; the lane's change was
+  # reviewed in the build, and its `review.criteria` stays the one the board is checked from
+  lane-repair-review:
+    type: agent
+    requires: "llm(review:standard)"
+    access: read-only
+    session: fresh
+    prompt: prompts/repair-lane-review.md
+    residual_findings: note
+    outputs: [lane-repair.findings]
+
+flows:
+  wave:
+    - use: collect-prs
+    - id: lanes
+      type: pool
+      items: wave.units
+      intake: live
+      concurrency: 1
+      run: unit
+    - use: gate
+      when: "lanes.landed"
+
+  unit:
+    - use: classify
+    - id: route
+      type: switch
+      by: classify.mode
+      cases:
+        build: build
+        land-pr: pr-land
+
+  # an existing pull request: fetched instead of implemented, then gated, reviewed (security
+  # included: its code has not been reviewed yet) and committed like a build; a finding goes to
+  # implement in a fresh session, which fixes it on top of the pull request's change
+  pr-land:
+    - use: fetch-pr
+    - use: gate
+      on_fail: { call: implement, then: gate, max: 2 }
+    - use: review
+      on_findings:
+        call: implement
+        then: gate
+        min_severity: low
+        stop_on_stagnation: true
+        max: 4
+        exhausted: pass
+        fail_severity: high
+    - use: security-review
+      on_findings:
+        call: implement
+        then: gate
+        min_severity: low
+        stop_on_stagnation: true
+        max: 4
+        exhausted: pass
+        fail_severity: high
+    - use: commit-message
+    - use: commit-with-message
+
+  build:
+    - use: implement
+    - use: gate
+      on_fail: { goto: implement, session: resume, max: 2 }
+    - use: review
+      # loop back only for medium and high findings: low-only rounds spend a full implement/review
+      # cycle on minor points and can introduce new bugs, so low findings go to the board as the
+      # residual note; stop when a round fixes nothing, at most 4 rounds; a loop that ends lets the
+      # commit go on unless an actionable high finding remains open
+      on_findings:
+        goto: implement
+        session: resume
+        min_severity: medium
+        stop_on_stagnation: true
+        max: 4
+        exhausted: pass
+        fail_severity: high
+    - use: security-review
+      when: "'security' in task.labels"
+      on_findings:
+        goto: implement
+        session: resume
+        min_severity: low
+        stop_on_stagnation: true
+        max: 4
+        exhausted: pass
+        fail_severity: high
+    - use: commit-message
+    - use: commit-with-message
+
+  land:
+    - use: rebase
+      on_fail: { call: resolve, then: base-clean, max: 2 }
+    - use: gate
+      when: "rebase.moved"
+      # a clean rebase can still break the lane (a semantic conflict with what the base brought in):
+      # an agent repairs it in the lane, and the gated, reviewed, committed repair goes on to the merge
+      on_fail: { call: repair-lane, then: base-clean, max: 2 }
+    - use: base-clean                       # the merge refuses to overwrite uncommitted edits in the base
+    - use: merge
+      on_fail: { goto: rebase, max: 3 }     # the base moved since the rebase
+    - use: base-gate
+      # runs on the integration branch's worktree when the wave lands, not when a unit lands on the wave lane
+      when: "run.id == wave.id"
+      # a red base is repaired in the lane, merged again and gated again
+      # when the repair fails or runs out, that checkout itself is likely at fault (uncommitted or
+      # host-only state no lane can change): the run parks here, and once the base is fixed
+      # `dop resume` gates it again
+      on_fail: { call: repair-base, then: base-clean, max: 2, park: true }
+    - use: wave-pr
+      when: "run.id == wave.id"
+    - use: close-prs
+      when: "run.id == wave.id"
+
+  resolve:
+    - use: resolve-conflicts                # finishes `git rebase --continue`, leaves no markers
+    - use: rebase-check
+      on_fail: { goto: resolve-conflicts, session: resume, max: 2 }
+    - use: gate
+    - use: resolve-review                   # the agent changed the lane: review again
+      # a bad resolution goes back to the agent; one it cannot fix never lands
+      on_findings: { goto: resolve-conflicts, session: resume, min_severity: medium, max: 2, exhausted: fail }
+    - use: lane-commit-message              # the resolution can change what a unit lane does: write the message again
+      when: "run.id != wave.id"
+    - use: reword-last-commit               # unit lanes only: keep each unit's own commit message and trailer on a wave rebase
+      when: "run.id != wave.id"
+
+  repair-base:
+    - use: repair                           # the agent fixes the lane, whose branch is the base commit
+    - use: repair-changed                   # nothing changed means nothing to gate, review or commit
+    - use: gate
+      on_fail: { goto: repair, session: resume, max: 2 }
+    - use: repair-review
+      on_findings: { goto: repair, session: resume, min_severity: medium, max: 2, exhausted: fail }
+    - use: land-commit-message
+    - use: land-commit
+
+  repair-lane:
+    - use: lane-repair                      # the agent fixes the rebased lane
+    - use: gate
+      on_fail: { goto: lane-repair, session: resume, max: 2 }
+    - use: lane-repair-review
+      on_findings: { goto: lane-repair, session: resume, min_severity: medium, max: 2, exhausted: fail }
+    - use: land-commit-message
+    - use: land-commit

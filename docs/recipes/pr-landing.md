@@ -74,7 +74,7 @@ flows:
 - `fetch-pr` checks that pull request `#<nr>` is still open, is not a draft and targets `--base`.
   Inside a unit run `{{base.ref}}` names the wave lane, so the workflow names the branch the wave lands on (`--base main`).
 - With `--trusted-author <login>` (repeatable) it also parks a pull request from a fork or by any other author, and `collect` leaves such pull requests out of the picker.
-  The `pr-land` arm runs the pull request's code (the gate, and in dopflow's own workflow the forge steps after the merge) with the operator's credentials, so it trusts the author: dopflow has no sandbox for a stranger's pull request yet, and dopflow's own `dopflow.yaml` names its one trusted author.
+  The `pr-land` arm runs the pull request's code (the gate, and in dopflow's own workflow the forge steps after the merge) with the operator's credentials, so it trusts the author: dopflow has no sandbox for a stranger's pull request yet, and dopflow's own `dopflow.yaml` trusts only the login in `$DOP_TRUSTED_AUTHOR` (unset, no pull request lands).
 - Any of those pre-check failures exits `75` (`park_on_exit: 75`), parking the unit cleanly instead of invoking conflict resolution.
 - When the checks pass, `fetch-pr` fetches `pull/<nr>/head`, parks the unit when the fetched commit is not the head the check saw, merges it onto the unit lane and pins `pr.head_sha` in the journal (P6).
 - With `--squash`, `fetch-pr` stages the pull request's change uncommitted instead of merging it, so the workflow's own commit step makes one commit with its trailer (`dop audit` attributes it), and a conflict with the base parks the unit: the pull request needs a rebase.

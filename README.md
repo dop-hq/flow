@@ -41,9 +41,9 @@ Every runner adapter, task provider and workspace provider is a distribution of 
 `dopflow` depends on `dopflow-yaml` and `dopflow-dir`, so every install has a task provider and a plain-directory workspace, and no runner harness.
 
 ```bash
-uv tool install "dopflow[all]"                       # every runner, task and workspace provider
-uv tool install "dopflow[claude,backlog-md,git-worktree]"  # pick individual extras
-uv tool install dopflow                              # core with yaml and dir only (no harness)
+uv tool install "dopflow[all] @ git+https://github.com/dop-hq/flow"                       # every runner, task and workspace provider
+uv tool install "dopflow[claude,backlog-md,git-worktree] @ git+https://github.com/dop-hq/flow"  # pick individual extras
+uv tool install git+https://github.com/dop-hq/flow                              # core with yaml and dir only (no harness)
 ```
 
 A `dop run` whose workflow needs a provider that is not installed — including `git-worktree` inside a git repository — stops before its first node and names the extra to install.

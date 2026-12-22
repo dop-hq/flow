@@ -44,7 +44,7 @@ def policy(tmp_path: Path) -> Path:
 def test_bare_init_scaffolds_the_starter_under_dot_dopflow(repo: Path, policy: Path) -> None:
     code, out = _init(repo, policy, "--yes")
     assert code == 0, out
-    for name in ("workflow.yaml", "pult.toml", "prompts/implement.md", "prompts/review.md"):
+    for name in ("workflow.yaml", "yard-tui.toml", "prompts/implement.md", "prompts/review.md"):
         assert (repo / ".dopflow" / name).is_file(), name
 
 
@@ -58,20 +58,20 @@ def test_the_scaffolded_workflow_validates(repo: Path, policy: Path) -> None:
     assert "workflow ok" in res.output
 
 
-def test_a_custom_directory_keeps_prompts_and_pult_cwd_matching(repo: Path, policy: Path) -> None:
+def test_a_custom_directory_keeps_prompts_and_yard_tui_cwd_matching(repo: Path, policy: Path) -> None:
     code, out = _init(repo, policy, "--yes", "--dir", "ci/dop")
     assert code == 0, out
     assert (repo / "ci/dop/workflow.yaml").is_file()
-    manifest = tomllib.loads((repo / "ci/dop/pult.toml").read_text(encoding="utf-8"))
-    assert (repo / "ci/dop" / manifest["pult"]["cwd"]).resolve() == repo
-    assert manifest["pult"]["cwd"] == "../.."
+    manifest = tomllib.loads((repo / "ci/dop/yard-tui.toml").read_text(encoding="utf-8"))
+    assert (repo / "ci/dop" / manifest["yard-tui"]["cwd"]).resolve() == repo
+    assert manifest["yard-tui"]["cwd"] == "../.."
     path = repo / "ci/dop/workflow.yaml"
     assert validate_workflow(load_workflow(path), path.parent).errors == []
 
 
 def test_each_path_can_be_placed_on_its_own(repo: Path, policy: Path) -> None:
     code, out = _init(
-        repo, policy, "--yes", "--workflow", "flows/build.yaml", "--prompts-dir", "flows/p", "--pult", "ops/console.toml"
+        repo, policy, "--yes", "--workflow", "flows/build.yaml", "--prompts-dir", "flows/p", "--yard-tui", "ops/console.toml"
     )
     assert code == 0, out
     path = repo / "flows" / "build.yaml"
@@ -79,29 +79,29 @@ def test_each_path_can_be_placed_on_its_own(repo: Path, policy: Path) -> None:
     assert (repo / "ops/console.toml").is_file()
     assert validate_workflow(load_workflow(path), path.parent).errors == []
     manifest = tomllib.loads((repo / "ops/console.toml").read_text(encoding="utf-8"))
-    assert manifest["pult"]["cwd"] == ".."
+    assert manifest["yard-tui"]["cwd"] == ".."
     assert not (repo / ".dopflow" / "workflow.yaml").exists()
 
 
-def test_no_pult_skips_the_manifest(repo: Path, policy: Path) -> None:
-    assert _init(repo, policy, "--yes", "--no-pult")[0] == 0
-    assert not (repo / ".dopflow" / "pult.toml").exists()
+def test_no_yard_tui_skips_the_manifest(repo: Path, policy: Path) -> None:
+    assert _init(repo, policy, "--yes", "--no-yard-tui")[0] == 0
+    assert not (repo / ".dopflow" / "yard-tui.toml").exists()
     assert (repo / ".dopflow" / "workflow.yaml").is_file()
 
 
-@pytest.mark.skipif(shutil.which("pult") is None, reason="pult is not installed")
-def test_pult_check_passes_on_the_manifest(repo: Path, policy: Path) -> None:
+@pytest.mark.skipif(shutil.which("yard-tui") is None, reason="yard-tui is not installed")
+def test_yard_tui_check_passes_on_the_manifest(repo: Path, policy: Path) -> None:
     assert _init(repo, policy, "--yes", "--dir", "ci/dop")[0] == 0
-    manifest = repo / "ci/dop/pult.toml"
-    res = subprocess.run(["pult", "--check", "--manifest", str(manifest)], check=False, capture_output=True, text=True)
+    manifest = repo / "ci/dop/yard-tui.toml"
+    res = subprocess.run(["yard-tui", "--check", "--manifest", str(manifest)], check=False, capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-def test_the_pult_views_match_the_example_manifest() -> None:
+def test_the_yard_tui_views_match_the_example_manifest() -> None:
     from dopflow.init import STARTER
 
-    starter = (STARTER / "pult.toml").read_text(encoding="utf-8")
-    example = (Path(__file__).resolve().parent.parent / "examples" / "pult.toml").read_text(encoding="utf-8")
+    starter = (STARTER / "yard-tui.toml").read_text(encoding="utf-8")
+    example = (Path(__file__).resolve().parent.parent / "examples" / "yard-tui.toml").read_text(encoding="utf-8")
     assert starter[starter.index("[[views]]") :] == example[example.index("[[views]]") :]
 
 
@@ -116,7 +116,7 @@ def test_existing_files_are_never_overwritten_without_force(repo: Path, policy: 
     assert "workflow.yaml" in out and "--force" in out
     assert (repo / ".dopflow" / "workflow.yaml").read_text(encoding="utf-8") == "mine\n"
     # nothing else was written either
-    assert not (repo / ".dopflow" / "pult.toml").exists()
+    assert not (repo / ".dopflow" / "yard-tui.toml").exists()
     assert not policy.exists()
     assert not (repo / ".gitignore").exists()
 
@@ -324,7 +324,7 @@ def test_gitignore_gets_only_the_runtime_directories(repo: Path, policy: Path) -
     assert ".dopflow/" not in lines
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     tracked = subprocess.run(["git", "ls-files"], check=False, cwd=repo, capture_output=True, text=True).stdout.split()
-    assert ".dopflow/workflow.yaml" in tracked and ".dopflow/pult.toml" in tracked
+    assert ".dopflow/workflow.yaml" in tracked and ".dopflow/yard-tui.toml" in tracked
 
 
 def test_gitignore_is_not_written_twice(repo: Path, policy: Path) -> None:

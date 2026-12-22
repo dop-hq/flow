@@ -35,7 +35,7 @@ def test_adr_is_registered_and_one_sentence_per_line() -> None:
 def test_adr_decides_layout_key_and_override() -> None:
     adr = _text()
     for required in ("XDG_STATE_HOME", "~/.local/state/dopflow", "DOPFLOW_STATE_DIR", "paths.state", "<repo-key>",
-                     "--git-common-dir", "repo.json", "dop state path", "--runs-dir", "examples/pult.toml"):
+                     "--git-common-dir", "repo.json", "dop state path", "--runs-dir", "examples/yard-tui.toml"):
         assert required in adr, f"ADR-0011 missing {required!r}"
 
 

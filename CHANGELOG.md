@@ -8,6 +8,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Breaking
 
+- `dop init` writes a manifest for yard-tui, the new name of the pult console: `yard-tui.toml` with a `[yard-tui]` table. The flags `--pult` and `--no-pult` are `--yard-tui` and `--no-yard-tui`.
+  Migration: rename the `[pult]` table of an existing manifest to `[yard-tui]`.
+
 - `CONTRACT_VERSION` is `4.0`, so the registries refuse adapters built against `3.x`, and every bundled adapter in `packages/` declares `4.0`.
   `StatusRule.canonical_status` widens its `status_map` parameter from `Mapping[str, str]` to `Mapping[str, str | Sequence[str]]`, and `Task.meta` requires JSON-serialisable values because `run_started` journals it whole.
   Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.

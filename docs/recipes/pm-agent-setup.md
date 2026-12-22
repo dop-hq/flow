@@ -23,7 +23,7 @@ Both Slack and local terminal sessions (`claude`, `agy`) read and update the sam
 Install `dopflow` with the `pm` extra alongside your preferred adapters:
 
 ```bash
-uv tool install "dopflow[claude,agy,backlog-md,git-worktree,pm]"
+uv tool install "dopflow[claude,agy,backlog-md,git-worktree,pm] @ git+https://github.com/dop-hq/flow"
 ```
 
 Inside a clone of the repository, `uv sync` installs `dopflow-pm` in editable mode from `packages/dopflow-pm`.
