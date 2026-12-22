@@ -394,7 +394,6 @@ class BacklogMdProvider:
         """Task key -> the task's file at its first write since the last commit."""
         self.problems: list[tuple[Path, str]] = []
         self._tasks: dict[str, Task] = {}
-        self._archived: dict[str, Task] | None = None
         self.sync()
 
     # -------------------------------------------------------------- reads
@@ -420,14 +419,14 @@ class BacklogMdProvider:
     def _task_files(self) -> list[Path]:
         return self._task_files_in(self.board_dir / "tasks")
 
-    def _find_completed(self, key: str) -> Task | None:
-        """The task in `completed/` whose file name carries `key`. Only that file is read: the folder
-        holds every finished task of the board.
+    def _find_in(self, directory: Path, key: str) -> Task | None:
+        """The task in `directory` whose file name carries `key`. Only that file is read: `completed/`
+        and `archive/tasks/` hold every task the board is done with.
 
         Raises:
             BacklogError: the file does not read as a task.
         """
-        for path in self._task_files_in(self.board_dir / "completed"):
+        for path in self._task_files_in(directory):
             if self._id_key(path.stem.split(" ")[0]) != key:
                 continue
             try:
@@ -436,25 +435,11 @@ class BacklogMdProvider:
                 raise BacklogError(f"cannot read {path}: {exc}") from exc
         return None
 
-    def _load_archived(self) -> dict[str, Task]:
-        if self._archived is None:
-            archived: dict[str, Task] = {}
-            for path in self._task_files_in(self.board_dir / "archive" / "tasks"):
-                try:
-                    task = self._read_task(path)
-                except (ValueError, TypeError, yaml.YAMLError):
-                    continue
-                task.meta["archived"] = True
-                archived[self._id_key(task.id)] = task
-            self._archived = archived
-        return self._archived
-
     def sync(self) -> None:
-        """Re-read every active task file (drops in-memory overlays and archived cache). A file that
+        """Re-read every active task file (drops in-memory overlays). A file that
         does not parse, such as one another process is writing, keeps the task as last read."""
         known = {str(t.meta.get("file")): (key, t) for key, t in self._tasks.items()}
         tasks: dict[str, Task] = {}
-        self._archived = None
         self.problems = []
         for path in self._task_files():
             try:
@@ -486,11 +471,12 @@ class BacklogMdProvider:
         task = self._tasks.get(key)
         if task is not None:
             return task
-        completed = self._find_completed(key)
+        completed = self._find_in(self.board_dir / "completed", key)
         if completed is not None:
             return completed
-        archived = self._load_archived().get(key)
+        archived = self._find_in(self.board_dir / "archive" / "tasks", key)
         if archived is not None:
+            archived.meta["archived"] = True
             return archived
         raise KeyError(f"Task not found: {task_id}")
 

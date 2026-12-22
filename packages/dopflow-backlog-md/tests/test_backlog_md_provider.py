@@ -527,6 +527,25 @@ def test_a_dependency_in_completed_counts_by_its_status_and_a_broken_file_holds_
     assert "task-0003 - t.md" in reason
 
 
+def test_a_broken_archived_file_holds_only_the_task_that_depends_on_it(tmp_path: Path) -> None:
+    from dopflow.rules import BuiltinRules
+
+    tasks_dir, archive_dir = tmp_path / ".backlog" / "tasks", tmp_path / ".backlog" / "archive" / "tasks"
+    _write_task(tasks_dir, "TASK-0010", "Ready", deps=["TASK-0001"])
+    _write_task(tasks_dir, "TASK-0011", "Ready", deps=["TASK-0002"])
+    _write_task(archive_dir, "TASK-0002", "Done")
+    (archive_dir / "task-0001 - t.md").write_text("<<<<<<< HEAD\n", encoding="utf-8")
+
+    rules = BuiltinRules()
+    provider = BacklogMdProvider(tmp_path, rules=rules, command=_Recorder())
+    board = provider.list_tasks()
+    reason = rules.start(provider.get_task("TASK-0010"), board, [], provider=provider)
+    assert reason is not None
+    assert reason.startswith("dependency TASK-0001 cannot be read: ")
+    assert "task-0001 - t.md" in reason
+    assert rules.start(provider.get_task("TASK-0011"), board, [], provider=provider) is None
+
+
 def test_sync_reads_outside_changes_and_keeps_a_task_whose_file_is_half_written(tmp_path: Path) -> None:
     root = _board(tmp_path, {"TASK-1": ("To Do", []), "TASK-2": ("Ready", [])})
     p = BacklogMdProvider(root, rules=FakeStatusRule(), command=_Recorder())
