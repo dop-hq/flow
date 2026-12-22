@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,25 @@ def _wave_engine(
     return eng
 
 
+async def _wait_for_events(
+    eng: StepEngine,
+    predicate: Callable[[list[Any]], bool],
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Wait until the wave journal satisfies ``predicate`` or fail on timeout."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        assert eng._wave_state is not None and eng._wave_state.run_id
+        events_path = eng.runs_dir / eng._wave_state.run_id / "events.jsonl"
+        events = _events(events_path) if events_path.is_file() else []
+        if predicate(events):
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(f"timed out after {timeout}s waiting for wave events")
+        await asyncio.sleep(0.02)
+
+
 # ------------------------------------------------------------------ AC #1: add, drop, move
 
 
@@ -155,7 +175,10 @@ def test_wave_add_adds_a_unit_to_a_running_pool_and_journals_it(tmp_path: Path) 
             str(eng.runs_dir),
         )
         assert added.exit_code == 0, added.output
-        await asyncio.sleep(0.15)  # let the running pool poll and journal the addition
+        await _wait_for_events(
+            eng,
+            lambda evs: any(isinstance(e, PoolUnitAddedEvent) and e.unit == "T-2" for e in evs),
+        )
         t1_release.set()
         return await asyncio.wait_for(wave_task, timeout=10)
 
@@ -187,7 +210,10 @@ def test_wave_drop_removes_a_waiting_unit_and_journals_it(tmp_path: Path) -> Non
         await asyncio.wait_for(t1_started.wait(), timeout=5)
         dropped = _invoke("wave", "drop", "T-2", "--runs-dir", str(eng.runs_dir))
         assert dropped.exit_code == 0, dropped.output
-        await asyncio.sleep(0.15)
+        await _wait_for_events(
+            eng,
+            lambda evs: any(isinstance(e, PoolUnitDroppedEvent) and e.unit == "T-2" for e in evs),
+        )
         t1_release.set()
         return await asyncio.wait_for(wave_task, timeout=10)
 
@@ -220,10 +246,16 @@ def test_wave_move_up_and_down_reorder_waiting_units_and_journal_it(tmp_path: Pa
         # Waiting order is [T-2, T-3, T-4]. Move T-4 up -> [T-2, T-4, T-3], then T-2 down -> [T-4, T-2, T-3]
         r1 = _invoke("wave", "move", "T-4", "--up", "--runs-dir", str(eng.runs_dir))
         assert r1.exit_code == 0, r1.output
-        await asyncio.sleep(0.15)
+        await _wait_for_events(
+            eng,
+            lambda evs: sum(1 for e in evs if isinstance(e, PoolUnitMovedEvent)) >= 1,
+        )
         r2 = _invoke("wave", "move", "T-2", "--down", "--runs-dir", str(eng.runs_dir))
         assert r2.exit_code == 0, r2.output
-        await asyncio.sleep(0.15)
+        await _wait_for_events(
+            eng,
+            lambda evs: sum(1 for e in evs if isinstance(e, PoolUnitMovedEvent)) >= 2,
+        )
         # Check wave_view reflects the new waiting order while running
         view = build_wave_view(eng.runs_dir, EventJournal(eng.runs_dir / eng._wave_state.run_id), live=True)  # type: ignore[union-attr]
         assert view["pools"][0]["waiting"] == ["T-4", "T-2", "T-3"]
@@ -258,6 +290,7 @@ def test_wave_move_still_obeys_dependencies_and_path_rule(tmp_path: Path) -> Non
     harness = GatedHarness()
     t1_started, t1_release = harness.gate("T-1")
     t2_started, t2_release = harness.gate("T-2")
+    t4_started, t4_release = harness.gate("T-4")
     eng = _wave_engine(data, tmp_path, provider, harness, wf_path=wf_path)
 
     async def run() -> Any:
@@ -267,12 +300,16 @@ def test_wave_move_still_obeys_dependencies_and_path_rule(tmp_path: Path) -> Non
         # Move T-4 up ahead of T-3; T-4 still waits for T-2, T-3 still waits for T-1's path
         r = _invoke("wave", "move", "T-4", "--up", "--runs-dir", str(eng.runs_dir))
         assert r.exit_code == 0, r.output
-        await asyncio.sleep(0.15)
+        await _wait_for_events(
+            eng,
+            lambda evs: any(isinstance(e, PoolUnitMovedEvent) and e.unit == "T-4" for e in evs),
+        )
         assert harness.order == ["T-1", "T-2"]
         # Release T-2: T-4's dependency is now met and its path doesn't overlap T-1, so T-4 starts before T-3
         t2_release.set()
-        await asyncio.sleep(0.15)
+        await asyncio.wait_for(t4_started.wait(), timeout=5)
         assert "T-4" in harness.order and "T-3" not in harness.order
+        t4_release.set()
         t1_release.set()
         return await asyncio.wait_for(wave_task, timeout=10)
 
@@ -505,7 +542,10 @@ def test_wave_move_up_overrides_critical_path_order(tmp_path: Path) -> None:
         for _ in range(4):
             r = _invoke("wave", "move", "L1", "--up", "--runs-dir", str(eng.runs_dir))
             assert r.exit_code == 0, r.output
-        await asyncio.sleep(0.2)
+        await _wait_for_events(
+            eng,
+            lambda evs: sum(1 for e in evs if isinstance(e, PoolUnitMovedEvent) and e.unit == "L1") >= 4,
+        )
         a1_release.set()
         return await asyncio.wait_for(wave_task, timeout=10)
 
@@ -545,7 +585,11 @@ def test_wave_add_and_drop_work_for_multi_task_units_and_default_workflow(tmp_pa
         provider.set_status("T-3b", "ready")
         r_add = _invoke("wave", "add", "T-3b", "--tasks", str(tasks_path), "--runs-dir", str(eng.runs_dir))
         assert r_add.exit_code == 0, r_add.output
-        await asyncio.sleep(0.2)
+        await _wait_for_events(
+            eng,
+            lambda evs: any(isinstance(e, PoolUnitDroppedEvent) and e.unit == "P-2" for e in evs)
+            and any(isinstance(e, PoolUnitAddedEvent) and e.unit == "P-3" for e in evs),
+        )
         # Adding P-3 again is refused
         r_dup = _invoke("wave", "add", "T-3a", "--tasks", str(tasks_path), "--runs-dir", str(eng.runs_dir))
         assert r_dup.exit_code == 1, r_dup.output
@@ -589,9 +633,16 @@ def test_wave_resume_replays_added_dropped_and_moved_units_from_journal(tmp_path
         assert (
             _invoke("wave", "add", "T-4", "--tasks", str(tasks_path), "--runs-dir", str(eng1.runs_dir)).exit_code == 0
         )
-        await asyncio.sleep(0.15)
+        await _wait_for_events(
+            eng1,
+            lambda evs: any(isinstance(e, PoolUnitDroppedEvent) and e.unit == "T-2" for e in evs)
+            and any(isinstance(e, PoolUnitAddedEvent) and e.unit == "T-4" for e in evs),
+        )
         assert _invoke("wave", "move", "T-4", "--up", "--runs-dir", str(eng1.runs_dir)).exit_code == 0
-        await asyncio.sleep(0.15)
+        await _wait_for_events(
+            eng1,
+            lambda evs: any(isinstance(e, PoolUnitMovedEvent) and e.unit == "T-4" for e in evs),
+        )
         wave_task.cancel()
         try:
             await wave_task
