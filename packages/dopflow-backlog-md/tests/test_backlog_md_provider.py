@@ -318,6 +318,24 @@ def test_get_task_finds_a_completed_task_while_list_tasks_stays_active(tmp_path:
     assert [t.id for t in provider.list_tasks()] == ["TASK-2"]
 
 
+def test_the_root_config_names_the_prefix_before_the_board_folders_config(tmp_path: Path) -> None:
+    _board(tmp_path, {"FLOW-7": ("Ready", []), "TASK-1": ("Ready", [])})
+    (tmp_path / ".backlog" / "config.yml").write_text("task_prefix: other\n", encoding="utf-8")
+    (tmp_path / "backlog.config.yml").write_text("task_prefix: flow\n", encoding="utf-8")
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+    assert [t.id for t in provider.list_tasks()] == ["FLOW-7"]
+    with pytest.raises(KeyError):
+        provider.get_task("TASK-7")
+
+
+@pytest.mark.parametrize("config", [b"project_name: [oops\n", b"just text\n", b"project_name: \xff\n"])
+def test_a_board_config_that_cannot_be_read_is_an_error(tmp_path: Path, config: bytes) -> None:
+    _board(tmp_path, {"FLOW-7": ("Ready", [])})
+    (tmp_path / ".backlog" / "config.yml").write_bytes(config)
+    with pytest.raises(BacklogError, match=r"cannot read the board config .*config\.yml"):
+        BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+
+
 def test_backlog_command_pins_board_over_inherited_backlog_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -331,6 +349,23 @@ def test_backlog_command_pins_board_over_inherited_backlog_cwd(
     board = tmp_path / "board"
     board.mkdir()
     assert default_backlog_command(["task", "list"], board) == str(board)
+
+
+def test_plan_names_a_completed_task_file_it_cannot_read(tmp_path: Path) -> None:
+    wf_file = tmp_path / "workflow.yaml"
+    wf_file.write_text(
+        "name: t\ntasks:\n  provider: backlog-md\n  options: {board: .}\n"
+        "modules:\n  gate:\n    type: exec\n    cmd: 'true'\nflows:\n  build:\n    - use: gate\n",
+        encoding="utf-8",
+    )
+    _board(tmp_path, {"TASK-2": ("Ready", [])})
+    completed = tmp_path / ".backlog" / "completed"
+    completed.mkdir()
+    (completed / "task-1 - t.md").write_text("broken", encoding="utf-8")
+    args = ["plan", str(wf_file), "--repo", str(tmp_path), "--runs-dir", str(tmp_path / "r"), "--only", "TASK-1"]
+    res = CliRunner().invoke(app, args, env={"COLUMNS": "400"})
+    assert res.exit_code == 1
+    assert "plan failed: cannot read" in res.output
 
 
 def test_workflow_configures_blocked_label_under_tasks(tmp_path: Path) -> None:
@@ -461,6 +496,35 @@ def test_backlog_md_start_rule_resolves_archived_and_missing_dependencies(
     with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
         assert rules.start(provider.get_task("TASK-0012"), board, [], provider=provider) is None
     assert any(r.levelno == logging.WARNING and "TASK-9999" in r.message for r in caplog.records)
+
+
+def test_a_dependency_in_completed_counts_by_its_status_and_a_broken_file_holds_the_task(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from dopflow.rules import BuiltinRules
+
+    tasks_dir, completed = (tmp_path / ".backlog" / name for name in ("tasks", "completed"))
+    for number in (1, 2, 3):
+        _write_task(tasks_dir, f"TASK-001{number}", "Ready", deps=[f"TASK-000{number}"])
+    _write_task(completed, "TASK-0001", "Shipped")
+    _write_task(completed, "TASK-0002", "In Review")
+    (completed / "task-0003 - t.md").write_text("<<<<<<< HEAD\n", encoding="utf-8")
+
+    rules = BuiltinRules()
+    provider = BacklogMdProvider(tmp_path, rules=rules, command=_Recorder(), status_map={"done": "Shipped"})
+    board = provider.list_tasks()
+
+    def waits(task_id: str) -> str | None:
+        return rules.start(provider.get_task(task_id), board, [], provider=provider)
+
+    with caplog.at_level(logging.INFO, logger="dopflow.rules"):
+        assert waits("TASK-0011") is None
+    assert [r.levelno for r in caplog.records if "TASK-0001" in r.message] == [logging.INFO]
+    assert waits("TASK-0012") == "dependency TASK-0002 is in_review, not done"
+    reason = waits("TASK-0013")
+    assert reason is not None
+    assert reason.startswith("dependency TASK-0003 cannot be read: ")
+    assert "task-0003 - t.md" in reason
 
 
 def test_sync_reads_outside_changes_and_keeps_a_task_whose_file_is_half_written(tmp_path: Path) -> None:
@@ -623,26 +687,134 @@ def test_status_map_list_makes_in_review_count_as_done() -> None:
     assert status("To Do") == "todo"
 
 
-def test_a_guarded_assignment_is_taken_over_and_the_previous_holder_noted(tmp_path: Path) -> None:
-    tasks_dir = tmp_path / ".backlog" / "tasks"
-    tasks_dir.mkdir(parents=True)
-    (tmp_path / ".backlog" / "config.yml").write_text("project: demo\n", encoding="utf-8")
-    (tasks_dir / "task-1 - a.md").write_text(
-        "---\nid: TASK-1\ntitle: a\nstatus: Ready\nassignee:\n  - '@lane-old'\n---\n", encoding="utf-8"
-    )
-    calls: list[list[str]] = []
+@pytest.mark.parametrize("synced", [True, False])
+def test_commit_writes_commits_a_written_task_that_moved_to_completed(board_repo: Path, synced: bool) -> None:
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit=True)
+    provider.set_status("TASK-1", "done")
+    provider.add_comment("TASK-2", "a")
+    completed = board_repo / ".backlog" / "completed"
+    completed.mkdir()
+    (board_repo / ".backlog" / "tasks" / "task-1 - t.md").rename(completed / "task-1 - t.md")
+    if synced:
+        provider.sync()
+    provider.commit_writes("run")
 
-    def guarded(args: Sequence[str], cwd: Path) -> str:
-        calls.append(list(args))
-        if "--take-over" not in args:
-            raise BacklogError("TASK-1 is assigned to @lane-old. Repeat this command with --take-over abc123 to confirm.")
+    assert _git(board_repo, "status", "--porcelain") == ""
+    assert _git(board_repo, "show", "--name-only", "--no-renames", "--format=").splitlines() == [
+        ".backlog/completed/task-1 - t.md",
+        ".backlog/tasks/task-1 - t.md",
+        ".backlog/tasks/task-2 - t.md",
+    ]
+
+
+def test_commit_writes_skips_the_old_path_of_a_moved_task_git_never_tracked(board_repo: Path) -> None:
+    _write_task(board_repo / ".backlog" / "tasks", "TASK-9", "Ready")
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit=True)
+    provider.add_comment("TASK-9", "a")
+    completed = board_repo / ".backlog" / "completed"
+    completed.mkdir()
+    (board_repo / ".backlog" / "tasks" / "task-9 - t.md").rename(completed / "task-9 - t.md")
+    provider.commit_writes("run")
+    assert _git(board_repo, "status", "--porcelain") == ""
+
+
+_REVISION = "82d903d7a58b0e9862706b27"
+
+
+def _assigned(root: Path, status: str, *holders: str) -> Path:
+    """A board whose TASK-1 has `status` and `holders`; returns the task's file."""
+    path = root / ".backlog" / "tasks" / "task-1 - a.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    listed = "".join(f"\n  - '{h}'" for h in holders) or " []"
+    path.write_text(f"---\nid: TASK-1\ntitle: a\nstatus: {status}\nassignee:{listed}\n---\n", encoding="utf-8")
+    return path
+
+
+class _Guarded:
+    """`backlog task edit` as 2.0 answers it for an assigned task."""
+
+    def __init__(self, holder: str) -> None:
+        self.holder = holder
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: Sequence[str], cwd: Path) -> str:
+        self.calls.append(list(args))
+        if "-a" in args and "--take-over" not in args:
+            raise BacklogError(
+                f"backlog task edit TASK-1 failed: TASK-1 is assigned to {self.holder}. Replace the assignment "
+                f"with {args[args.index('-a') + 1]}? Repeat this command with --take-over {_REVISION} to confirm.\n"
+                "No changes were applied."
+            )
         return ""
 
-    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=guarded)
-    provider.set_status("TASK-1", "in_progress", note="run started", owner="lane-new")
 
-    assert calls[-1] == [*calls[0], "--take-over", "abc123"]
-    assert "run started\n@lane-new took the task over from @lane-old." in calls[0]
+@pytest.mark.parametrize("write", ["claim", "set_status"])
+def test_a_guarded_assignment_is_taken_over_and_the_previous_holders_noted(tmp_path: Path, write: str) -> None:
+    _assigned(tmp_path, "Ready", "@lane-old", "@sara")
+    backlog = _Guarded("@lane-old, @sara")
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=backlog)
+    if write == "claim":
+        assert provider.claim("TASK-1", "lane-new") is True
+    else:
+        provider.set_status("TASK-1", "in_progress", owner="lane-new")
+
+    first, second = backlog.calls
+    assert second == [*first, "--take-over", _REVISION]
+    assert first[-2:] == ["--append-notes", "@lane-new took the task over from @lane-old, @sara."]
+    assert provider.get_task("TASK-1").meta["assignees"] == ["@lane-new"]
+
+
+def test_the_take_over_line_follows_the_note(tmp_path: Path) -> None:
+    _assigned(tmp_path, "Ready", "@lane-old")
+    backlog = _Guarded("@lane-old")
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=backlog)
+    provider.set_status("TASK-1", "in_progress", note="run started", owner="lane-new")
+    assert backlog.calls[0][-1] == "run started\n@lane-new took the task over from @lane-old."
+
+
+@pytest.mark.parametrize("holder", ["@lane-1", "lane-1"])
+def test_the_same_holder_confirms_the_guard_without_a_take_over_note(tmp_path: Path, holder: str) -> None:
+    _assigned(tmp_path, "Ready", holder)
+    backlog = _Guarded(holder)
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=backlog)
+    provider.set_status("TASK-1", "in_progress", owner="lane-1")
+    assert backlog.calls[-1][-2:] == ["--take-over", _REVISION]
+    assert "--append-notes" not in backlog.calls[-1]
+
+
+@pytest.mark.parametrize(
+    ("read", "status", "holder"),
+    [((), "Ready", "@human"), (("@lane-old",), "Ready", "@human"), (("@lane-old",), "In Progress", "@lane-old")],
+)
+def test_a_task_that_changed_since_it_was_read_is_not_taken_over(
+    tmp_path: Path, read: tuple[str, ...], status: str, holder: str
+) -> None:
+    _assigned(tmp_path, "Ready", *read)
+    backlog = _Guarded(holder)
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=backlog)
+    _assigned(tmp_path, status, holder)
+
+    with pytest.raises(BacklogError, match=f"TASK-1 changed on the board.*'{status}' and assigned to {holder}"):
+        provider.set_status("TASK-1", "in_progress", owner="lane-new")
+    assert provider.claim("TASK-1", "lane-new") is False
+    assert not any("--take-over" in call for call in backlog.calls)
+
+
+def test_a_refusal_of_the_backlog_command_is_confirmed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assigned(tmp_path, "Ready", "@lane-old")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "backlog"
+    script.write_text(
+        '#!/bin/sh\ncase "$*" in *--take-over*) echo "$*" > confirmed; exit 0;; esac\n'
+        f'echo "TASK-1 is assigned to @lane-old. Repeat this command with --take-over {_REVISION} to confirm." >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    BacklogMdProvider(tmp_path, rules=FakeStatusRule()).set_status("TASK-1", "in_progress", owner="lane-new")
+    assert (tmp_path / "confirmed").read_text(encoding="utf-8").strip().endswith(f"--take-over {_REVISION}")
 
 
 def test_another_refused_write_still_fails(tmp_path: Path) -> None:

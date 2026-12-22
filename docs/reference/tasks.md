@@ -15,7 +15,8 @@ A yaml task lists its acceptance criteria under `criteria:` and its definition-o
 A task without `dod:` reads `meta.definition_of_done` as its definition of done.
 Saving the file writes each item as a mapping.
 `backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file.
-Its task files and IDs carry the board's `task_prefix` (`config.yml`, default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
+Its task files and IDs carry the board's `task_prefix` (default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
+The prefix comes from `backlog.config.yml` in the Backlog.md root, else from `config.yml` in the board folder; a config that cannot be read is an error.
 
 ## Provider options
 
@@ -108,6 +109,7 @@ When a dependency ID is absent from the active board list, dopflow looks it up t
 
 - if found with status `done`, it counts as met and dopflow logs an `INFO` message (naming archived tasks);
 - if found with any other status, it blocks the task as usual;
+- if `get_task` raises any error but `KeyError`, such as for a task file in `.backlog/completed/` that does not parse, the task waits and the reason names the error;
 - if `get_task` raises `KeyError` or no provider lookup is available, it counts as met and dopflow logs a `WARNING` so typos or deleted IDs remain visible without blocking.
 
 Two paths overlap when they are equal, one is a directory prefix of the other, or a glob matches the other.
@@ -168,7 +170,8 @@ flowchart LR
 
 - `start`: a fresh run the intake admitted, before the first node.
   Default `to: in_progress` with the lane as owner.
-  backlog-md takes over an assignment the task already has and names the previous holder in the task's notes.
+  `backlog-md` takes over an assignment the task already has and names the previous holder in the task's notes.
+  When Backlog.md 2.0 guards the assignment and the task's assignees or status changed on the board since dopflow read it, the task stays with its new holder and the start fails.
 - `success`: the run ends ok without landing.
   Default `to: in_review`, after checking met criteria.
 - `landed`: the run ends ok and its `scheduler.land` flow merged the lane, after checking met criteria, provided every acceptance criterion and definition-of-done item is satisfied ([Criteria](#criteria)).
