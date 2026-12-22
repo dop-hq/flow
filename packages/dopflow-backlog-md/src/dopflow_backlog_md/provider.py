@@ -1,0 +1,640 @@
+"""Backlog.md TaskProvider: reads `.backlog/tasks/*.md` directly, writes through the `backlog` CLI."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from dopflow.plugin import (
+    CanonicalStatus,
+    ChecklistItem,
+    CommitScope,
+    CreatedTask,
+    StatusRule,
+    Task,
+    TaskSpec,
+    verifier_of,
+)
+
+if TYPE_CHECKING:
+    from dopflow.plugin import TaskProviderWorkflow
+
+BacklogCommand = Callable[[Sequence[str], Path], str]
+"""Runs `backlog <args>` in the board root and returns stdout (raises on failure)."""
+
+
+class BacklogError(RuntimeError):
+    pass
+
+
+def default_backlog_command(args: Sequence[str], cwd: Path) -> str:
+    # backlog.md honours BACKLOG_CWD over the working directory; pin it to *this* board so an
+    # inherited value (e.g. a shell profile pointing at another project) can't redirect writes.
+    env = {**os.environ, "BACKLOG_CWD": str(cwd)}
+    proc = subprocess.run(
+        ["backlog", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+        start_new_session=True,  # a Ctrl-C in the terminal must not break off a running command
+    )
+    if proc.returncode != 0:
+        raise BacklogError(f"backlog {' '.join(args[:3])} failed: {(proc.stderr or proc.stdout).strip()}")
+    return proc.stdout
+
+
+DEFAULT_STATUS_MAP: dict[str, str] = {
+    "todo": "To Do",
+    "ready": "Ready",
+    "in_progress": "In Progress",
+    "in_review": "In Review",
+    "done": "Done",
+}
+"""Canonical status -> Backlog.md status (overridable via `workflow.yaml` `tasks.options.status_map`).
+
+A board status no entry names reads as `todo`. `blocked` has no default: a board reads `blocked`
+from a mapped status or from `tasks.blocked_label`."""
+
+_NAMED_TASKS = 3  # tasks a commit subject names
+_LOCK_ATTEMPTS = 10
+_LOCK_WAIT_S = 0.5
+
+_TIER_LINE = re.compile(r"^\s*Tier:\s*([A-Za-z_-]+)", re.MULTILINE | re.IGNORECASE)
+_CHECK = re.compile(r"^- \[([ xX])\] #(\d+) (.*)$")
+_BACKTICK = re.compile(r"`([^`\n]+)`")
+_PATH = re.compile(r"^(?:[\w.@{},*-]+/)+(?:[\w.@{},*-]+\.[A-Za-z0-9]+|\*+|[\w.@-]+/)$|^[\w.-]+\.[A-Za-z0-9]+$")
+_ROOT_FILE = re.compile(
+    r"^(?:package\.json|pnpm-[\w.-]+|tsconfig[\w.-]*\.json|pyproject\.toml|[A-Z]+\.md|\.[\w.-]+)$"
+)
+_KIND_LINE = re.compile(r"^\s*(?:[-*]\s*)?(?:\d+\.\s*)?(rewrite|edit|create)\s*:\s*(.*)$", re.IGNORECASE)
+
+
+def normalize_path(raw: str, *, declared: bool = False) -> str | None:
+    """A backticked token -> a repo path (globs/directories end in `/*`), or None.
+
+    A bare root-level file name counts only when it is a well-known root file, or when `declared`
+    (the token sits on an explicit `rewrite:`/`edit:`/`create:` line); in prose it is too often a
+    module or file name without its directory."""
+    s = raw.strip()
+    s = s.removeprefix("./")
+    s = re.sub(r"[#:]\d[\d,:#L-]*$", "", s)
+    s = s.removesuffix("()")
+    if not s or re.search(r"\s|^https?:|^[@~/]|\.\.|=", s):
+        return None
+    if not _PATH.match(s):
+        return None
+    if "/" not in s and not declared and not _ROOT_FILE.match(s):
+        return None
+    if "*" in s or "{" in s:
+        s = re.sub(r"/[^/]*[*{][^/]*(?:/.*)?$", "/*", s)
+    elif s.endswith("/"):
+        s += "*"
+    elif not re.search(r"\.[A-Za-z0-9]+$", s):
+        return None
+    if s.startswith("*"):
+        return None
+    return s
+
+
+def plan_paths(plan: str) -> list[str]:
+    """Paths of an implementation plan: from `rewrite:`/`edit:`/`create:` lines if any, else all backticks."""
+    kinded: list[str] = []
+    for line in plan.splitlines():
+        m = _KIND_LINE.match(line)
+        if m:
+            for tok in _BACKTICK.findall(m.group(2)):
+                p = normalize_path(tok, declared=True)
+                if p and p not in kinded:
+                    kinded.append(p)
+    if kinded:
+        return kinded
+    out: list[str] = []
+    for tok in _BACKTICK.findall(plan):
+        p = normalize_path(tok)
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _between(body: str, name: str) -> str | None:
+    begin = f"<!-- {name}:BEGIN -->"
+    end = f"<!-- {name}:END -->"
+    b = body.find(begin)
+    e = body.find(end)
+    if b == -1 or e == -1 or e < b:
+        return None
+    return body[b + len(begin) : e]
+
+
+def _checklist(text: str | None) -> list[tuple[int, str, bool]]:
+    out: list[tuple[int, str, bool]] = []
+    for line in (text or "").splitlines():
+        m = _CHECK.match(line.strip())
+        if m:
+            out.append((int(m.group(2)), m.group(3).strip(), m.group(1) != " "))
+    return out
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v) for v in value if v is not None and str(v) != ""]
+    return [str(value)] if str(value) else []
+
+
+StatusEntry = str | list[str]
+
+
+def _listed(entry: StatusEntry) -> list[str]:
+    return [entry] if isinstance(entry, str) else list(entry)
+
+
+def read_status_map(status_map: Mapping[str, StatusEntry] | None) -> dict[str, list[str]]:
+    """Canonical status -> every board status read as it. A default entry gives up a board status
+    (case-insensitive) that an entry of `status_map` names."""
+    named = {b.lower() for entry in (status_map or {}).values() for b in _listed(entry)}
+    out: dict[str, list[str]] = {}
+    for canonical, board in DEFAULT_STATUS_MAP.items():
+        if canonical not in (status_map or {}) and board.lower() not in named:
+            out[canonical] = [board]
+    for canonical, entry in (status_map or {}).items():
+        out[canonical] = _listed(entry)
+    return out
+
+
+def write_status_map(status_map: Mapping[str, StatusEntry] | None) -> dict[str, str]:
+    """Canonical status -> the board status a write sets (the first one an entry lists)."""
+    out = dict(DEFAULT_STATUS_MAP)
+    for canonical, entry in (status_map or {}).items():
+        listed = _listed(entry)
+        if listed:
+            out[canonical] = listed[0]
+    return out
+
+
+def parse_task_file(
+    text: str,
+    *,
+    rules: StatusRule,
+    status_map: Mapping[str, StatusEntry] | None = None,
+) -> Task:
+    """Parse one Backlog.md task file into a canonical `Task`; `rules` derives its canonical status."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0] != "---":
+        raise ValueError("no front matter (file does not start with ---)")
+    try:
+        close = lines.index("---", 1)
+    except ValueError as exc:
+        raise ValueError("front matter has no closing ---") from exc
+    front = yaml.safe_load("\n".join(lines[1:close])) or {}
+    if not isinstance(front, dict):
+        raise TypeError("front matter is not a mapping")
+    if not front.get("id"):
+        raise ValueError("front matter lacks `id:`")
+    if not front.get("status"):
+        raise ValueError("front matter lacks `status:`")
+    body = "\n".join(lines[close + 1 :])
+
+    description = _between(body, "SECTION:DESCRIPTION")
+    if description is None:
+        m = re.search(r"^## Description\s*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL)
+        description = m.group(1) if m else ""
+    plan = (_between(body, "SECTION:PLAN") or "").strip()
+    notes = (_between(body, "SECTION:NOTES") or "").strip()
+    ac = _checklist(_between(body, "AC"))
+    dod = _checklist(_between(body, "DOD"))
+
+    raw_status = str(front["status"])
+    labels = _as_list(front.get("labels"))
+    canonical = rules.canonical_status(raw_status, labels, read_status_map(status_map))
+
+    tier = next((lab.split(":", 1)[1] for lab in labels if lab.lower().startswith("tier:")), None)
+    if tier is None and plan:
+        tm = _TIER_LINE.search(plan)
+        tier = tm.group(1).lower() if tm else None
+
+    return Task(
+        id=str(front["id"]),
+        title=str(front.get("title") or ""),
+        description=description.strip(),
+        status=canonical,
+        kind=str(front.get("type") or "task"),
+        tier=tier,
+        parent_id=str(front["parent_task_id"]) if front.get("parent_task_id") else None,
+        dependencies=_as_list(front.get("dependencies")),
+        labels=labels,
+        paths=plan_paths(plan),
+        criteria=[ChecklistItem(number=i, text=t, checked=c, verifier=verifier_of(t)) for i, t, c in ac],
+        dod=[ChecklistItem(number=i, text=t, checked=c, verifier=verifier_of(t)) for i, t, c in dod],
+        runs=_as_list(front.get("runs")),
+        meta={
+            "status_raw": raw_status,
+            "milestone": front.get("milestone"),
+            "priority": front.get("priority"),
+            "assignees": _as_list(front.get("assignee")),
+            "plan": plan,
+            "notes": notes,
+            "references": _as_list(front.get("references")),
+        },
+    )
+
+
+def _id_key(task_id: str) -> str:
+    return re.sub(r"^0+(?=\d)", "", re.sub(r"^task-", "", task_id.strip(), flags=re.IGNORECASE))
+
+
+def find_backlog_dir(root: Path) -> Path:
+    """`<root>/.backlog`, `<root>/backlog` or `<root>` itself — whichever holds `tasks/` or `config.yml`."""
+    for cand in (root / ".backlog", root / "backlog", root):
+        if (cand / "tasks").is_dir() or (cand / "config.yml").is_file():
+            return cand
+    raise FileNotFoundError(f"no Backlog.md board under {root} (.backlog/tasks or config.yml)")
+
+
+class BacklogMdOptions(BaseModel):
+    """backlog-md's `tasks.options` in workflow.yaml."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    board: Path | None = None
+    """The Backlog.md root; a relative path resolves against the workflow file."""
+    status_map: dict[CanonicalStatus, StatusEntry] = Field(default_factory=dict)
+    """Canonical status -> one board status or a list of them, over `DEFAULT_STATUS_MAP`."""
+
+    @model_validator(mode="after")
+    def _one_entry_per_board_status(self) -> BacklogMdOptions:
+        owner: dict[str, str] = {}
+        for canonical, entry in self.status_map.items():
+            if not _listed(entry):
+                raise ValueError(f"status_map.{canonical} names no board status")
+            for board in _listed(entry):
+                other = owner.setdefault(board.lower(), canonical)
+                if other != canonical:
+                    raise ValueError(
+                        f"status_map.{other} and status_map.{canonical} both name the board status {board!r}"
+                    )
+        return self
+    check_criteria: bool = True
+    """Check met acceptance criteria and definition-of-done items on the board."""
+    commit: bool | Literal["wave"] = False
+    """Commit the task files a run wrote (`true`: every run; `wave`: once when a wave ends, or when a standalone run ends)."""
+
+
+class BacklogMdProvider:
+    """`TaskProvider` over a Backlog.md board."""
+
+    name = "backlog-md"
+    contract_version = "4.2"  # dopflow.plugin contract this adapter is built against
+    options_model: ClassVar[type[BaseModel]] = BacklogMdOptions
+
+    @classmethod
+    def from_workflow(
+        cls, wf: TaskProviderWorkflow, *, workflow_path: Path, tasks_path: Path | None, repo: Path
+    ) -> BacklogMdProvider | None:
+        """The board at `tasks_path`, else at `tasks.options.board` (relative to the workflow file),
+        else in `repo`. A missing explicit board raises FileNotFoundError; no board in `repo` gives None."""
+        options = BacklogMdOptions.model_validate(wf.tasks.options)
+        board = options.board
+        explicit = tasks_path or (workflow_path.parent / board if board is not None else None)
+        try:
+            return cls(
+                explicit or repo,
+                rules=wf.rules(),
+                status_map={str(k): v for k, v in options.status_map.items()} or None,
+                blocked_label=wf.tasks.blocked_label,
+                check_criteria=options.check_criteria,
+                commit=options.commit,
+            )
+        except FileNotFoundError:
+            if explicit is not None:
+                raise
+            return None
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        rules: StatusRule,
+        command: BacklogCommand | None = None,
+        status_map: Mapping[str, StatusEntry] | None = None,
+        blocked_label: str | None = None,
+        comment_author: str = "dopflow",
+        check_criteria: bool = True,
+        commit: bool | Literal["wave"] = False,
+    ) -> None:
+        self.root = root.resolve()
+        self.board_dir = find_backlog_dir(self.root)
+        self.command: BacklogCommand = command or default_backlog_command
+        self.user_status_map: dict[str, StatusEntry] = dict(status_map or {})
+        self.status_map = write_status_map(status_map)
+        self.blocked_label = blocked_label
+        self.rules: StatusRule = rules
+        self.comment_author = comment_author
+        self.capabilities: set[str] = {"can_create", "can_sync", "can_comment", "can_claim", "can_check_criteria"}
+        if not check_criteria:
+            # the setting is off: the provider no longer declares the capability, so the engine never asks
+            self.capabilities.discard("can_check_criteria")
+        self.commit = commit
+        self._written: set[str] = set()
+        self.problems: list[tuple[Path, str]] = []
+        self._tasks: dict[str, Task] = {}
+        self._archived: dict[str, Task] | None = None
+        self.sync()
+
+    # -------------------------------------------------------------- reads
+
+    def _task_files_in(self, directory: Path) -> list[Path]:
+        if not directory.is_dir():
+            return []
+        return sorted(p for p in directory.glob("*.md") if re.match(r"^task-\d", p.name, re.IGNORECASE))
+
+    def _task_files(self) -> list[Path]:
+        return self._task_files_in(self.board_dir / "tasks")
+
+    def _load_archived(self) -> dict[str, Task]:
+        if self._archived is None:
+            archived: dict[str, Task] = {}
+            for path in self._task_files_in(self.board_dir / "archive" / "tasks"):
+                try:
+                    task = parse_task_file(
+                        path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
+                    )
+                except (ValueError, TypeError, yaml.YAMLError):
+                    continue
+                task.meta["file"] = str(path)
+                task.meta["archived"] = True
+                archived[_id_key(task.id)] = task
+            self._archived = archived
+        return self._archived
+
+    def sync(self) -> None:
+        """Re-read every active task file (drops in-memory overlays and archived cache). A file that
+        does not parse, such as one another process is writing, keeps the task as last read."""
+        known = {str(t.meta.get("file")): (key, t) for key, t in self._tasks.items()}
+        tasks: dict[str, Task] = {}
+        self._archived = None
+        self.problems = []
+        for path in self._task_files():
+            try:
+                task = parse_task_file(
+                    path.read_text(encoding="utf-8"), status_map=self.user_status_map, rules=self.rules
+                )
+            except (ValueError, TypeError, yaml.YAMLError) as exc:
+                self.problems.append((path, str(exc)))
+                if str(path) in known:
+                    key, task = known[str(path)]
+                    tasks[key] = task
+                continue
+            task.meta["file"] = str(path)
+            tasks[_id_key(task.id)] = task
+        self._tasks = tasks
+
+    def list_tasks(self, query: dict[str, Any] | None = None) -> list[Task]:
+        q = query or {}
+        out = list(self._tasks.values())
+        if status := q.get("status"):
+            out = [t for t in out if t.status == status]
+        if label := q.get("label"):
+            out = [t for t in out if label in t.labels]
+        if kind := q.get("kind"):
+            out = [t for t in out if t.kind == kind]
+        if milestone := q.get("milestone"):
+            out = [t for t in out if t.meta.get("milestone") == milestone]
+        return out
+
+    def get_task(self, task_id: str) -> Task:
+        key = _id_key(task_id)
+        task = self._tasks.get(key)
+        if task is not None:
+            return task
+        archived = self._load_archived().get(key)
+        if archived is not None:
+            return archived
+        raise KeyError(f"Task not found: {task_id}")
+
+    # -------------------------------------------------------------- writes (backlog CLI)
+
+    def _edit(self, task_id: str, *args: str) -> str:
+        out = self.command(["task", "edit", task_id, *args], self.root)
+        self._written.add(_id_key(task_id))
+        return out
+
+    def claim(self, task_id: str, owner: str) -> bool:
+        task = self.get_task(task_id)
+        if task.status != "ready":
+            return False
+        assignee = owner if owner.startswith("@") else f"@{owner}"
+        self._edit(task.id, "-s", self.status_map["in_progress"], "-a", assignee)
+        task.status = "in_progress"
+        task.meta["status_raw"] = self.status_map["in_progress"]
+        task.meta["assignees"] = [assignee]
+        return True
+
+    def set_status(
+        self, task_id: str, status: CanonicalStatus, note: str | None = None, owner: str | None = None
+    ) -> None:
+        """Write `status`; `blocked` without a mapped status adds `blocked_label`, and any other
+        status removes that label again, so the task reads back as written. `owner` becomes the
+        assignee."""
+        task = self.get_task(task_id)
+        args: list[str] = []
+        board_status = self.status_map.get(status)
+        if status == "blocked" and board_status is None:
+            if not self.blocked_label:
+                raise BacklogError(
+                    f"cannot set {task.id} blocked: configure tasks.options.status_map.blocked or tasks.blocked_label"
+                )
+            args += ["--add-label", self.blocked_label]
+        elif board_status is None:
+            raise BacklogError(f"cannot set {task.id} {status}: tasks.options.status_map has no '{status}'")
+        else:
+            args += ["-s", board_status]
+            if self.blocked_label and self.blocked_label in task.labels:
+                args += ["--remove-label", self.blocked_label]
+        assignee = None
+        if owner:
+            assignee = owner if owner.startswith("@") else f"@{owner}"
+            args += ["-a", assignee]
+        if note:
+            args += ["--append-notes", note]
+        self._edit(task.id, *args)
+        task.status = status
+        if assignee:
+            task.meta["assignees"] = [assignee]
+        if board_status is not None:
+            task.meta["status_raw"] = board_status
+            if self.blocked_label in task.labels:
+                task.labels.remove(self.blocked_label)
+        elif self.blocked_label is not None and self.blocked_label not in task.labels:
+            task.labels.append(self.blocked_label)
+
+    def edit_labels(self, task_id: str, add: list[str], remove: list[str]) -> None:
+        task = self.get_task(task_id)
+        args: list[str] = []
+        for lab in add:
+            args += ["--add-label", lab]
+        for lab in remove:
+            args += ["--remove-label", lab]
+        if not args:
+            return
+        self._edit(task.id, *args)
+        task.labels = [lab for lab in task.labels if lab not in remove]
+        task.labels += [lab for lab in add if lab not in task.labels]
+
+    def add_comment(self, task_id: str, body: str) -> None:
+        task = self.get_task(task_id)
+        # Backlog reserves standalone `---` lines inside comments.
+        safe = "\n".join("- - -" if ln.strip() == "---" else ln for ln in body.splitlines())
+        self._edit(task.id, "--comment", safe, "--comment-author", self.comment_author)
+        task.meta.setdefault("comments", []).append(safe)
+
+    def append_note(self, task_id: str, body: str) -> None:
+        """Append `body` to the task's notes section without altering its status or labels."""
+        task = self.get_task(task_id)
+        self._edit(task.id, "--append-notes", body)
+        existing = str(task.meta.get("notes") or "")
+        task.meta["notes"] = f"{existing}\n\n{body}" if existing else body
+
+    def record_run(self, task_id: str, run_id: str) -> None:
+        """Record `run_id` in the task file's front matter `runs` list (deduplicated, preserving order)."""
+        task = self.get_task(task_id)
+        if run_id in task.runs:
+            return
+        task.runs.append(run_id)
+        file_path = task.meta.get("file")
+        if not file_path:
+            return
+        path = Path(str(file_path))
+        if not path.is_file():
+            return
+        text = path.read_text(encoding="utf-8")
+        lines = text.replace("\r\n", "\n").split("\n")
+        if not lines or lines[0] != "---":
+            return
+        try:
+            close = lines.index("---", 1)
+        except ValueError:
+            return
+        front_lines = lines[1:close]
+        front = yaml.safe_load("\n".join(front_lines)) or {}
+        if not isinstance(front, dict):
+            return
+        runs = _as_list(front.get("runs"))
+        if run_id not in runs:
+            runs.append(run_id)
+        runs_block = ["runs:", *(f"  - {r}" for r in runs)]
+        start_idx = next((i for i, ln in enumerate(front_lines) if re.match(r"^runs\s*:", ln)), None)
+        if start_idx is None:
+            new_front_lines = [*front_lines, *runs_block]
+        else:
+            end_idx = start_idx + 1
+            while end_idx < len(front_lines) and (not front_lines[end_idx] or front_lines[end_idx][0].isspace()):
+                end_idx += 1
+            new_front_lines = [*front_lines[:start_idx], *runs_block, *front_lines[end_idx:]]
+        rest = "\n".join(lines[close + 1 :])
+        updated = "---\n" + "\n".join(new_front_lines) + "\n---\n" + rest
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        tmp.replace(path)
+        self._written.add(_id_key(task_id))
+
+    def check_criteria(self, task_id: str, ac: list[int], dod: list[int]) -> None:
+        task = self.get_task(task_id)
+        args: list[str] = []
+        for n in sorted(set(ac)):
+            args += ["--check-ac", str(n)]
+        for n in sorted(set(dod)):
+            args += ["--check-dod", str(n)]
+        if not args:
+            return
+        self._edit(task.id, *args)
+        for items, numbers in ((task.criteria, set(ac)), (task.dod, set(dod))):
+            for item in items:
+                if item.number in numbers:
+                    item.checked = True
+
+    def create_task(self, spec: TaskSpec) -> CreatedTask:
+        """`backlog task create` with the spec's status mapped through `status_map`; a tier becomes
+        the label `tier:<tier>`. Every label reaches the board."""
+        board_status = self.status_map.get(spec.status)
+        if board_status is None:
+            raise BacklogError(f"cannot create a task in {spec.status}: tasks.options.status_map has no '{spec.status}'")
+        args = ["task", "create", spec.title, "-s", board_status]
+        if spec.description:
+            args += ["-d", spec.description]
+        if spec.kind and spec.kind != "task":
+            args += ["--type", spec.kind]
+        labels = list(dict.fromkeys(spec.labels))
+        if spec.tier:
+            labels.append(f"tier:{spec.tier}")
+        if labels:
+            args += ["-l", ",".join(labels)]
+        for crit in spec.criteria:
+            args += ["--ac", crit]
+        if spec.parent_id:
+            args += ["-p", spec.parent_id]
+        if spec.dependencies:
+            args += ["--depends-on", ",".join(str(dep) for dep in spec.dependencies)]
+        out = self.command(args, self.root)
+        m = re.search(r"\b(TASK-\d+(?:\.\d+)*)\b", out, re.IGNORECASE)
+        if not m:
+            raise BacklogError(f"backlog task create printed no task ID: {out.strip()[:200]}")
+        self.sync()
+        created = self.get_task(m.group(1))
+        self._written.add(_id_key(created.id))
+        return CreatedTask(task=created)
+
+    # -------------------------------------------------------------- version control
+
+    def commit_writes(self, reason: str, *, scope: CommitScope = "run") -> None:
+        """Commit the files of the tasks written since the last commit, with the option `commit`.
+
+        With `commit: wave`, unit runs of a wave (`scope="unit"`) leave their writes uncommitted
+        for the wave run to commit once when it ends. Only written task files enter the commit,
+        whatever else is changed or staged in the board's repo. With `commit: true`, tasks of units
+        that still run enter it as they stand. A failed commit raises `BacklogError` and keeps the
+        tasks for the next one."""
+        if not self.commit or not self._written:
+            return
+        if self.commit == "wave" and scope == "unit":
+            return
+        tasks = [self.get_task(key) for key in sorted(self._written)]
+        files = [str(t.meta["file"]) for t in tasks]
+        if self._git("status", "--porcelain", "--", *files):
+            named = ", ".join(f"{t.id} {t.status}" for t in tasks[:_NAMED_TASKS])
+            rest = f" and {len(tasks) - _NAMED_TASKS} more" if len(tasks) > _NAMED_TASKS else ""
+            self._git("add", "--", *files)
+            self._git("commit", "-q", "-m", f"Update board: {named}{rest}", "-m", reason, "--only", "--", *files)
+        self._written.clear()
+
+    def _git(self, *args: str) -> str:
+        """Run git in the board's repo, waiting a moment for another git command to end."""
+        for attempt in range(_LOCK_ATTEMPTS):
+            proc = subprocess.run(
+                ["git", "--literal-pathspecs", *args],
+                cwd=str(self.board_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+                start_new_session=True,  # a Ctrl-C in the terminal must not break off a running command
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+            if "index.lock" not in proc.stderr:
+                break
+            if attempt < _LOCK_ATTEMPTS - 1:
+                time.sleep(_LOCK_WAIT_S)
+        raise BacklogError(f"git {args[0]} failed: {(proc.stderr or proc.stdout).strip()}")

@@ -1,0 +1,321 @@
+"""Account routing of agent nodes: picking a route, waiting for a sticky account, parking on
+quota."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Literal
+
+from dopflow.engine.errors import _FlowFailure, _RunParked
+from dopflow.engine.host import EngineHost
+from dopflow.journal import EventJournal, NodeWaitingEvent, RouteFallbackEvent, StickyRoute
+from dopflow.live_usage import split_session_cost
+from dopflow.protocols import RouteDecision, RouteRequest, SessionResult, Task, Workspace
+
+log = logging.getLogger(__name__)
+
+HarnessSwitchMode = Literal["park", "takeover", "restart"]
+
+
+SleepFn = Callable[[float], Awaitable[None]]
+
+
+class RoutingMixin(EngineHost):
+    """How a `StepEngine` picks an account and waits for one: routes, quota waits, parking.
+
+    A mixin of `StepEngine`: it reads the engine's attributes and calls its other methods."""
+
+    def _cost_pair(self, route: StickyRoute, res: SessionResult) -> tuple[float | None, float | None]:
+        """Split a session's dollar cost into `(cost_usd, cost_usd_estimated)` according to the
+        routed account's `billing` mode (`api` vs `subscription`) and `prices`."""
+        account = self.router.spec.accounts.get(route.account) if (self.router is not None and route.account) else None
+        return split_session_cost(
+            account=account,
+            runner_cost_usd=res.cost_usd,
+            usage=res.usage,
+            models=(res.model, route.model),
+        )
+
+    async def _continue_after_limit(
+        self,
+        route: StickyRoute,
+        route_req: RouteRequest,
+        *,
+        res: SessionResult,
+        resets_at: int | None,
+        retry: int,
+        duration_ms: int,
+        nid: str,
+        task: Task,
+        ws: Workspace,
+        journal: EventJournal,
+    ) -> tuple[Literal["continue", "takeover", "restart"], StickyRoute]:
+        """After a session ended on an account limit: journal the wait, then wait for the account's
+        reset and keep the route (`continue`). A reset beyond `policy.wait_for_reset_up_to_min`
+        applies the harness-switch mode: `park` ends the run interrupted, `takeover` and `restart`
+        return a new route (`restart` resets the workspace first)."""
+        assert self.router is not None and route.account
+        policy = self.router.spec.policy
+        max_wait_s = policy.wait_for_reset_up_to_min * 60
+        blocked, wait_s, _ = self.router.block_of(route.account)
+        w = (wait_s or 0) if blocked else 0
+        reset = resets_at if resets_at is not None else int(self.router.now()) + w
+        too_long = w > max_wait_s
+        mode: HarnessSwitchMode = self.on_harness_switch or "takeover"
+        counted = f"limit retry {retry}/{policy.limit_retries}"
+        reason = (
+            f"account limit on {route.account}: reset beyond wait_for_reset_up_to_min "
+            f"({policy.wait_for_reset_up_to_min} min), {mode} ({counted})"
+            if too_long
+            else f"account limit on {route.account}: waiting for the reset to continue the session ({counted})"
+        )
+        cost_usd, cost_usd_estimated = self._cost_pair(route, res)
+        journal.append(
+            NodeWaitingEvent(
+                node_id=nid,
+                task_id=task.id,
+                reason=reason,
+                wait_seconds=w,
+                resets_at=reset,
+                tokens=res.tokens,
+                cached_tokens=res.cached_tokens,
+                cost_usd=cost_usd,
+                cost_usd_estimated=cost_usd_estimated,
+                usage=res.usage,
+                duration_ms=duration_ms,
+            )
+        )
+        if not too_long:
+            await self._wait_for_sticky_account(route.account, nid=nid, task_id=task.id, journal=journal, announced=True)
+            return "continue", route
+        if mode == "park":
+            raise _RunParked(
+                f"node {nid} parked on {route.account}: account limit, reset in {w}s is beyond "
+                f"wait_for_reset_up_to_min; dop resume continues it",
+                account=route.account,
+                until=reset,
+            )
+        try:
+            new_route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
+        except (_FlowFailure, _RunParked) as exc:
+            # no other account comes free within the wait either: a quota limit is no failure
+            raise _RunParked(
+                f"node {nid} parked on {route.account}: account limit, reset in {w}s is beyond "
+                f"wait_for_reset_up_to_min and no account is free for {mode} ({exc}); dop resume continues it",
+                account=route.account,
+                until=reset,
+            ) from exc
+        # reset only once a route is found, so a parked node keeps its work in progress
+        if mode == "restart" and self.workspace is not None:
+            self.workspace.reset(ws, self.base_ref, f"{journal.run_id}-{ws.lane}-{task.id}")
+        return mode, new_route
+
+    async def _switch_blocked_sticky(
+        self,
+        route: StickyRoute,
+        route_req: RouteRequest,
+        *,
+        nid: str,
+        task: Task,
+        ws: Workspace,
+        journal: EventJournal,
+    ) -> tuple[Literal["takeover", "restart"], StickyRoute] | None:
+        """A resumed node whose sticky account is blocked beyond `policy.wait_for_reset_up_to_min`
+        applies the harness-switch mode, as a session that ended on the limit does. `takeover` and
+        `restart` return a new route (`restart` resets the workspace first). `None`: the account is
+        not blocked that long, or the mode is `park`; the caller then waits for the account, which parks
+        the run when the wait is too long. With no account free within the wait, the run parks."""
+        if self.router is None or not route.account or not self.router.has_account(route.account):
+            return None
+        blocked, wait_s, reason = self.router.block_of(route.account)
+        w = (wait_s or 0) if blocked else 0
+        if w <= self.router.spec.policy.wait_for_reset_up_to_min * 60:
+            return None
+        mode: HarnessSwitchMode = self.on_harness_switch or "takeover"
+        if mode == "park":
+            return None
+        journal.append(
+            NodeWaitingEvent(
+                node_id=nid,
+                task_id=task.id,
+                reason=(
+                    f"account {route.account} blocked beyond wait_for_reset_up_to_min "
+                    f"({self.router.spec.policy.wait_for_reset_up_to_min} min): {reason or 'quota blocked'}, {mode}"
+                ),
+                wait_seconds=w,
+                resets_at=int(self.router.now()) + w,
+            )
+        )
+        try:
+            new_route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
+        except (_FlowFailure, _RunParked) as exc:
+            # no other account comes free within the wait either: a quota block is no failure
+            raise _RunParked(
+                f"node {nid} parked on {route.account}: account blocked for {w}s is beyond "
+                f"wait_for_reset_up_to_min and no account is free for {mode} ({exc}); dop resume continues it",
+                account=route.account,
+                until=int(self.router.now()) + w,
+            ) from exc
+        # reset only once a route is found, so a parked node keeps its work in progress
+        if mode == "restart" and self.workspace is not None:
+            self.workspace.reset(ws, self.base_ref, f"{journal.run_id}-{ws.lane}-{task.id}")
+        return mode, new_route
+
+    async def _wait_for_sticky_account(
+        self,
+        account_name: str,
+        *,
+        nid: str,
+        task_id: str,
+        journal: EventJournal,
+        announced: bool = False,
+    ) -> None:
+        """Wait until the sticky account is neither quota-blocked nor full, then hold one of its slots.
+
+        An account absent from the policy stops the run at once. A quota block beyond
+        `policy.wait_for_reset_up_to_min` parks the run (it ends interrupted).
+        `announced`: the caller has already journaled the first quota wait."""
+        assert self.router is not None
+        if not self.router.has_account(account_name):
+            raise _FlowFailure(
+                f"node {nid} cannot continue: account '{account_name}' is not in the policy; "
+                "restore the account in the policy, or resume with --harness <another harness> to hand the node over"
+            )
+        max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
+        announced_busy = False
+        while True:
+            blocked, wait_s, reason = self.router.block_of(account_name)
+            if not blocked:
+                if self.router.try_reserve(account_name):
+                    return
+                if not announced_busy:
+                    announced_busy = True
+                    journal.append(
+                        NodeWaitingEvent(
+                            node_id=nid,
+                            task_id=task_id,
+                            reason=f"parked on {account_name}: max_concurrent reached",
+                        )
+                    )
+                await self.router.wait_for_release()
+                continue
+            w = wait_s or 0
+            if not announced:
+                journal.append(
+                    NodeWaitingEvent(
+                        node_id=nid,
+                        task_id=task_id,
+                        reason=f"parked on {account_name}: {reason or 'quota blocked'}",
+                        wait_seconds=w,
+                        resets_at=int(self.router.now()) + w,
+                    )
+                )
+            announced = False
+            if w > max_wait_s:
+                raise _RunParked(
+                    f"node {nid} parked: account '{account_name}' blocked for {w}s "
+                    f"(> wait_for_reset_up_to_min={max_wait_s}s): {reason}; dop resume continues it",
+                    account=account_name,
+                    until=int(self.router.now()) + w,
+                )
+            await self.sleep_fn(max(0.0, float(w)))
+            # If clock did not advance (e.g. static test clock), avoid infinite loop
+            still_blocked, new_w, _ = self.router.block_of(account_name)
+            if still_blocked and new_w == wait_s:
+                raise _FlowFailure(f"account '{account_name}' remained blocked after waiting: {reason}")
+
+    async def _pick_route(
+        self,
+        req: RouteRequest,
+        *,
+        nid: str,
+        task_id: str,
+        journal: EventJournal,
+    ) -> StickyRoute:
+        if self.router is None:
+            harness = self.default_harness()
+            return StickyRoute(account=None, harness=harness, model="default")
+
+        max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
+        announced_busy = False
+        while True:
+            # picks and reserves in one synchronous step: no other lane runs in between
+            dec: RouteDecision = self.router.pick_with_override(req, self.harness_override)
+            if dec.harness and dec.model and not dec.busy and dec.wait_seconds is None:
+                if dec.fallback:
+                    reason = dec.reason or "primary accounts unavailable"
+                    log.warning(
+                        "route '%s' fell back to '%s' for %s: %s",
+                        dec.route or "",
+                        dec.account or "",
+                        nid,
+                        reason,
+                    )
+                    journal.append(
+                        RouteFallbackEvent(
+                            node_id=nid,
+                            task_id=task_id,
+                            route=dec.route or "",
+                            account=dec.account or "",
+                            reason=reason,
+                        )
+                    )
+                return StickyRoute(
+                    account=dec.account,
+                    harness=dec.harness,
+                    model=dec.model,
+                    effort=dec.effort,
+                    experiment=dec.experiment,
+                    arm=dec.arm,
+                    route=dec.route,
+                    prefer=dec.prefer,
+                )
+            if dec.refused:
+                raise _FlowFailure(f"node {nid} cannot be routed: {dec.reason}")
+            if dec.busy:
+                # every candidate account is at max_concurrent: queue until a lane releases a slot
+                if not announced_busy:
+                    announced_busy = True
+                    journal.append(
+                        NodeWaitingEvent(node_id=nid, task_id=task_id, reason=dec.reason or "accounts busy")
+                    )
+                await self.router.wait_for_release()
+                continue
+            announced_busy = False
+            wait_s = dec.wait_seconds if dec.wait_seconds is not None else 5
+            too_long = wait_s > max_wait_s
+            # a wait for an account's reset parks the run beyond the limit: a quota wait is no node
+            # failure (P3); a wait no account bounds (none eligible) fails the node
+            park = too_long and dec.wait_account is not None
+            until = int(self.router.now()) + wait_s
+            reason = dec.reason or "waiting for account"
+            if park:
+                reason = (
+                    f"parked on {dec.wait_account}: {reason}; wait {wait_s}s > limit {max_wait_s}s, "
+                    "dop resume continues it"
+                )
+            journal.append(
+                NodeWaitingEvent(
+                    node_id=nid,
+                    task_id=task_id,
+                    reason=reason,
+                    wait_seconds=wait_s,
+                    resets_at=until if park else None,
+                )
+            )
+            if too_long and not park:
+                raise _FlowFailure(
+                    f"no account available ({dec.reason}; wait {wait_s}s > limit {max_wait_s}s)"
+                )
+            if park:
+                raise _RunParked(
+                    f"node {nid} parked: no account available ({dec.reason}; wait {wait_s}s > limit "
+                    f"{max_wait_s}s); dop resume continues it",
+                    account=dec.wait_account,
+                    until=until,
+                )
+            await self.sleep_fn(max(0.0, float(wait_s)))
+            again = self.router.preview(req, harness_override=self.harness_override)
+            if again.wait_seconds is not None and again.wait_seconds == dec.wait_seconds:
+                raise _FlowFailure(f"no account became available after waiting: {dec.reason}")

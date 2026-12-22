@@ -1,0 +1,410 @@
+"""What a run writes back to the board and the lane: task transitions, attempt comments, the
+residual findings note, the run summary note, and the lane's release."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from dopflow.engine.context import _nested, render_template
+from dopflow.engine.host import EngineHost
+from dopflow.engine.run_state import LiveRun
+from dopflow.journal import (
+    AttemptCommentEvent,
+    BoardTransitionEvent,
+    EventJournal,
+    LaneReleaseEvent,
+    NodeStartedEvent,
+    NotifierFailedEvent,
+    ResidualNotePostedEvent,
+    RunSummaryNoteEvent,
+    agent_route_text,
+    attempt_ref,
+    node_key,
+    runner_label,
+)
+from dopflow.notifiers import git_hunks, notify_all, reanchor_findings
+from dopflow.protocols import (
+    NotifierEvent,
+    RoundEnded,
+    RoundStarted,
+    RunLanded,
+    Task,
+    UnitEnded,
+    VerifyResults,
+    Workspace,
+)
+from dopflow.report import build_report, findings_result, run_summary_note
+from dopflow.schema import TaskEvent
+
+
+def _comment_attempt(journal: EventJournal, task_id: str) -> dict[str, Any]:
+    """`attempt` of a comment on the task itself: the task's latest node attempt in this run, its
+    reference without the task (`<run>/<node>#<attempt>`) and its actual runner beside it
+    (`attempt.runner`, `attempt.label` = `<ref> · <runner>`). Empty before the task's first node."""
+    state = journal.reconstruct()
+    for key in reversed(state.node_order):
+        rec = state.nodes.get(key)
+        if rec is None or rec.task_id != task_id:
+            continue
+        ref = attempt_ref(journal.run_id, None, rec.step_id, rec.attempt)
+        runner = runner_label(rec.harness, rec.actual_model or rec.model)
+        return {
+            "attempt": {
+                "ref": ref,
+                "node": rec.step_id,
+                "number": rec.attempt,
+                "runner": runner or "",
+                "label": f"{ref} · {runner}" if runner else ref,
+            }
+        }
+    return {}
+
+
+def _findings_text(findings: list[Any]) -> str:
+    """Findings one per line as `- [severity] file:line body`, for a board comment."""
+    lines = []
+    for f in findings:
+        if not isinstance(f, dict):
+            lines.append(f"- {f}")
+            continue
+        where = f.get("file") or ""
+        if where and f.get("line") is not None:
+            where += f":{f['line']}"
+        head = f"[{f.get('severity', 'medium')}]" + (f" {where}" if where else "")
+        lines.append(f"- {head} {f.get('body', '')}".rstrip())
+    return "\n".join(lines)
+
+
+class LandingMixin(EngineHost):
+    """What a `StepEngine` writes back: board transitions, comments, notes, the lane's release.
+
+    A mixin of `StepEngine`: it reads the engine's attributes and calls its other methods."""
+
+    def _notify(self, journal: EventJournal, event: NotifierEvent) -> None:
+        """Hand `event` to every notifier. A notifier that fails is journaled in `journal`; the run
+        and the round go on."""
+
+        def failed(notifier: str, kind: str, error: str) -> None:
+            journal.append(NotifierFailedEvent(notifier=notifier, notified=kind, error=error))
+
+        notify_all(self.notifiers, event, on_failure=failed)
+
+    def _guarded_notify(self, journal: EventJournal, build: Callable[[], list[NotifierEvent]]) -> None:
+        """Build the events with `build` and notify each; a failure to build is journaled like a
+        failing notifier. Builds nothing when no notifier is installed."""
+        if not self.notifiers:
+            return
+        try:
+            events = build()
+        except Exception as exc:  # noqa: BLE001 - notifying must not fail the run or the round
+            journal.append(NotifierFailedEvent(notifier="dopflow", notified="build", error=str(exc) or type(exc).__name__))
+            return
+        for event in events:
+            self._notify(journal, event)
+
+    def _head_of(self, ws: Workspace) -> str | None:
+        head = getattr(self.workspace, "head", None)
+        return head(ws) if head is not None else None
+
+    def _land_tip(self, run: LiveRun) -> str | None:
+        """The lane's head when the land flow first started, kept in the run directory so a run
+        that resumes inside the land flow (after a rebase moved the lane) still diffs from the
+        pre-landing tip; a run that starts fresh overwrites it."""
+        kept = run.journal.run_dir / "land-tip"
+        try:
+            if not run.fresh and kept.is_file():  # a fresh start measures the tip again
+                return kept.read_text(encoding="utf-8").strip() or None
+            tip = self._head_of(run.ws)
+            if tip is not None:
+                kept.write_text(tip, encoding="utf-8")
+            return tip
+        except Exception:  # noqa: BLE001 - re-anchoring is best effort and must not fail the run
+            return None
+
+    def _notify_round_started(self, journal: EventJournal, units: list[str]) -> None:
+        self._guarded_notify(journal, lambda: [RoundStarted(round_id=journal.run_id, units=units)])
+
+    def _notify_round_ended(
+        self, run: LiveRun, *, ok: bool, landed: bool, error: str | None, units: list[str]
+    ) -> None:
+        journal = run.journal
+        self._guarded_notify(
+            journal,
+            lambda: [
+                RoundEnded(
+                    round_id=journal.run_id,
+                    ok=ok,
+                    landed=landed,
+                    error=error,
+                    units=units,
+                    report=build_report(journal, repo=run.ws.path),
+                )
+            ],
+        )
+
+    def _notify_unit_ended(
+        self, journal: EventJournal, repo: Path, *, round_id: str | None, unit_id: str, run_id: str | None,
+        status: str, landed: bool, error: str | None,
+    ) -> None:
+        """Notify `UnitEnded` for a unit whose run journal is `run_id` under the runs directory (or
+        `journal` itself when it is that run)."""
+
+        def build() -> list[NotifierEvent]:
+            report = None
+            if run_id is not None:
+                unit_journal = journal if run_id == journal.run_id else EventJournal(self.runs_dir / run_id)
+                report = build_report(unit_journal, repo=repo)
+            return [
+                UnitEnded(
+                    round_id=round_id, unit_id=unit_id, run_id=run_id, status=status, landed=landed, error=error,
+                    report=report,
+                )
+            ]
+
+        self._guarded_notify(journal, build)
+
+    def _notify_run_ended(
+        self,
+        run: LiveRun,
+        *,
+        ok: bool,
+        landed: bool,
+        error: str | None,
+        status: str,
+        outputs: dict[str, Any],
+        tip: str | None,
+    ) -> None:
+        """Notify what a run that ended tells: its verify results; for a run outside a wave also
+        its unit end and, when it landed (on its base, or for a unit run on the wave lane), `RunLanded` with the review findings re-anchored to the
+        landed commit (`tip` is the lane's head before the land flow)."""
+        task, journal, ws = run.task, run.journal, run.ws
+        round_id = run.wave.id if run.wave is not None else None
+
+        def build_verify() -> list[NotifierEvent]:
+            criteria = [c for c in outputs.get("review.criteria") or [] if isinstance(c, dict)]
+            state = journal.reconstruct()
+            open_findings = [dict(f) for found in state.open_findings_by_node.values() for f in found]
+            return [
+                VerifyResults(
+                    round_id=round_id,
+                    unit_id=task.id,
+                    run_id=journal.run_id,
+                    ok=ok,
+                    criteria=criteria,
+                    open_findings=open_findings,
+                )
+            ]
+
+        def build_end() -> list[NotifierEvent]:
+            return [
+                UnitEnded(
+                    unit_id=task.id,
+                    run_id=journal.run_id,
+                    status=status,
+                    landed=landed and ok,
+                    error=error,
+                    report=build_report(journal, repo=ws.path),
+                )
+            ]
+
+        def build_landed() -> list[NotifierEvent]:
+            commit = self._head_of(ws)
+            findings = [
+                f
+                for key, value in outputs.items()
+                if key.endswith(".findings") and isinstance(value, list)
+                for f in value
+                if isinstance(f, dict)
+            ]
+            if tip is not None and commit is not None and tip != commit:
+                findings = reanchor_findings(findings, git_hunks(ws.path, tip, commit))
+            return [
+                RunLanded(round_id=round_id, run_id=journal.run_id, task_id=task.id, commit=commit, findings=findings)
+            ]
+
+        # each event is built apart, so a failure in one cannot drop the others
+        self._guarded_notify(journal, build_verify)
+        if run.wave is None:
+            self._guarded_notify(journal, build_end)
+        if ok and landed:
+            self._guarded_notify(journal, build_landed)
+
+    def _release_lane(
+        self, task: Task, ws: Workspace, journal: EventJournal, *, ok: bool, landed: bool, parked: bool = False
+    ) -> None:
+        """Give a landed lane back through the workspace provider, after the last board transition
+        and snapshot that need it, and journal `lane_release`; a lane that stays journals why."""
+        if self.workspace is None:
+            return
+        if parked:
+            kept = "the task parked"
+        elif not ok:
+            kept = "the run failed"
+        elif not landed:
+            kept = (
+                "the workflow has no scheduler.land"
+                if self.workflow.scheduler.land is None
+                else "the run did not land (--no-land)"
+            )
+        elif not self.workflow.scheduler.release_landed:
+            kept = "scheduler.release_landed is false"
+        elif (release := getattr(self.workspace, "release", None)) is None:
+            kept = f"the {self.workspace.name} workspace provider keeps its lanes"
+        else:
+            try:
+                result = release(ws)
+                journal.append(
+                    LaneReleaseEvent(task_id=task.id, lane=ws.lane, released=result.released, reason=result.reason)
+                )
+            except Exception as exc:  # noqa: BLE001 - a lane that stays must not undo an ok run
+                journal.append(
+                    LaneReleaseEvent(task_id=task.id, lane=ws.lane, released=False, reason=f"release failed: {exc}")
+                )
+            return
+        journal.append(LaneReleaseEvent(task_id=task.id, lane=ws.lane, released=False, reason=kept))
+
+    def _apply_task_transition(
+        self,
+        event: TaskEvent,
+        task: Task,
+        ctx: dict[str, Any],
+        *,
+        journal: EventJournal,
+        note: str,
+        owner: str | None = None,
+        reason: str = "",
+        kind: str = "",
+        findings: list[Any] | None = None,
+    ) -> None:
+        """Write the `tasks.transitions` entry of `event` through the task provider: status (with
+        `note` and `owner`), labels, then the rendered comment, and journal a `board_transition`
+        event with the outcome. A failing write is journaled, then re-raised. No entry: nothing is
+        written or journaled."""
+        transition = self.workflow.tasks.transitions.for_event(event)
+        if transition is None or self.tasks is None:
+            return
+        record = BoardTransitionEvent(
+            task_id=task.id,
+            task_event=event,
+            status=transition.to,
+            labels_added=list(transition.labels.add),
+            labels_removed=list(transition.labels.remove),
+        )
+        try:
+            with self._board_lock:
+                self.tasks.set_status(task.id, transition.to, note=note, owner=owner)
+                if transition.labels.add or transition.labels.remove:
+                    self.tasks.edit_labels(task.id, transition.labels.add, transition.labels.remove)
+                if transition.comment:
+                    body = render_template(
+                        transition.comment,
+                        {
+                            **ctx,
+                            **_comment_attempt(journal, task.id),
+                            "transition": {
+                                "event": event,
+                                "reason": reason,
+                                "kind": kind,
+                                "findings": _findings_text(findings or []),
+                            },
+                        },
+                    )
+                    self.tasks.add_comment(task.id, body)
+        except Exception as exc:
+            journal.append(record.model_copy(update={"ok": False, "error": str(exc) or type(exc).__name__}))
+            raise
+        journal.append(record)
+
+    def _post_residual_note(self, task: Task, journal: EventJournal) -> None:
+        """Post one board note listing the findings no loop acted on, once per task: the journal
+        records the post, so a resumed run does not repeat it. A provider without `can_comment`
+        posts nothing."""
+        if self.tasks is None or "can_comment" not in self.tasks.capabilities:
+            return
+        state = journal.reconstruct()
+        if task.id in state.residual_note_tasks or "" in state.residual_note_tasks:
+            return
+        # a node key carries its task, so a unit of several tasks posts one note per pass
+        findings = [f for key, found in state.residual_by_node.items() if key.startswith(f"{task.id}::") for f in found]
+        if not findings:
+            return
+        body = (
+            f"dopflow run {journal.run_id}: {len(findings)} findings no review loop acted on "
+            f"(below the loop threshold, or still open when the loop ended):\n\n{_findings_text(findings)}"
+        )
+        with self._board_lock:
+            self.tasks.add_comment(task.id, body)
+        journal.append(ResidualNotePostedEvent(task_id=task.id, count=len(findings)))
+
+    def _post_attempt_comment(
+        self,
+        run: LiveRun,
+        *,
+        step_id: str,
+        module_name: str,
+        nid: str,
+        attempt: int,
+        attempt_outputs: dict[str, Any],
+    ) -> None:
+        """Post the `tasks.comments` comment of this attempt of step `step_id` (module `module_name`;
+        an entry naming either matches) through the task
+        provider and journal it: headed as a step comment, with run id, attempt and the
+        harness, model, effort and account the attempt ran with. Nothing
+        happens without a matching entry, through a provider without `can_comment`, in a wave run, for an empty
+        rendering, or when the journal holds the comment already. A failing write is journaled and
+        leaves the node's outcome alone."""
+        templates = [c.template for c in self.workflow.tasks.comments if c.node in (step_id, module_name)]
+        if not templates or self.tasks is None or "can_comment" not in self.tasks.capabilities or run.is_wave_run:
+            return
+        task, journal = run.task, run.journal
+        if f"{node_key(nid, task.id)}#{attempt}" in journal.reconstruct().attempt_comments:
+            return
+        base = self._context(
+            task, fresh=run.fresh, outputs=run.outputs, journal=journal, ws=run.ws, attempt=(step_id, attempt)
+        )
+        ref = base["attempt"]["ref"]
+        base["attempt"] = {**base["attempt"], "result": findings_result(attempt_outputs), "audit": f"dop audit {ref}"}
+        ctx = {**base, "output": _nested(attempt_outputs)}
+        texts = [t for t in (render_template(tpl, ctx).strip() for tpl in templates) if t]
+        if not texts:
+            return
+        quoted = "\n".join(f"> {line}" if line else ">" for line in "\n\n".join(texts).splitlines())
+        # the route of the attempt's latest start: a resume may have switched it
+        start = next(
+            (
+                ev
+                for ev in reversed(journal.read_events())
+                if isinstance(ev, NodeStartedEvent)
+                and (ev.node_id, ev.task_id, ev.attempt) == (nid, task.id, attempt)
+            ),
+            None,
+        )
+        route = agent_route_text(start.harness, start.model, start.effort, start.account) if start else None
+        head = f"dopflow run {journal.run_id} · {step_id} attempt {attempt}" + (f" · {route}" if route else "")
+        body = f"{head} · step comment:\n\n{quoted}\n\nFull output: `dop audit {ctx['attempt']['ref']}`"
+        record = AttemptCommentEvent(task_id=task.id, node_id=nid, attempt=attempt)
+        try:
+            with self._board_lock:
+                self.tasks.add_comment(task.id, body)
+        except Exception as exc:  # noqa: BLE001 - best effort: a board comment must not fail the node
+            record = record.model_copy(update={"ok": False, "error": str(exc) or type(exc).__name__})
+        journal.append(record)
+
+    def _post_run_summary(self, task: Task, journal: EventJournal, repo: Path) -> None:
+        """Post one note summarizing the run, built from the data `dop report` reads, when
+        `tasks.comments` is configured and the provider declares `can_comment`; once per run: the
+        journal records the post. A failing write is journaled and leaves the run's outcome alone."""
+        if self.tasks is None or not self.workflow.tasks.comments or "can_comment" not in self.tasks.capabilities:
+            return
+        if journal.reconstruct().run_summary_posted:
+            return
+        record = RunSummaryNoteEvent(task_id=task.id)
+        try:
+            summary_body = run_summary_note(build_report(journal, repo=repo), task.id)
+            with self._board_lock:
+                self.tasks.add_comment(task.id, summary_body)
+        except Exception as exc:  # noqa: BLE001 - best effort: the board note must not change the run's outcome
+            record = record.model_copy(update={"ok": False, "error": str(exc) or type(exc).__name__})
+        journal.append(record)

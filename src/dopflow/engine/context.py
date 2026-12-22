@@ -1,0 +1,618 @@
+"""The template context of a node: rendering, `when` and `requires` evaluation, prompt files."""
+
+from __future__ import annotations
+
+import functools
+import json
+import logging
+import re
+from collections.abc import Callable, Collection, Iterable
+from pathlib import Path
+from typing import Any
+
+from dopflow.engine.edges import _FAILURE_KEYS, _attempt_findings, _findings_key
+from dopflow.engine.errors import _FlowFailure
+from dopflow.engine.host import EngineHost
+from dopflow.journal import EventJournal, attempt_ref
+from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
+from dopflow.protocols import ChecklistItem, Task, Workspace
+from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec, when_clauses
+from dopflow.unit_plan import details_of
+
+log = logging.getLogger(__name__)
+
+_MUSTACHE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
+
+
+_SNAPSHOT_REF = re.compile(r"\{\{\s*snapshots\.([A-Za-z0-9_-]+)\s*\}\}")
+
+
+_REQUIRES_LLM = re.compile(r"^llm\((.+)\)$", re.IGNORECASE)
+
+
+_RULING_START = re.compile(r"(?:Ruling|Operator)\b")
+
+
+def _rulings(notes: Any) -> list[str]:
+    """The ruling paragraphs of a task's notes (`meta["notes"]`, one string or a list of notes):
+    each blank-line separated paragraph that starts with `Ruling` or `Operator` (case-sensitive)."""
+    if not notes:
+        return []
+    texts = [notes] if isinstance(notes, str) else [str(n) for n in notes]
+    paragraphs = (p.strip() for text in texts for p in re.split(r"\n\s*\n", text))
+    return [p for p in paragraphs if _RULING_START.match(p)]
+
+
+class _DeprecatedAlias(dict[str, Any]):
+    """A context entry under a renamed name (`leaf` for `task`): it holds the same values
+    and reports each lookup through it to `notify`, which warns about the old name."""
+
+    def __init__(self, values: dict[str, Any], notify: Callable[[], None] | None) -> None:
+        super().__init__(values)
+        self.notify = notify
+
+
+class _Section(dict[str, Any]):
+    """A context section (such as `review`) holding a deprecated key: a lookup of a key in
+    `deprecated` calls its warning."""
+
+    def __init__(self, values: dict[str, Any], deprecated: dict[str, Callable[[], None] | None]) -> None:
+        super().__init__(values)
+        self.deprecated = deprecated
+
+
+DEPRECATED_CONTEXT_NAMES = {"leaf": "task"}
+"""Context names that still resolve, to the name beside them, with a deprecation warning."""
+
+_UNIT_KEYS = ("id", "tasks")
+"""The keys of the `unit` section; every other key reads the pass's task, as `unit` once named it."""
+
+
+def _lookup(ctx: dict[str, Any], path: str) -> Any:
+    cur: Any = ctx
+    for part in path.split("."):
+        if isinstance(cur, _Section) and (notify := cur.deprecated.get(part)) is not None:
+            notify()
+        if isinstance(cur, dict):
+            if part not in cur:
+                return None
+            cur = cur[part]
+        elif hasattr(cur, part):
+            cur = getattr(cur, part)
+        else:
+            return None
+        if isinstance(cur, _DeprecatedAlias) and cur.notify is not None:
+            cur.notify()
+    return cur
+
+
+def render_template(
+    text: str, ctx: dict[str, Any], *, quote: Callable[[str], str] | None = None
+) -> str:
+    """Replace `{{a.b}}` placeholders from `ctx` (missing keys become empty string).
+
+    With `quote` (e.g. `shlex.quote` for shell commands) every present value is escaped, so task
+    data can never break out of its argument. Missing values stay empty, not `''`.
+    """
+
+    def _sub(match: re.Match[str]) -> str:
+        val = _lookup(ctx, match.group(1))
+        if val is None:
+            return ""
+        text_val = json.dumps(val, ensure_ascii=False) if isinstance(val, list | dict) else str(val)
+        return quote(text_val) if quote else text_val
+
+    return _MUSTACHE.sub(_sub, text)
+
+
+class UnproducedOutput(LookupError):
+    """A `when:` or edge condition evaluated a declared output that no node has produced yet (P3)."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+def _eval_atom(token: str, ctx: dict[str, Any], unproduced: Collection[str] = ()) -> Any:
+    t = token.strip()
+    if (len(t) >= 2 and t[0] == t[-1] and t[0] in {"'", '"'}):
+        return t[1:-1]
+    if t.lower() == "true":
+        return True
+    if t.lower() == "false":
+        return False
+    if t.lower() == "none":
+        return None
+    if re.fullmatch(r"-?\d+", t):
+        return int(t)
+    for key in unproduced:
+        if t == key or t.startswith(key + "."):
+            raise UnproducedOutput(key)
+    return _lookup(ctx, t)
+
+
+def eval_when(expr: str | None, ctx: dict[str, Any], *, unproduced: Collection[str] = ()) -> bool:
+    """Safe boolean evaluator for `when:` conditions (`and`, `or`, `not`, `==`, `!=`, `in`, dotted lookups).
+
+    `and` and `or` short-circuit from left to right. Looking up a key of `unproduced` (a declared
+    output no node has produced yet) raises `UnproducedOutput`; every other missing name reads as None.
+    """
+    if not expr or not expr.strip():
+        return True
+
+    def atom(token: str) -> Any:
+        return _eval_atom(token, ctx, unproduced)
+
+    for clauses in when_clauses(expr):
+        and_ok = True
+        for neg, clause in clauses:
+            if "==" in clause:
+                lhs, rhs = clause.split("==", 1)
+                val = atom(lhs) == atom(rhs)
+            elif "!=" in clause:
+                lhs, rhs = clause.split("!=", 1)
+                val = atom(lhs) != atom(rhs)
+            elif " in " in clause:
+                lhs, rhs = clause.split(" in ", 1)
+                container = atom(rhs)
+                val = isinstance(container, list | tuple | set) and atom(lhs) in container
+            else:
+                val = bool(atom(clause))
+            if neg:
+                val = not val
+            if not val:
+                and_ok = False
+                break
+        if and_ok:
+            return True
+    return False
+
+
+def parse_requires(
+    requires: str | None,
+    ctx: dict[str, Any],
+    *,
+    default_tier: str | None = None,
+    on_deprecated: Callable[[], None] | None = None,
+) -> tuple[str, str | None]:
+    """Parse `requires: "llm(...)"` into `(kind, tier)` for `RouteRequest`.
+
+    The kind `unit` reads as `task`, and `on_deprecated` is called to warn about it.
+    """
+    if not requires:
+        return "task", default_tier
+    kind, tier = _parse_requires(requires, ctx, default_tier=default_tier)
+    if kind == "unit":
+        if on_deprecated is not None:
+            on_deprecated()
+        kind = "task"
+    return kind, tier
+
+
+def _parse_requires(requires: str, ctx: dict[str, Any], *, default_tier: str | None) -> tuple[str, str | None]:
+    rendered = render_template(requires, ctx).strip()
+    m = _REQUIRES_LLM.match(rendered)
+    inner = m.group(1).strip() if m else rendered
+    if "," in inner:
+        kv: dict[str, str] = {}
+        for part in inner.split(","):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                kv[k.strip().lower()] = v.strip()
+        role = kv.get("role", "task")
+        kind = "review" if role in {"reviewer", "review"} else role
+        tier = kv.get("tier") or default_tier
+        return kind, tier or None
+    if ":" in inner:
+        kind, tier = inner.split(":", 1)
+        return kind.strip(), tier.strip() or default_tier
+    return inner or "task", None
+
+
+DIFF_OUTPUTS = sorted(k for k in ENGINE_DEFINED_OUTPUTS if k.startswith("diff."))
+"""Outputs a node may declare for the `diff` section when the workspace provider has no `diff_stats`."""
+
+
+def _delivered(outputs: dict[str, Any]) -> dict[str, Any]:
+    """The declared outputs delivered so far, as the context seeds them: without the engine-owned
+    keys (`failure.*`, the `diff.*` figures, `task.park`), each deprecated output also under the
+    name it stands for and the other way round (`DEPRECATED_OUTPUTS`)."""
+    engine_owned = {*_FAILURE_KEYS, *ENGINE_DEFINED_OUTPUTS}
+    delivered = {k: v for k, v in outputs.items() if k not in engine_owned}
+    for old, new in DEPRECATED_OUTPUTS.items():
+        if new in delivered and old not in delivered:
+            delivered[old] = delivered[new]
+        elif old in delivered and new not in delivered:
+            delivered[new] = delivered[old]
+    return delivered
+
+
+def _task_context(
+    task: Task | None,
+    *,
+    fresh: bool,
+    outputs: dict[str, Any],
+    run_dir: Path | None = None,
+    journal: EventJournal | None = None,
+    modules: Iterable[str] = (),
+    extra: dict[str, Any] | None = None,
+    unit: tuple[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """The template context: the latest delivered value of every declared output under its key,
+    then the engine's own sections over them (`task`, `failure`, `diff`, `run`, `history`, …), so a
+    delivered output never shadows engine context."""
+    task_dict = task.model_dump() if task else {}
+    milestone = task.meta.get("milestone", "") if task else ""
+    ctx: dict[str, Any] = _nested(_delivered(outputs))
+    ctx.update(
+        {
+            "task": task_dict,
+            "milestone": milestone or "",
+            "run": {
+                "fresh": fresh,
+                "id": run_dir.name if run_dir else "",
+                "dir": str(run_dir.resolve()) if run_dir else "",
+            },
+            "runs": {"dir": str(run_dir.resolve().parent) if run_dir else ""},
+            "history": journal.history(task.id) if journal and task else {},
+            "snapshots": {
+                **{m: [] for m in modules},
+                **(journal.snapshots(task.id) if journal and task else {}),
+            },
+            "failure": {"node": outputs.get("failure.node", ""), "error": outputs.get("failure.error", "")},
+            "diff": {
+                **{k.split(".", 1)[1]: outputs[k] for k in DIFF_OUTPUTS if k in outputs},
+                "touches_tests": bool(outputs.get("diff.touches_tests", False)),
+            },
+        }
+    )
+    for old, new in DEPRECATED_OUTPUTS.items():
+        parent, name = old.split(".", 1)
+        section = ctx.get(parent, {})
+        if isinstance(section, dict):
+            warn = _deprecation_warning(journal, old, new, "an output read by a template or `when:`")
+            ctx[parent] = _Section(section, {name: warn})
+    if task is not None:
+        ctx["task"] = {
+            **task_dict,
+            "criteria": _numbered(task.criteria),
+            "dod": _numbered(task.dod),
+        }
+    for old, new in DEPRECATED_CONTEXT_NAMES.items():
+        ctx[old] = _DeprecatedAlias(ctx[new], _context_warning(journal, old, new))
+    warn_unit = _context_warning(journal, "unit", "task")
+    ctx["unit"] = _Section(
+        {**ctx["task"], "id": task.id if task else "", "tasks": [task.id] if task else []},
+        {key: warn_unit for key in ctx["task"] if key not in _UNIT_KEYS},
+    )
+    if unit is not None:
+        ctx["unit"].update(id=unit[0], tasks=list(unit[1]))
+    if extra:
+        ctx.update(extra)
+    return ctx
+
+
+def _context_warning(journal: EventJournal | None, old: str, new: str) -> Callable[[], None] | None:
+    """The warning a lookup through the deprecated context name `old` gives: once per run."""
+    return _deprecation_warning(journal, f"{{{{{old}.*}}}}", f"{{{{{new}.*}}}}", "a template or `when:` of the workflow")
+
+
+def _deprecation_warning(journal: EventJournal | None, old: str, new: str, where: str) -> Callable[[], None] | None:
+    """A call that journals the deprecation of `old` for `new`, once per run; None without a journal."""
+    if journal is None:
+        return None
+    return lambda: journal.note_deprecated(old, new, where)
+
+
+def _nested(outputs: dict[str, Any]) -> dict[str, Any]:
+    """Declared outputs keyed `a.b` as nested mappings `{a: {b: value}}`, for templates."""
+    nested: dict[str, Any] = {}
+    for key, value in outputs.items():
+        cur = nested
+        *parents, last = key.split(".")
+        for part in parents:
+            nxt = cur.setdefault(part, {})
+            if not isinstance(nxt, dict):
+                break
+            cur = nxt
+        else:
+            cur[last] = value
+    return nested
+
+
+def _lane_context(ws: Workspace) -> dict[str, Any]:
+    """`base.ref` (the base, by a name that follows it as it moves), `base.dir` (the base checkout)
+    and `lane.branch` of a lane's workspace."""
+    return {
+        "base": {
+            "ref": ws.base_name or ws.base_ref or "",
+            "dir": str(ws.base_dir) if ws.base_dir is not None else "",
+        },
+        "lane": {"branch": ws.branch or ""},
+    }
+
+
+def path_matches(path: str, patterns: Iterable[str]) -> bool:
+    """Whether `path` (relative to the repository root, `/`-separated) matches one of the glob
+    `patterns`: `*` and `?` stay inside a directory, `**` crosses directories."""
+    return any(_glob_regex(p).fullmatch(path) for p in patterns)
+
+
+@functools.lru_cache(maxsize=256)
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"
+            i += 1
+        elif pattern[i] == "?":
+            out += "[^/]"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(out)
+
+
+class _LazyWave(dict[str, Any]):
+    """The `wave` section of a wave step: `landed_tasks` comes from the task provider at its first
+    lookup, so a template that does not name it reads no board."""
+
+    def __init__(self, values: dict[str, Any], load: Callable[[], list[dict[str, Any]]]) -> None:
+        super().__init__({**values, "landed_tasks": None})
+        self._load = load
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "landed_tasks" and super().__getitem__(key) is None:
+            self[key] = self._load()
+        return super().__getitem__(key)
+
+
+class _LazyDiff(dict[str, Any]):
+    """The `diff` section: the figures a node delivered until the first lookup, then the engine's
+    own, read from the workspace provider once (git runs only when a template or `when:` asks)."""
+
+    def __init__(self, delivered: dict[str, Any], load: Callable[[], dict[str, Any] | None]) -> None:
+        super().__init__(delivered)
+        self._load: Callable[[], dict[str, Any] | None] | None = load
+
+    def _fill(self) -> None:
+        load, self._load = self._load, None
+        if load is not None and (figures := load()) is not None:
+            self.update(figures)
+
+    def __contains__(self, key: object) -> bool:
+        self._fill()
+        return super().__contains__(key)
+
+    def __getitem__(self, key: str) -> Any:
+        self._fill()
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        self._fill()
+        return super().get(key, default)
+
+    def __iter__(self) -> Any:
+        self._fill()
+        return super().__iter__()
+
+    def items(self) -> Any:
+        self._fill()
+        return super().items()
+
+    def keys(self) -> Any:
+        self._fill()
+        return super().keys()
+
+    def values(self) -> Any:
+        self._fill()
+        return super().values()
+
+    def __len__(self) -> int:
+        self._fill()
+        return super().__len__()
+
+
+def _diff_figures(workspace: Any, ws: Workspace, test_paths: Iterable[str]) -> dict[str, Any] | None:
+    """`files`, `lines` and `touches_tests` of the lane against its base, from the workspace
+    provider's `diff_stats`; None when the provider cannot tell."""
+    stats_of = getattr(workspace, "diff_stats", None)
+    stats = stats_of(ws) if stats_of is not None else None
+    if stats is None:
+        return None
+    patterns = list(test_paths)
+    return {
+        "files": len(stats),
+        "lines": sum(added + deleted for _, added, deleted in stats),
+        "touches_tests": any(path_matches(path, patterns) for path, _, _ in stats),
+    }
+
+
+def _numbered(items: list[ChecklistItem]) -> str:
+    """Items one per line as `#N [verifier: V] text`, N as the task provider numbers them and V as
+    it reports who verifies the item."""
+    return "\n".join(f"#{i.number} [verifier: {i.verifier}] {i.text}" for i in items)
+
+
+class ContextMixin(EngineHost):
+    """The template context and prompt of a `StepEngine` node.
+
+    A mixin of `StepEngine`: it reads the engine's attributes and calls its other methods."""
+
+    def _context(
+        self,
+        task: Task,
+        *,
+        fresh: bool,
+        outputs: dict[str, Any],
+        journal: EventJournal,
+        ws: Workspace | None = None,
+        attempt: tuple[str, int] | None = None,
+        node: tuple[str, ModuleSpec] | None = None,
+    ) -> dict[str, Any]:
+        """The template context of `task`, with `wave` in a wave run and its unit runs (a wave
+        step's `task` is empty); with `attempt` (the step's name and attempt number) it
+        also offers `attempt.ref`, `attempt.node` and `attempt.number`, and with `node` (the node id
+        and its module) `attempt.previous_findings`: the findings output the node's previous attempt
+        in this run delivered, `[]` on its first attempt, and `attempt.full_prompt`: the absolute path
+        of the prompt file the node last sent in full for this task, empty before the first."""
+        extra = _lane_context(ws) if ws is not None else {}
+        if attempt is not None:
+            step_id, number = attempt
+            extra["attempt"] = {
+                "ref": attempt_ref(journal.run_id, task.id, step_id, number),
+                "node": step_id,
+                "number": number,
+            }
+            if node is not None:
+                nid, mod = node
+                previous = _attempt_findings(journal.history(task.id), nid, number - 1, _findings_key(mod))
+                extra["attempt"]["previous_findings"] = previous or []
+                full = journal.last_full_prompt(nid, task.id)
+                extra["attempt"]["full_prompt"] = str((journal.run_dir / full).resolve()) if full else ""
+        ctx = _task_context(
+            task,
+            fresh=fresh,
+            outputs=outputs,
+            run_dir=journal.run_dir,
+            journal=journal,
+            modules=self.workflow.modules,
+            extra=extra or None,
+            unit=self._unit_by_run.get(journal.run_id),
+        )
+        if ws is not None:
+            workspace, paths = self.workspace, self.workflow.diff.test_paths
+            ctx["diff"] = _LazyDiff(ctx.get("diff", {}), lambda: _diff_figures(workspace, ws, paths))
+        members = self._unit_members_by_run.get(journal.run_id)
+        package = self._package_by_run.get(journal.run_id)
+        if package and package[0].id != task.id:
+            package = None  # a node of another task (a wave step's, a stand-in) sits in no package
+        flows = self._unit_flows_by_run.get(journal.run_id)
+        ctx["unit"]["details"] = details_of(members or [task], flow_of=flows)
+        package_ids = [t.id for t in package] if package else [task.id]
+        ctx["package"] = {
+            "id": task.id,
+            "tasks": package_ids,
+            "ids": ",".join(package_ids),
+            "details": details_of(package or [task]),
+        }
+        wave = self._wave_by_run.get(journal.run_id)
+        if wave is not None:
+            ctx["wave"] = wave.context()
+            if wave.id == journal.run_id:  # a wave step has no task
+                ctx["wave"] = _LazyWave(wave.context(), lambda: self._landed_tasks(wave.landed_tasks))
+                for name in TASK_CONTEXT_NAMES:
+                    ctx[name] = {}
+        return ctx
+
+    def _pass_task_ids(self, journal: EventJournal, task: Task) -> str:
+        """`$DOP_TASK_IDS`: the IDs of the tasks of the pass `task` leads, comma-separated; the task's
+        own ID outside a package of several tasks."""
+        package = self._package_by_run.get(journal.run_id)
+        if package and package[0].id == task.id:
+            return ",".join(t.id for t in package)
+        return task.id
+
+    def _landed_tasks(self, task_ids: list[str]) -> list[dict[str, Any]]:
+        """Each task of `task_ids` as `{id, title, description, criteria, rulings}`, in that order; one the provider cannot
+        read keeps its ID alone, since a missing title must not stop a wave whose work has landed."""
+        found: list[dict[str, Any]] = []
+        for task_id in task_ids:
+            try:
+                task = self.tasks.get_task(task_id) if self.tasks is not None else None
+            except Exception as exc:  # noqa: BLE001 - a provider's read error of any kind
+                log.warning("task %s: not readable for wave.landed_tasks: %s", task_id, exc)
+                task = None
+            if task is None:
+                found.append({"id": task_id})
+            else:
+                found.append(
+                    {
+                        "id": task.id,
+                        "title": task.title,
+                        "description": task.description,
+                        "criteria": [c.text for c in task.criteria],
+                        "rulings": _rulings(task.meta.get("notes")),
+                    }
+                )
+        return found
+
+    def _unproduced(self, outputs: dict[str, Any]) -> set[str]:
+        """The declared outputs of the workflow, and the outputs its control steps deliver (`into:`),
+        that nothing has delivered yet, under every name the context reads them by; the engine-owned
+        `task.park` and `diff.*` keys are not among them."""
+        unproduced: set[str] = set()
+        for mod in self.workflow.modules.values():
+            for key in mod.outputs:
+                names = output_aliases(key)
+                if key in ENGINE_DEFINED_OUTPUTS or any(n in outputs for n in names):
+                    continue
+                unproduced.update(names)
+        unproduced.update(key for key in self.workflow.step_outputs() if key not in outputs)
+        return unproduced
+
+    def _holds(
+        self, expr: str | None, ctx: dict[str, Any], outputs: dict[str, Any], where: str, *, cause: str | None = None
+    ) -> bool:
+        """`eval_when` of the condition `where` names; one that evaluates a declared output no node
+        has produced yet fails the flow (P3). `cause`, the error of the node whose failure the
+        condition decides on, is kept in that flow failure."""
+        try:
+            return eval_when(expr, ctx, unproduced=self._unproduced(outputs))
+        except UnproducedOutput as exc:
+            error = f"{where} reads '{exc.key}', which no node has produced"
+            raise _FlowFailure(f"{error}; {cause}" if cause else error) from None
+
+    def _prompt_bases(self, mod: ModuleSpec, cwd: Path) -> tuple[Path, ...]:
+        if mod.prompt_source == "lane":
+            return (cwd, self.workflow_dir)
+        return (self.workflow_dir,)
+
+    def _prompt_sources(self, mod: ModuleSpec, ctx: dict[str, Any], cwd: Path) -> list[str]:
+        """The prompt text `_resolve_prompt` may render, for `prompt` and `resume_prompt`: the rendered
+        path and every file it names (per `mod.prompt_source`: the workflow directory, or the lane
+        worktree first)."""
+        texts: list[str] = []
+        for ref in (mod.prompt, mod.resume_prompt):
+            if not ref:
+                continue
+            rendered_ref = render_template(ref, ctx)
+            texts += [ref, rendered_ref]
+            for base in self._prompt_bases(mod, cwd):
+                cand = base / rendered_ref
+                if cand.is_file():
+                    texts.append(cand.read_text(encoding="utf-8"))
+        return texts
+
+    def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:
+        """Modules whose snapshots a command or prompt of the workflow asks for (`snapshots.<module>`).
+
+        Read when a snapshot is due, from the same prompt files `_resolve_prompt` reads per module
+        (`prompt_source`), so a lane edit counts only for a module with `prompt_source: lane`.
+        """
+        texts: list[str] = []
+        for mod in self.workflow.modules.values():
+            texts.append(mod.cmd or "")
+            if mod.prompt:
+                texts += self._prompt_sources(mod, ctx, cwd)
+        return {m for text in texts for m in _SNAPSHOT_REF.findall(text)}
+
+    def _resolve_prompt(self, mod: ModuleSpec, ctx: dict[str, Any], cwd: Path, *, resume: bool = False) -> str:
+        """The rendered `prompt` of `mod`, or its `resume_prompt` with `resume`: the file the rendered
+        value names, else the rendered value itself."""
+        ref = mod.resume_prompt if resume else mod.prompt
+        assert ref is not None
+        rendered_ref = render_template(ref, ctx)
+        for base in self._prompt_bases(mod, cwd):
+            cand = base / rendered_ref
+            if cand.is_file():
+                return render_template(cand.read_text(encoding="utf-8"), ctx)
+        return rendered_ref

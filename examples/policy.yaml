@@ -1,0 +1,115 @@
+# yaml-language-server: $schema=https://dop-hq.github.io/flow/schemas/v1/policy.schema.json
+version: 1
+
+accounts:
+  agy-gemini:
+    harness: agy
+    quota_bucket: gemini
+    max_concurrent: 2
+    stop_at: { five_hour: 0.90, seven_day: 0.92 }
+    # models: route kind -> tier -> model, as a node requests them (`llm(task:standard)`,
+    # `llm(review:{{task.tier}})`); a kind with one model runs it for every tier and for no tier
+    models:
+      task:
+        mechanical: gemini-4-helium-medium
+        standard: gemini-4-neon-medium
+        reasoning: gemini-4-neon-high
+      review:
+        mechanical: gemini-4-neon-medium
+        standard: gemini-4-neon-high
+        reasoning: gemini-4-neon-high
+      repair: gemini-4-neon-medium
+
+  claude-sub:
+    harness: claude
+    max_concurrent: 1
+    stop_at: { five_hour: 0.80, seven_day: 0.85 }
+    models:
+      task:
+        mechanical: opus-low
+        standard: opus-medium
+        reasoning: opus-high
+      review:
+        mechanical: opus-medium
+        standard: opus-high
+        reasoning: opus-high
+      repair: opus-medium
+
+  agy-claude:
+    harness: agy
+    quota_bucket: claude
+    max_concurrent: 1
+    stop_at: { five_hour: 0.90, seven_day: 0.92 }
+    models:
+      task:
+        mechanical: claude-sonnet-5-5-low
+        standard: claude-sonnet-5-5-medium
+        reasoning: claude-opus-5-5-high
+      review:
+        mechanical: claude-opus-5-5-medium
+        standard: claude-opus-5-5-high
+        reasoning: claude-opus-5-5-high
+      repair: claude-sonnet-5-5-medium
+
+# a route is a list of accounts (policy.prefer applies) or {accounts, prefer}; prefer chooses among
+# the free accounts: order, least-busy, least-headroom or most-headroom
+routes:
+  "task:mechanical": { accounts: [agy-gemini, claude-sub, agy-claude], prefer: least-headroom }
+  "task:standard": [agy-gemini, claude-sub, agy-claude]
+  "task:reasoning": { accounts: [claude-sub, agy-claude, agy-gemini], prefer: most-headroom }
+  "review:mechanical": { accounts: [claude-sub, agy-claude, agy-gemini], prefer: most-headroom }
+  "review:standard": { accounts: [claude-sub, agy-claude, agy-gemini], prefer: most-headroom }
+  "review:reasoning": { accounts: [claude-sub, agy-claude, agy-gemini], prefer: most-headroom }
+  repair: [claude-sub, agy-gemini, agy-claude]
+
+experiments:
+  exp-agy-solo-vs-claude-seats:
+    enabled: true
+    hypothesis: "Solo agy on standard tasks matches claude quality at lower latency"
+    applies_to: "task:standard"
+    assign_by: "hash(task.id)"
+    min_samples_per_arm: 10
+    metrics:
+      - human_defects_per_task
+      - review_findings_per_task
+      - duration_min
+      - rework_rate
+    on_limit: fallback
+    arms:
+      agy-solo: { account: agy-gemini, flow: unit-controller-flow, weight: 50 }
+      claude-seats: { account: claude-sub, flow: unit-controller-flow, weight: 50 }
+
+# where runs and lanes live on this machine; {repo} is the repository's main checkout (these are the defaults)
+paths:
+  runs: "{repo}/.dopflow/runs"
+  worktrees: "{repo}/.dopflow/worktrees"
+
+# how many nodes holding each workflow `lock:` may run at once on this machine; an unlisted lock counts 1
+locks:
+  tests: 2
+
+policy:
+  prefer: least-busy
+  wait_for_reset_up_to_min: 20
+
+# access-level enforcement on this machine; `none` enforces nothing (dop plan shows it per node)
+enforcement:
+  sandbox: none
+  # agent sessions below lane-push run without these variables and without git credential helpers;
+  # exec nodes (dopflow's own lane-push nodes) keep them
+  isolate_credentials: false
+  credential_variables: [SSH_AUTH_SOCK, SSH_ASKPASS, GIT_ASKPASS, GH_TOKEN, GITHUB_TOKEN]
+
+# optional command-bursting section read by `dop-burst` (ignored by dopflow routing):
+# burst:
+#   under_minutes: 3.0
+#   local_workers: 5
+#   default_route: default
+#   targets:
+#     gcp-ultra:
+#       backend: gcp
+#       cpus: 4
+#       memory_gib: 8
+#       limits: { day_usd: 3.0, week_usd: 10.0, month_usd: 35.0 }
+#   routes:
+#     default: { mode: when-busy, prefer: [gcp-ultra] }

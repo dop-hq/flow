@@ -1,0 +1,172 @@
+# A pult console over dopflow: live scheduler lanes, waiting queue, account quotas, run history and
+# agent sessions, read from the JSON `dop status`, `dop report` and `dop session list` print.
+# Start it with `pult --manifest <this file>`.
+# Every command runs in cwd, which pult reads relative to this file: it names the project root.
+
+[pult]
+title = "dopflow"
+cwd = "@CWD@"
+
+[context]
+command = ["dop", "status", "--json", "--context"]
+stages = "stages"
+next = "next"
+refresh = 10
+
+[[views]]
+key = "1"
+title = "Scheduler"
+source = { command = ["dop", "status", "--json"], rows = "units" }
+columns = [
+    "id",
+    "status",
+    "lane",
+    { field = "current_node", label = "node" },
+    "run_id",
+    "title",
+    "error",
+]
+id = "id"
+detail = { command = ["dop", "report", "{run_id}"], format = "markdown" }
+refresh = 5
+
+[[views.actions]]
+key = "c"
+label = "Ask agent"
+chat = "Unit {id} (run {run_id}) is {status} at {current_node}. Inspect it with `dop report {run_id}` and explain what is happening."
+
+[[views.actions]]
+key = "x"
+label = "Close run"
+run = ["dop", "close", "{run_id}"]
+confirm = "typed"
+confirm_field = "run_id"
+
+[[views]]
+key = "2"
+title = "Waiting"
+source = { command = ["dop", "status", "--json"], rows = "waiting" }
+columns = ["id", "reason", "title"]
+id = "id"
+refresh = 5
+
+[[views.actions]]
+key = "m"
+label = "Lift path overlap"
+preview = ["dop", "move", "{id}", "--dry-run"]
+run = ["dop", "move", "{id}"]
+confirm = "yes"
+
+[[views.actions]]
+key = "u"
+label = "Wave move up"
+run = ["dop", "wave", "move", "{id}", "--up"]
+confirm = "yes"
+
+[[views.actions]]
+key = "d"
+label = "Wave move down"
+run = ["dop", "wave", "move", "{id}", "--down"]
+confirm = "yes"
+
+[[views.actions]]
+key = "x"
+label = "Wave drop"
+run = ["dop", "wave", "drop", "{id}"]
+confirm = "typed"
+
+[[views]]
+key = "3"
+title = "Accounts"
+source = { command = ["dop", "status", "--json"], rows = "accounts" }
+columns = [
+    "name",
+    "harness",
+    "active",
+    { field = "max_concurrent", label = "max" },
+    { field = "five_hour_util", label = "5h" },
+    { field = "seven_day_util", label = "7d" },
+    "blocked",
+    "reason",
+]
+id = "name"
+refresh = 5
+
+[[views]]
+key = "4"
+title = "Runs"
+# every run that started at or after this minute; move it forward to see fewer
+source = { command = ["dop", "report", "--json", "--since", "20260101-0000"], rows = "runs" }
+columns = [
+    "run_id",
+    "outcome",
+    "workflow",
+    { field = "cost_usd", label = "cost" },
+    { field = "duration_ms", label = "ms" },
+]
+id = "run_id"
+sort = "-run_id"
+detail = { command = ["dop", "report", "{run_id}"], format = "markdown" }
+refresh = 30
+
+[[views.actions]]
+key = "x"
+label = "Close run"
+run = ["dop", "close", "{run_id}"]
+confirm = "typed"
+confirm_field = "run_id"
+
+[[views]]
+key = "5"
+title = "Sessions"
+# the sessions of the last waves and runs; `/` narrows them: wave:1840  task:0217  node:review
+source = { command = ["dop", "session", "list", "--json", "--last", "5"], rows = "sessions" }
+columns = [
+    "wave",
+    "task",
+    "node",
+    { field = "attempt", label = "#" },
+    "runner",
+    "context",
+    "result",
+    { field = "duration", label = "time" },
+    "ref",
+]
+id = "ref"
+detail = { command = ["dop", "session", "prompt", "{ref}"], format = "markdown" }
+refresh = 30
+
+[[views.actions]]
+key = "p"
+label = "Prompt"
+run = ["dop", "session", "prompt", "{ref}"]
+show = "markdown"
+
+[[views.actions]]
+key = "w"
+label = "Prompt as sent"
+run = ["dop", "session", "prompt", "{ref}", "--raw"]
+show = true
+
+[[views.actions]]
+key = "d"
+label = "Diff to previous"
+run = ["dop", "session", "diff", "{ref}"]
+show = "markdown"
+
+[[views.actions]]
+key = "s"
+label = "Session log"
+run = ["dop", "session", "log", "{ref}"]
+show = "markdown"
+
+[[views.actions]]
+key = "c"
+label = "Ask agent"
+chat = "Read what the agent session {ref} was given and did: `dop session prompt '{ref}'`, `dop session diff '{ref}'` and `dop session log '{ref}'`. Explain how the prompt shaped the result ({result})."
+
+[[actions]]
+key = "R"
+label = "Wave refresh"
+run = ["dop", "wave", "refresh"]
+confirm = "yes"

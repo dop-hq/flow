@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - run: uv run ruff check src tests packages examples
+      - run: uv run mypy
+      - name: Validate the repository workflow and every example
+        run: |
+          uv run dop validate dopflow.yaml --policy examples/policy.yaml
+          uv run dop validate examples/build.yaml --policy examples/policy.yaml
+          uv run dop validate examples/recipes/pr_land.yaml --policy examples/policy.yaml

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dopflow-agy"
+version = "0.1.0"
+description = "Antigravity CLI (agy) runner adapter for dopflow"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["dopflow"]
+
+[project.entry-points."dopflow.harnesses"]
+agy = "dopflow_agy.harness:AgyHarness"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dopflow_agy"]
+
+[tool.uv.sources]
+dopflow = { workspace = true }

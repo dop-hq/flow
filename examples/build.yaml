@@ -1,0 +1,224 @@
+# yaml-language-server: $schema=https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json
+version: 1
+name: build
+entry: build
+
+# build-lanes is a pool reachable from the entry flow, so dop run runs this workflow as one wave
+# run on a wave lane: each unit lands on the wave lane through the land flow, then the wave lands.
+scheduler:
+  land: land
+
+tasks:
+  provider: backlog-md
+  conflict_rule: hard-paths
+
+# the tasks a wave and its fix lanes run: a ready task carrying every label listed here
+intake:
+  status: [ready]
+  labels: []
+
+modules:
+  local-gate:
+    type: exec
+    cmd: "make lint"
+
+  prepare:
+    type: exec
+    cmd: "make prepare"
+
+  baseline-verify:
+    type: exec
+    cmd: "make test"
+
+  # prints {"verify.has_new_reds": true} when a test fails that passes on the base, else false
+  lanes-verify:
+    type: exec
+    cmd: "./scripts/verify {{base.ref}}"
+    outputs: [verify.has_new_reds]
+
+  final-verify:
+    type: exec
+    cmd: "./scripts/verify {{base.ref}}"
+    outputs: [verify.has_new_reds]
+
+  verify-repair:
+    type: agent
+    requires: "llm(repair)"
+    access: worktree-write
+    prompt: "prompts/repair.md"
+
+  # a review of the integrated wave lane: it reports findings and fixes nothing itself
+  integration-review:
+    type: agent
+    requires: "llm(review:reasoning)"
+    access: read-only
+    session: fresh
+    prompt: "prompts/integration-review.md"
+    outputs: [review.findings]
+
+  # turns the review's findings into fix task drafts: it decides their grouping, status and labels
+  fix-triage:
+    type: agent
+    requires: "llm(review:standard)"
+    access: read-only
+    session: fresh
+    prompt: "prompts/fix-triage.md"
+    outputs: [fix.tasks]
+
+  # a wave step: it has no task, so its trailer names the wave
+  fixme-commit:
+    type: exec
+    cmd: |
+      # one trailer line, Dopflow: <wave id> | <run id> | <joke>: dop audit reads the first two
+      # fields, the joke is picked by the wave id's checksum. Drop " | $joke" to leave it out.
+      task={{wave.id}} run={{run.id}}
+      joke=$(printf '%s\n' \
+        '🤖 Reviewed-by: an agent who read the diff, unlike some humans' \
+        '🧪 Tested-by: the gate, which has no feelings to hurt' \
+        '✅ Approved-by: exit code 0' \
+        '🕵️ Alibi: dop audit <sha>' \
+        '🦾 Signed-off-by: a state machine' \
+        '☕ Coffee-consumed: 0 l' \
+        | awk -v n="$(printf %s "$task" | cksum | cut -d' ' -f1)" '{l[NR]=$0} END {print l[n % NR + 1]}')
+      git commit -am fixme --allow-empty \
+        --trailer "Dopflow: $task | $run | $joke"
+
+  finish:
+    type: exec
+    cmd: "make finish"
+
+  # splits the tasks of a unit into packages; a pool runs it once per unit of several tasks
+  # (units.by: parent or label), before the unit's first pass. A unit of one task runs no split.
+  unit-split:
+    type: agent
+    requires: "llm(review:standard)"
+    access: read-only
+    session: fresh
+    prompt: "prompts/unit-split.md"
+    outputs: [unit.packages]
+
+  unit-controller:
+    type: agent
+    requires: "llm(task:{{task.tier}})"
+    access: worktree-write
+    prompt: "prompts/unit-controller.md"
+    outputs: [controller.handback]
+
+  implementer:
+    type: agent
+    requires: "llm(task:{{task.tier}})"
+    access: worktree-write
+    prompt: "prompts/implementer.md"
+    outputs: [implementer.manifest]
+
+  task-reviewer:
+    type: agent
+    requires: "llm(role:reviewer, tier:{{task.tier}})"
+    access: read-only
+    session: fresh
+    prompt: "prompts/reviewer.md"
+    outputs: [review.findings]
+
+  task-commit:
+    type: exec
+    access: worktree-write
+    cmd: |
+      # one trailer line, Dopflow: <task ids> | <run id> | <joke>: dop audit reads the first two
+      # fields, the joke is picked by the task ids' checksum. A package of several tasks names them
+      # all, comma-separated, lead first. Drop " | $joke" to leave it out.
+      task={{package.ids}} run={{run.id}}
+      joke=$(printf '%s\n' \
+        '🤖 Reviewed-by: an agent who read the diff, unlike some humans' \
+        '🧪 Tested-by: the gate, which has no feelings to hurt' \
+        '✅ Approved-by: exit code 0' \
+        '🕵️ Alibi: dop audit <sha>' \
+        '🦾 Signed-off-by: a state machine' \
+        '☕ Coffee-consumed: 0 l' \
+        | awk -v n="$(printf %s "$task" | cksum | cut -d' ' -f1)" '{l[NR]=$0} END {print l[n % NR + 1]}')
+      git commit -am {{task.id}} \
+        --trailer "Dopflow: $task | $run | $joke"
+
+  # a review is a role: an agent or exec module whose declared output is review.findings
+  review-defect:
+    type: agent
+    requires: "llm(review:{{task.tier}})"
+    access: read-only
+    session: fresh
+    prompt: "prompts/review-defect.md"
+    outputs: [review.findings]
+
+  review-tests:
+    type: exec
+    access: read-only
+    cmd: "./scripts/review-tests {{base.ref}}"
+    outputs: [review.findings]
+
+  task-push:
+    type: exec
+    access: lane-push
+    cmd: "git push origin HEAD"
+
+  # lands a unit lane on the wave lane, and the wave lane on the base (base.ref names the wave lane in
+  # a unit run). The units of a pool are cut from the same wave-lane head and land one after another,
+  # so each rebases onto the base as it is now, under the lock, before it fast-forwards the base; a
+  # rebase that conflicts fails the unit run, and its unit does not land.
+  merge:
+    type: exec
+    access: base-write
+    lock: base
+    cmd: "git rebase -q {{base.ref}} && git -C {{base.dir}} merge -q --ff-only {{lane.branch}}"
+
+flows:
+  land:
+    - use: merge
+
+  unit-controller-flow:
+    - use: unit-controller
+
+  task-steps:
+    - use: implementer
+    - use: task-reviewer
+      on_findings: { goto: implementer, session: resume, max: 2 }
+    - use: task-commit
+    - use: review-defect
+      on_findings: { goto: implementer, session: resume, then: task-commit, max: 2 }
+    - use: review-tests
+      when: "diff.touches_tests"
+      on_findings: { goto: implementer, session: resume, then: task-commit, max: 1 }
+    - use: task-push
+
+  build:
+    - use: local-gate
+      when: "run.fresh"
+    - use: prepare
+    - use: baseline-verify
+    - id: build-lanes
+      type: pool
+      concurrency: 3
+      items: "wave.units"
+      land_per: unit
+      split: unit-split
+      run: unit-controller-flow
+    - use: lanes-verify
+      on_fail: { call: verify-repair, when: "verify.has_new_reds", max: 1 }
+    - use: fixme-commit
+    - use: integration-review
+    - use: fix-triage
+    # creates the triage's drafts on the board; its labels carry every label intake.labels requires
+    - id: file-fixes
+      type: file-tasks
+      from: fix.tasks
+      into: fix.created
+      labels: ["fix", "wave:{{wave.id}}"]
+    # the pool reads each created task again: the intake keeps the todo ones, those for a person, out
+    - id: fix-lanes
+      type: pool
+      when: "fix.created"
+      concurrency: 3
+      items: "fix.created"
+      land_per: unit
+      split: unit-split
+      run: unit-controller-flow
+    - use: final-verify
+      on_fail: { call: verify-repair, when: "verify.has_new_reds", max: 1 }
+    - use: finish

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dopflow-claude"
+version = "0.1.0"
+description = "Claude Code runner adapter for dopflow"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["dopflow"]
+
+[project.entry-points."dopflow.harnesses"]
+claude = "dopflow_claude.harness:ClaudeHarness"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dopflow_claude"]
+
+[tool.uv.sources]
+dopflow = { workspace = true }

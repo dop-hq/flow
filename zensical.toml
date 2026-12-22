@@ -1,0 +1,100 @@
+# Docs site: `uv run --group docs zensical serve` previews, `uv run --group docs zensical build --strict` checks.
+# Rules for pages, links and diagrams: docs/contributing/documentation.md
+[project]
+site_name = "dopflow"
+site_description = "Deterministic Orchestration Pipeline for coding agents"
+repo_url = "https://github.com/dop-hq/flow"
+docs_dir = "docs"
+site_dir = "site"
+extra_css = ["stylesheets/extra.css"]
+exclude_docs = """
+/spikes/
+"""
+nav = [
+  { "Home" = "index.md" },
+  { "Reference" = [
+    "reference/architecture.md",
+    "reference/workflow.md",
+    "reference/tasks.md",
+    "reference/scheduler.md",
+    "reference/pr-live.md",
+    "reference/policy.md",
+    "reference/format.md",
+    "reference/cli.md",
+    "reference/runs.md",
+    "reference/api.md",
+  ] },
+  { "Recipes" = [
+    "recipes/agent-board-writes.md",
+    "recipes/cross-model-review.md",
+    "recipes/pm-agent-setup.md",
+    "recipes/pm-agent-manual.md",
+    "recipes/writing-a-plugin.md",
+    "recipes/entire-trail-findings.md",
+    "recipes/pr-landing.md",
+  ] },
+  { "Product" = [
+    "product/ROADMAP.md",
+    "product/DECISIONS.md",
+  ] },
+  { "Architecture" = [
+    "adr/0001-architecture.md",
+    "adr/0002-pdca-loop.md",
+    "adr/0003-optional-outputs.md",
+    "adr/0004-evidence-not-enforcement.md",
+    "adr/0005-wave-model.md",
+    "adr/0006-rule-language.md",
+    "adr/0007-audit-and-telemetry.md",
+    "adr/0008-node-commits-and-merge-landing.md",
+    "adr/0009-pm-agent.md",
+    "adr/0010-switch-step.md",
+    "adr/0011-external-runtime-state.md",
+    "adr/0012-session-commands.md",
+  ] },
+  { "Contributing" = [
+    "contributing/index.md",
+    "contributing/documentation.md",
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "navigation.indexes",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+toc.permalink = true
+pymdownx.highlight = {}
+pymdownx.inlinehilite = {}
+pymdownx.snippets = { base_path = ["."], check_paths = true }
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+members_order = "source"
+show_source = false
+show_root_heading = true
+show_symbol_type_heading = true

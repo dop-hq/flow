@@ -1,0 +1,1686 @@
+"""The wave run (ADR-0005): `dop run` on a workflow whose entry flow reaches a pool step.
+
+One wave run walks the entry flow and the land flow on a wave lane cut from the base. Its steps see
+`wave.id` and `wave.units`, never a task. A pool step starts one unit run per unit, at most its
+`concurrency` at once (capped by the accounts' combined `max_concurrent`), each through
+`StepEngine.run` with its own journal and a unit lane cut from the wave lane's head; a unit run
+that ends ok has landed on the wave lane through `scheduler.land`. A unit that fails or parks its
+task does not land and leaves its siblings running; the pool ends ok and delivers `<pool id>.landed`
+and `<pool id>.not_landed`. When the wave lands on its base, every task whose unit landed gets
+`landed`; when the wave fails after that, they get `failure`.
+
+A unit of several tasks (`units.by: parent` or `label`) runs the pool's flow once per task on its
+unit lane, in dependency order: `task.*` is the pass's task, `unit.*` the whole unit. The pool's
+`land_per` lands the unit once after its last task (`unit`, the default) or after each task (`task`).
+A task whose pass fails or parks stops the unit: later tasks do not start, the unit does not land,
+and its lane stays for a later unit run of the unit.
+
+A unit run that parks on an account limit is resumable: while the account's reset lies within
+`policy.wait_for_reset_up_to_min`, the pool waits for it and then continues the unit run with its
+sessions, and units on other accounts go on meanwhile. A reset beyond that wait holds the unit: the
+pool starts no further unit, and once no unit run runs, the wave run parks, interrupted, unless the
+reset has come within the wait by then.
+
+A wave run resumes from its journal. `dop run` and `dop resume` continue the interrupted wave run of
+the runs directory before they start a new one, and `dop resume` also continues a failed one of the
+workflow, whose failed node runs again once a person repaired the wave lane. The wave's steps replay
+from the journal as any run's do. A pool that had started reads its units from the journal and
+evaluates its `items:` again only if it had not, and one with `intake: live` goes on taking in what
+the intake admits: a unit run that ended is skipped and read from its
+journal, a closed one counts as not landed and its task gets `failure`, an interrupted one continues
+with its sessions, and a unit that had not started starts.
+
+While a wave runs, `<runs-dir>/scheduler.json` names it and its unit runs; `dop status` reads it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from dopflow import __version__
+from dopflow.engine.context import _task_context
+from dopflow.engine.edges import _FAILURE_KEYS, truncate_tail
+from dopflow.engine.errors import (
+    IntakeRefused,
+    ResumeConfigChanged,
+    _FlowFailure,
+    _RunParked,
+    _TaskParked,
+)
+from dopflow.engine.host import EngineHost
+from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
+from dopflow.engine.resume_config import unaccepted_changes
+from dopflow.engine.run_files import _journal_source_changes, _keep_source, _running_code_checkout
+from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, open_criteria
+from dopflow.journal import (
+    STATE_FILE,
+    ConfigChange,
+    EventJournal,
+    JournalEvent,
+    KeptOut,
+    LandedHeldEvent,
+    MetCriteria,
+    PoolEndedEvent,
+    PoolIntakeEvent,
+    PoolOrderEvent,
+    PoolPass,
+    PoolStartedEvent,
+    PoolStoppingEvent,
+    PoolUnitAddedEvent,
+    PoolUnitDroppedEvent,
+    PoolUnitMovedEvent,
+    ResumeChangesAcceptedEvent,
+    ResumeConfigChangedEvent,
+    RunCompletedEvent,
+    RunStartedEvent,
+    RunState,
+    UnitRunEndedEvent,
+    UnitRunParkedEvent,
+    UnitRunStartedEvent,
+    kept_lane_tasks,
+    list_run_journals,
+    new_run_id,
+    open_unit_runs,
+    pool_passes,
+    read_state,
+    run_segments_ms,
+    scheduler_alive,
+    utc_now_iso,
+)
+from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
+from dopflow.processes import process_identity
+from dopflow.protocols import RouteRequest, Task, Workspace
+from dopflow.routing import accounts_cap
+from dopflow.rules import (
+    PoolIntake,
+    PoolOrder,
+    Unit,
+    in_dependency_order,
+    pool_start_order,
+    select_tasks,
+)
+from dopflow.schema import StepSpec
+from dopflow.stops import stop_requested
+from dopflow.validation import all_prompt_texts
+from dopflow.wave_commands import (
+    POOL_COMMANDS,
+    WaveAddCommand,
+    WaveDropCommand,
+    WaveMoveCommand,
+    WaveRefreshCommand,
+    mark_wave_command_done,
+    open_wave_commands,
+    stopped_task,
+    units_to_load,
+    units_to_take_back,
+)
+
+if TYPE_CHECKING:
+    from dopflow.engine.core import RunOutcome
+
+log = logging.getLogger(__name__)
+
+WAVE_UNITS = "wave.units"
+"""The `items:` of a pool that runs the wave's own units."""
+
+_PoolWaitHook = Callable[
+    [dict[asyncio.Task["UnitEnd"], str], float],
+    Awaitable[list[asyncio.Task["UnitEnd"]]],
+]
+_pool_wait_hook: ContextVar[_PoolWaitHook | None] = ContextVar("dopflow_pool_wait_hook", default=None)
+
+
+class WaveRefused(RuntimeError):
+    """A wave cannot start or continue: the workflow asks for what a wave run does not support, a
+    wave run waits in the runs directory that this workflow cannot continue or that a person must
+    resume or close first, or another scheduler or wave runs there."""
+
+
+class NoWaveToResume(Exception):
+    """`dop resume` finds no interrupted wave run, and no failed one of the workflow, to continue."""
+
+
+class EmptyWave(Exception):
+    """The intake admits no task, so no wave starts."""
+
+
+class UnitEnd(BaseModel):
+    """How one unit of a pool ended; `status` as `UnitRunEndedEvent` names it, or `interrupted`
+    for a unit run parked on an account limit that its pool holds when the wave run parks."""
+
+    unit_id: str
+    pool: str
+    flow: str | None = None  # the flow the unit run walks
+    run_id: str | None = None
+    landed: bool
+    status: str
+    error: str | None = None
+    parked_account: str | None = None  # status `interrupted`: the account the unit run waits for
+    parked_until: int | None = None  # when that account frees up, epoch seconds
+    landed_tasks: list[str] = Field(default_factory=list)  # the unit's tasks that reached the wave lane
+    met_criteria: dict[str, MetCriteria] = Field(default_factory=dict)  # per task, met agent criteria from its pass
+
+
+class WaveOutcome(BaseModel):
+    """The end of a wave run. `landed` is true when the wave landed on its base; `units` lists each
+    unit of each pool as it ended."""
+
+    run_id: str
+    ok: bool
+    landed: bool = False
+    parked: bool = False  # the wave run ended interrupted on an account limit
+    parked_account: str | None = None
+    parked_until: int | None = None
+    error: str | None = None
+    units: list[UnitEnd] = Field(default_factory=list)
+    events_path: Path
+    state: RunState
+
+
+def _unit_tasks_map(units: list[Unit]) -> dict[str, list[str]]:
+    """The tasks of each unit that is not its own one task, as the journal records them."""
+    return {u.id: list(u.tasks) for u in units if u.tasks != [u.id]}
+
+
+def _ended_landed_tasks(ev: UnitRunEndedEvent, unit_tasks: list[str]) -> list[str]:
+    """The tasks of a unit that reached the wave lane according to its `unit_run_ended`: the ones it
+    names, else all of them for a unit that landed (a journal that predates `landed_tasks`)."""
+    return list(ev.landed_tasks) or (list(unit_tasks) if ev.landed else [])
+
+
+def wave_lane(run_id: str) -> str:
+    """The lane of the wave run `run_id`."""
+    return f"wave-{run_id}"
+
+
+def interrupted_waves(runs_dir: Path) -> list[EventJournal]:
+    """Wave runs in `runs_dir` that started and neither ended nor were closed, oldest first; a wave
+    that a live process runs (`scheduler.json`) is running, not interrupted."""
+    sched = read_state(runs_dir)
+    live = sched.get("wave") if sched is not None and scheduler_alive(sched) else None
+    return [
+        journal
+        for journal in list_run_journals(runs_dir)
+        if journal.run_id != live
+        and (state := journal.reconstruct()).wave_units is not None
+        and state.status == "interrupted"
+    ]
+
+
+def failed_waves(runs_dir: Path) -> list[EventJournal]:
+    """Wave runs in `runs_dir` that ended failed and were neither resumed to a landing nor closed,
+    oldest first."""
+    return [
+        journal
+        for journal in list_run_journals(runs_dir)
+        if (state := journal.reconstruct()).wave_units is not None and state.status == "failed"
+    ]
+
+
+def _open_units_note(runs_dir: Path, wave_run: str) -> str:
+    """The open unit runs `dop close` closes with the wave run `wave_run`, as a sentence part."""
+    units = open_unit_runs(runs_dir, wave_run)
+    if not units:
+        return ""
+    named = ", ".join(f"{j.run_id} ({state.only_task})" for j, state in units)
+    return (
+        f"; that closes its open unit runs {named} as well, and their tasks keep the board status "
+        "their start gave them, so the intake takes them into a later wave once you set them back"
+    )
+
+
+def interrupted_wave_message(runs_dir: Path, journal: EventJournal) -> str:
+    """Why this workflow cannot continue the interrupted wave run of `journal`: another workflow
+    started it. Names `dop close`, the open unit runs it closes too, and their tasks' board status."""
+    workflow = journal.reconstruct().workflow
+    return (
+        f"wave run {journal.run_id} of workflow '{workflow}' is interrupted, and only that workflow "
+        f"continues it; close it with dop close {journal.run_id} to start a new wave"
+        + _open_units_note(runs_dir, journal.run_id)
+    )
+
+
+def failed_wave_message(runs_dir: Path, journal: EventJournal, *, workflow: str | None = None) -> str:
+    """Why no wave starts while the wave run of `journal` is failed: repair its wave lane and
+    continue it with `dop resume`, or close it with `dop close`. When another workflow than
+    `workflow` started it, only that workflow continues it, so the message names `dop close`."""
+    started_by = journal.reconstruct().workflow
+    if workflow is not None and started_by != workflow:
+        return (
+            f"wave run {journal.run_id} of workflow '{started_by}' failed and is neither landed nor closed, "
+            f"and only that workflow continues it; close it with dop close {journal.run_id} to start a new wave"
+            + _open_units_note(runs_dir, journal.run_id)
+        )
+    return (
+        f"wave run {journal.run_id} failed and is neither landed nor closed; repair its wave lane and "
+        f"continue it with dop resume, or close it with dop close {journal.run_id} to start a new wave"
+        + _open_units_note(runs_dir, journal.run_id)
+    )
+
+
+class _WaveStateFile:
+    """`<runs-dir>/scheduler.json` while a wave runs: the wave run and its unit runs, in the shape
+    the scheduler writes, so `dop status`, `dop tail` and `dop close` see them."""
+
+    def __init__(self, engine: WaveMixin, run_id: str) -> None:
+        self.engine = engine
+        self.run_id = run_id
+        self.path = engine.runs_dir / STATE_FILE
+        self.started_at = utc_now_iso()
+        self.lanes = 1
+        self.units: dict[str, dict[str, Any]] = {}
+        self.stopped = False
+        self._lock = threading.Lock()
+
+    def refuse_if_taken(self) -> None:
+        other = read_state(self.engine.runs_dir)
+        if other is not None and other.get("pid") != os.getpid() and scheduler_alive(other):
+            raise WaveRefused(f"another scheduler (pid {other.get('pid')}) is running on {self.engine.runs_dir}")
+
+    def stopping(self) -> bool:
+        """Whether an operator asked this wave to start no further unit (`dop stop`)."""
+        return stop_requested(self.engine.runs_dir, pid=os.getpid(), started_at=self.started_at)
+
+    def refresh(self) -> None:
+        """Write what changed since the last write, from the quota windows already known: called
+        after each journal event, so it starts no probe. A stopped wave's file stays as it is, and a
+        write that fails leaves the run alone."""
+        if self.stopped:
+            return
+        try:
+            self.write(probe=False)
+        except Exception as exc:  # noqa: BLE001 - the file only informs; it never fails a run
+            log.warning("cannot write %s: %s", self.path, exc)
+
+    async def keep_current(self, interval_s: float) -> None:
+        """Every `interval_s` seconds until cancelled, read the quota windows off the event loop
+        and write the file: a session reports its window and a reset passes without an event."""
+        while True:
+            await asyncio.sleep(interval_s)
+            if self.engine.router is not None:
+                await self.engine.router.refresh_windows()
+            self.refresh()
+
+    def write(self, *, stop_reason: str | None = None, stopped: bool = False, probe: bool = True) -> None:
+        self.stopped = stopped
+        router = self.engine.router
+        payload = {
+            "pid": os.getpid(),
+            "process": process_identity(os.getpid()),
+            "workflow": self.engine.workflow.name,
+            "wave": self.run_id,
+            "started_at": self.started_at,
+            "updated_at": utc_now_iso(),
+            "stopped_at": utc_now_iso() if stopped else None,
+            "stop_reason": stop_reason if stopped else None,
+            "lanes": self.lanes,
+            "land": self.engine.workflow.scheduler.land if self.engine.land else None,
+            "units": self.units,
+            "soft_stop": True,
+            "stopping": not stopped and self.stopping(),
+            "wave_commands": list(POOL_COMMANDS),
+            "waiting": [],
+            "accounts": [a.model_dump() for a in router.account_statuses(probe=probe)] if router is not None else [],
+        }
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.path)
+
+
+def _dedup_changes(changes: list[ConfigChange]) -> list[ConfigChange]:
+    """Deduplicate configuration changes by `(item, old, new)` while preserving order."""
+    seen: set[tuple[str, str | None, str | None]] = set()
+    out: list[ConfigChange] = []
+    for change in changes:
+        key = (change.item, change.old, change.new)
+        if key not in seen:
+            seen.add(key)
+            out.append(change)
+    return out
+
+
+class WaveMixin(EngineHost):
+    """The wave run of a `StepEngine` and its pool steps.
+
+    A mixin of `StepEngine`: it reads the engine's attributes and calls its other methods."""
+
+    if TYPE_CHECKING:
+        runs_dir: Path
+        land: bool
+        workflow_path: Path | None
+        workflow_source: bytes | None
+        policy_path: Path | None
+        policy_source: bytes | None
+        on_journal_event: Any
+        on_resume_plan: Any
+        _wave_state: _WaveStateFile | None
+        wave_state_refresh_s: float
+        _wave_units_ended: list[UnitEnd]
+        wave_poll_s: float
+        intake_poll_s: float
+        _wave_only: bool
+
+    def _journal_listener(self) -> Callable[[JournalEvent], None]:
+        """What each journal of this engine's runs reports its events to: `on_journal_event`, and
+        the state file of the wave this engine runs, which follows node starts and ends."""
+        outer = self.on_journal_event
+
+        def listen(ev: JournalEvent) -> None:
+            if outer is not None:
+                outer(ev)
+            if self._wave_state is not None:
+                self._wave_state.refresh()
+
+        return listen
+
+    # -------------------------------------------------------------- start
+
+    def refuse_wave(self) -> None:
+        """Raise `WaveRefused` when this workflow's wave cannot start in the runs directory."""
+        prompts = all_prompt_texts(self.workflow, self.workflow_dir)
+        problems = self.workflow.wave_read_problems(prompts)
+        if problems:
+            raise WaveRefused(f"{problems[0]} (dop validate lists every such read)")
+
+    def wave_to_continue(self, *, resume: bool) -> EventJournal | None:
+        """The wave run `run_wave` continues instead of starting a wave, or None to start one.
+
+        The interrupted wave run of the runs directory comes first. A failed one blocks a new wave;
+        only `resume` continues it, and only one of this workflow (the latest). Raises `WaveRefused`
+        for a wave run that blocks a new wave and that this call does not continue, including a
+        failed one of another workflow that `resume` finds no wave run of its own beside."""
+        waiting = interrupted_waves(self.runs_dir)
+        if waiting:
+            if waiting[-1].reconstruct().workflow != self.workflow.name:
+                raise WaveRefused(interrupted_wave_message(self.runs_dir, waiting[-1]))
+            return waiting[-1]
+        failed = failed_waves(self.runs_dir)
+        if not failed:
+            return None
+        if resume:
+            ours = [j for j in failed if j.reconstruct().workflow == self.workflow.name]
+            if ours:
+                return ours[-1]
+        raise WaveRefused(failed_wave_message(self.runs_dir, failed[-1], workflow=self.workflow.name))
+
+    def wave_units(self, only_task: str | None = None) -> list[Unit]:
+        """The units of a wave that starts now: the unit holding `only_task`, which the intake must
+        admit, else every unit the intake admits, in board order; each unit's tasks in dependency
+        order."""
+        if self.tasks is None:
+            if only_task is None:
+                raise WaveRefused("a wave reads its units from a task board; pass --tasks or --only")
+            return self.rules.units([Task(id=only_task, title=only_task)])
+        if only_task is not None:
+            task = self.tasks.get_task(only_task)
+            if (reason := self.rules.intake(task)) is not None:
+                raise IntakeRefused(
+                    f"{task.id} not admitted by intake: {reason}; "
+                    "change the task on the board so the intake admits it, then run it again"
+                )
+        admitted, _ = select_tasks(self.tasks.list_tasks(), self.rules)
+        units = self.rules.units(admitted)
+        if only_task is not None:
+            units = [u for u in units if only_task in u.tasks]
+        by_id = {t.id: t for t in admitted}
+        try:
+            return [Unit(id=u.id, tasks=[t.id for t in in_dependency_order([by_id[i] for i in u.tasks])]) for u in units]
+        except ValueError as exc:
+            raise WaveRefused(f"a unit cannot run its tasks in order: {exc}") from exc
+
+    def _open_pool_unit_changes(
+        self, wave_events: list[JournalEvent]
+    ) -> tuple[list[ConfigChange], list[ConfigChange]]:
+        """Configuration changes and unaccepted changes of every interrupted unit run inside an
+        open pool of `wave_events`, inspected before the wave journals `run_started` or runs any step."""
+        changes: list[ConfigChange] = []
+        unaccepted: list[ConfigChange] = []
+        pool_nids = list(
+            dict.fromkeys(ev.node_id for ev in wave_events if isinstance(ev, PoolStartedEvent))
+        )
+        for pool_nid in pool_nids:
+            for prior in pool_passes(wave_events, pool_nid):
+                if prior.ended is not None:
+                    continue
+                for unit_id in prior.units:
+                    if unit_id in prior.unit_ends:
+                        continue
+                    unit_run_id = prior.unit_runs.get(unit_id)
+                    if not unit_run_id:
+                        continue
+                    unit_journal = EventJournal(self.runs_dir / unit_run_id)
+                    if not unit_journal.events_path.is_file():
+                        continue
+                    unit_events = unit_journal.read_events()
+                    if unit_journal.reconstruct().status != "interrupted":
+                        continue
+                    first_task_id = (prior.unit_tasks.get(unit_id) or [unit_id])[0]
+                    task: Task | None = None
+                    if self.tasks is not None:
+                        with contextlib.suppress(KeyError):
+                            task = self.tasks.get_task(first_task_id)
+                    else:
+                        task = Task(id=first_task_id, title=first_task_id)
+                    unit_changes = self._resume_changes(
+                        unit_events, task=task, lane=f"lane-{unit_id}", base=self.base_ref
+                    )
+                    changes.extend(unit_changes)
+                    unaccepted.extend(unaccepted_changes(unit_events, unit_changes))
+        return _dedup_changes(changes), _dedup_changes(unaccepted)
+
+    async def run_wave(self, *, only_task: str | None = None, resume: bool = False) -> WaveOutcome:
+        """Run this wave workflow as one wave run, or continue the wave run that waits.
+
+        Refuses what it cannot start (`refuse_wave`). An interrupted wave run of the runs directory
+        is continued from its journal, and with `resume` so is a failed one of this workflow; a
+        failed one otherwise blocks (`wave_to_continue`). Else it fixes the wave's units, then walks
+        the entry flow and, unless `--no-land`, the land flow on the wave lane. Raises `EmptyWave`,
+        starting nothing, when the intake admits no task, and `NoWaveToResume` when `resume` finds
+        no wave run to continue. However the wave run ends, its board writes are committed."""
+        reason = "dopflow wave run"
+        try:
+            outcome = await self._run_wave(only_task=only_task, resume=resume)
+            reason = f"dopflow wave run {outcome.run_id}"
+            return outcome
+        finally:
+            self._commit_board(reason, scope="wave")
+
+    async def _run_wave(self, *, only_task: str | None, resume: bool) -> WaveOutcome:
+        """`run_wave` without the board commit at its end."""
+        state_file = _WaveStateFile(self, "")
+        state_file.refuse_if_taken()  # first: a wave another process runs is no interrupted one
+        self.refuse_wave()
+        waiting = self.wave_to_continue(resume=resume)
+        if waiting is None and resume:
+            raise NoWaveToResume("no interrupted or failed wave run to continue; dop run starts a new wave")
+        if waiting is not None and only_task is not None:
+            raise WaveRefused(
+                f"wave run {waiting.run_id} waits to be continued, which dop run does without --only; "
+                f"--only starts a new wave, so close it first with dop close {waiting.run_id}"
+            )
+        if self.router is None:
+            self.default_harness()  # stops before the first node when no harness resolves
+        actor = self.actor()
+        resume_plan: list[ResumePlanItem] = []
+        resume_changes: list[ConfigChange] = []
+        unaccepted: list[ConfigChange] = []
+        stop_unaccepted: list[ConfigChange] = []
+        if waiting is not None:
+            journal = waiting
+            events_before = journal.read_events()
+            before = journal.reconstruct()
+            units = list(before.wave_units or [])
+            self._wave_only = any(isinstance(e, RunStartedEvent) and e.wave_only for e in events_before)
+            unit_tasks = {k: list(v) for k, v in (before.wave_unit_tasks or {}).items()}
+            resume_changes = self._resume_changes(
+                events_before, task=None, lane=wave_lane(journal.run_id), base=self.base_ref
+            )
+            unaccepted = unaccepted_changes(events_before, resume_changes)
+            unit_changes, unit_unaccepted = self._open_pool_unit_changes(events_before)
+            plan_changes = _dedup_changes([*resume_changes, *unit_changes])
+            stop_unaccepted = _dedup_changes([*unaccepted, *unit_unaccepted])
+            change_action: Literal["warn", "stop", "accept"] = "warn"
+            if self.workflow.resume.on_change == "stop" and stop_unaccepted:
+                change_action = "accept" if self.accept_changes else "stop"
+            elif self.accept_changes and stop_unaccepted:
+                change_action = "accept"
+            resume_plan = _describe_resume_plan(
+                before,
+                router=self.router,
+                harness_override=self.harness_override,
+                on_harness_switch=self.on_harness_switch,
+                changes=plan_changes,
+                change_action=change_action,
+            )
+        else:
+            found = self.wave_units(only_task)
+            if not found:
+                raise EmptyWave("the intake admits no task: no wave starts")
+            units = [u.id for u in found]
+            self._wave_only = only_task is not None
+            unit_tasks = _unit_tasks_map(found)
+            journal = EventJournal(self.runs_dir / new_run_id(runs_dir=self.runs_dir))
+        resumed = waiting is not None
+        if resume_plan and self.on_resume_plan is not None:
+            self.on_resume_plan(resume_plan)
+        if resumed and self.workflow.resume.on_change == "stop" and stop_unaccepted and not self.accept_changes:
+            raise ResumeConfigChanged(
+                journal.run_id, stop_unaccepted, command=self._accept_command(only_task=None, wave=True)
+            )
+        started_monotonic = time.monotonic()
+        journal.listener = self._journal_listener()
+        land_branch = (
+            self._render_land_branch({"wave": {"id": journal.run_id, "units": list(units)}, "run": {"id": journal.run_id}})
+            or ""
+        )
+        if land_branch and self.workspace is not None:
+            check_target = getattr(self.workspace, "check_branch_target", None)
+            if check_target is not None:
+                try:
+                    check_target(land_branch)
+                except Exception as exc:
+                    raise WaveRefused(str(exc)) from exc
+        wave = WaveInfo(id=journal.run_id, units=units, unit_tasks=unit_tasks, land_branch=land_branch)
+        self._wave_by_run[journal.run_id] = wave
+        state_file.run_id = journal.run_id
+        self._wave_state = state_file
+        lane = wave_lane(journal.run_id)
+        ws = (
+            self.workspace.acquire(lane, self.base_ref)
+            if self.workspace is not None
+            else Workspace(lane=lane, path=self.workflow_dir, base_name=self.base_ref)
+        )
+        # the wave's stand-in task: it keys the wave's nodes and is no board task
+        task = Task(id=journal.run_id, title=f"wave {journal.run_id}")
+        workflow_file = (
+            _keep_source(journal.run_dir, "workflow", self.workflow_path, self.workflow_source)
+            if self.workflow_path is not None and self.workflow_source is not None
+            else None
+        )
+        policy_file = (
+            _keep_source(journal.run_dir, "policy", self.policy_path, self.policy_source)
+            if self.policy_path is not None and self.policy_source is not None
+            else None
+        )
+        code_commit, code_dirty = _running_code_checkout()
+        journal.append(
+            RunStartedEvent(
+                run_id=journal.run_id,
+                workflow=self.workflow.name,
+                entry=self.workflow.entry,
+                workflow_file=workflow_file,
+                policy_file=policy_file,
+                dopflow_version=__version__,
+                dopflow_commit=code_commit,
+                dopflow_dirty=code_dirty,
+                route_override=self.router.route_override if self.router is not None else None,
+                base_commit=ws.base_ref,
+                base_name=ws.base_name,
+                resumed=resumed,
+                wave_units=units,
+                wave_unit_tasks=unit_tasks or None,
+                wave_only=only_task,
+                actor=actor,
+                recorded_outputs=self.workflow.recorded_outputs or None,
+            )
+        )
+        _journal_source_changes(
+            journal,
+            workflow_file=workflow_file,
+            workflow_path=self.workflow_path,
+            policy_file=policy_file,
+            policy_path=self.policy_path,
+        )
+        if resumed and resume_changes:
+            journal.append(ResumeConfigChangedEvent(run_id=journal.run_id, changes=resume_changes))
+            if self.accept_changes and unaccepted:
+                journal.append(
+                    ResumeChangesAcceptedEvent(run_id=journal.run_id, changes=resume_changes, actor=actor)
+                )
+        state_file.write()
+        # read after this start is journaled: a failed wave run's last failed node runs again
+        run = LiveRun(task=task, ws=ws, journal=journal, replay=journal.replay_log(), fresh=not resumed, wave=wave)
+        if not resumed:
+            self._notify_round_started(journal, units)
+        run_units: list[UnitEnd] = []
+        self._wave_units_ended = run_units
+
+        ok = True
+        error: str | None = None
+        parked: _RunParked | None = None
+        land = self.workflow.scheduler.land if self.land else None
+        landed = False
+        refresher = asyncio.create_task(state_file.keep_current(self.wave_state_refresh_s))
+        try:
+            for flow_name in (self.workflow.entry, *([land] if land else [])):
+                if flow_name == land and wave.land_branch:
+                    try:
+                        land_ws = self._acquire_land_branch(wave.land_branch, self.base_ref)
+                    except Exception as exc:  # noqa: BLE001 - workspace provider failure must end the wave cleanly
+                        raise _FlowFailure(f"cannot acquire integration branch '{wave.land_branch}': {exc}") from None
+                    run.ws = run.ws.model_copy(
+                        update={"base_dir": land_ws.path, "base_name": land_ws.branch or wave.land_branch}
+                    )
+                    ws = run.ws
+                await self._run_flow(run, flow_name=flow_name)
+                landed = flow_name == land
+        except _FlowFailure as exc:
+            ok, error = False, str(exc)
+        except _TaskParked as exc:
+            ok, error = False, f"a wave step delivered task.park, and a wave has no task to park: {exc.park.reason}"
+        except _RunParked as exc:
+            parked = exc
+        except asyncio.CancelledError:
+            state_file.write(stopped=True, stop_reason="cancelled; the wave run is interrupted")
+            raise
+        except ResumeConfigChanged as exc:
+            state_file.write(stopped=True, stop_reason=str(exc))
+            raise
+        finally:
+            refresher.cancel()
+        if parked is not None:
+            state_file.write(stopped=True, stop_reason=str(parked))
+            return WaveOutcome(
+                run_id=journal.run_id,
+                ok=False,
+                parked=True,
+                parked_account=parked.account,
+                parked_until=parked.until,
+                error=str(parked),
+                units=run_units,
+                events_path=journal.events_path,
+                state=journal.reconstruct(),
+            )
+        # the wave's duration sums its segments: the ones before this start come from the journal
+        prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
+        journal.append(
+            RunCompletedEvent(
+                run_id=journal.run_id,
+                ok=ok,
+                duration_ms=prior_ms + int((time.monotonic() - started_monotonic) * 1000),
+                error=error,
+            )
+        )
+        error = self._wave_transitions(run, ok=ok, landed=landed, error=error)
+        self._notify_round_ended(run, ok=ok, landed=landed and ok, error=error, units=units)
+        self._release_lane(task, ws, journal, ok=ok, landed=landed)
+        state_file.write(stopped=True, stop_reason="the wave ended " + ("ok" if ok else "failed"))
+        return WaveOutcome(
+            run_id=journal.run_id,
+            ok=ok,
+            landed=landed and ok,
+            error=error,
+            units=run_units,
+            events_path=journal.events_path,
+            state=journal.reconstruct(),
+        )
+
+    def _wave_transitions(self, run: LiveRun, *, ok: bool, landed: bool, error: str | None) -> str | None:
+        """Apply `landed` to every task that landed on the wave lane once the wave landed on its
+        base, or `failure` with a note naming the wave run once the wave failed; returns the
+        wave's error with any failed board write added."""
+        assert run.wave is not None
+        if self.tasks is None or not run.wave.landed_tasks or (ok and not landed):
+            return error
+        wave_id = run.journal.run_id
+        landed_transition = self.workflow.tasks.transitions.for_event("landed")
+        for unit_id in run.wave.landed_tasks:
+            try:
+                task = self.tasks.get_task(unit_id)
+                ctx = self._wave_task_context(run, task)
+                if ok:
+                    if landed_transition is None:
+                        continue
+                    open_items = open_criteria(task, run.wave.met_criteria.get(unit_id))
+                    if open_items:
+                        note = f"dopflow wave run {wave_id} landed; open criteria: {'; '.join(open_items)}"
+                        append_note = getattr(self.tasks, "append_note", None)
+                        noted = False
+                        try:
+                            if append_note is not None:
+                                with self._board_lock:
+                                    append_note(task.id, note)
+                                noted = True
+                            elif "can_comment" in self.tasks.capabilities:
+                                with self._board_lock:
+                                    self.tasks.add_comment(task.id, note)
+                                noted = True
+                        except Exception as exc:
+                            run.journal.append(
+                                LandedHeldEvent(
+                                    task_id=task.id,
+                                    items=open_items,
+                                    noted=False,
+                                    error=str(exc) or type(exc).__name__,
+                                )
+                            )
+                            raise
+                        run.journal.append(LandedHeldEvent(task_id=task.id, items=open_items, noted=noted))
+                    else:
+                        self._apply_task_transition(
+                            "landed", task, ctx, journal=run.journal, note=f"dopflow wave run {wave_id} landed"
+                        )
+                else:
+                    reason = error or "the wave failed"
+                    self._apply_task_transition(
+                        "failure",
+                        task,
+                        ctx,
+                        journal=run.journal,
+                        note=f"dopflow wave run {wave_id} failed: {truncate_tail(reason, 500)}",
+                        reason=reason,
+                    )
+            except Exception as exc:  # noqa: BLE001 - one failed board write must not hide the others
+                note = f"board transition of {unit_id} failed: {exc}"
+                error = f"{error}; {note}" if error else note
+        return error
+
+    def _wave_task_context(self, run: LiveRun, task: Task) -> dict[str, Any]:
+        """The template context of a board write the wave makes for `task`: the task's own, since
+        the wave run's context has no task."""
+        assert run.wave is not None
+        return _task_context(
+            task,
+            fresh=True,
+            outputs=dict(run.outputs),
+            run_dir=run.journal.run_dir,
+            journal=run.journal,
+            modules=self.workflow.modules,
+            extra={"wave": run.wave.context()},
+        )
+
+    # -------------------------------------------------------------- pools
+
+    def _pool_concurrency(self, step: StepSpec) -> int:
+        """How many unit runs a pool runs at once: `--concurrency`, else its `concurrency`, else 1,
+        capped by the accounts' combined `max_concurrent`."""
+        n = self.concurrency if self.concurrency is not None else (step.concurrency or 1)
+        cap = accounts_cap(self.router, self.harness_override)
+        return max(1, min(n, cap)) if cap is not None else n
+
+    def _unit_flow(self, step: StepSpec, task: Task) -> str:
+        """The flow a unit run of `step` walks: the pool's flow, or an experiment arm's flow."""
+        assert step.run is not None
+        if self.router is not None and not self.harness_override:
+            match = self.router.experiment_for(RouteRequest(kind="task", tier=task.tier, task_id=task.id))
+            if match is not None and match[2].flow in self.workflow.flows:
+                return match[2].flow
+        return step.run
+
+    async def _run_pool(self, run: LiveRun, *, flow_name: str, step: StepSpec) -> None:
+        """Start a unit run per unit of the pool, by the wave's start order and the pool's
+        concurrency; deliver `<pool id>.landed` and `<pool id>.not_landed`. A unit waits for the
+        units of the wave it depends on to land, and with `conflict_rule: hard-paths` for the
+        running units whose paths overlap its own; a unit that can no longer start does not land.
+
+        With `intake: live` it reads the board again after each ended unit run, every `intake_poll_s`
+        while a lane is free, and before it ends, and takes in what the intake admits then."""
+        wave = run.wave
+        if wave is None or not run.is_wave_run:
+            raise _FlowFailure(f"pool step '{step.step_id}' runs only in a wave run")
+        nid = f"{flow_name}/{step.step_id}"
+        # a resume continues the pass the wave journal holds for this run of the pool
+        index = run.pool_passes.get(nid, 0)
+        run.pool_passes[nid] = index + 1
+        passes = pool_passes(run.journal.read_events(), nid)
+        prior = passes[index] if index < len(passes) else None
+        if prior is not None and prior.ended is not None:
+            self._restore_pool(run, step, prior)
+            return
+        missing: dict[str, str] = {}
+        order: PoolOrder
+        intake: PoolIntake
+        # the units the intake gave the wave; a pool over a declared output, such as fix tasks of the
+        # wave's review, loads nothing, and a soft stop leaves it to finish the wave
+        over_wave = (step.items or "").strip() == WAVE_UNITS
+        manual_order: list[str] | None = None
+        if prior is None:
+            items = (step.items or "").strip()
+            tasks, kept_out = self._pool_tasks(step, self._pool_items(run, step))
+            units = list(tasks)
+            unit_tasks = {u: [t.id for t in ts] for u, ts in tasks.items() if [t.id for t in ts] != [u]}
+            order, order_source = (
+                (self.order, "cli") if self.order is not None else (step.order or "critical-path", "workflow")
+            )
+            intake, intake_source = (
+                ("fixed", "only")
+                if self._wave_only
+                else (self.intake_mode, "cli")
+                if self.intake_mode is not None
+                else (step.intake or "fixed", "workflow")
+            )
+            run.journal.append(
+                PoolStartedEvent(
+                    node_id=nid,
+                    units=units,
+                    items=items,
+                    kept_out=kept_out,
+                    unit_tasks=unit_tasks,
+                    order=order,
+                    order_source=order_source,
+                    intake=intake if over_wave else None,
+                    intake_source=intake_source if over_wave else None,
+                )
+            )
+        else:
+            # the pool had started: its units come from the journal, never from `items:` again
+            units = list(prior.units)
+            unit_tasks = {k: list(v) for k, v in prior.unit_tasks.items()}
+            tasks, missing = self._pool_resume_tasks(step, units, prior)
+            # a resume keeps the order the pool started with unless --order is given again
+            if self.order is not None:
+                order = self.order
+                manual_order = None
+                run.journal.append(PoolOrderEvent(node_id=nid, order=order))
+            else:
+                order = prior.order or step.order or "critical-path"
+                manual_order = list(prior.manual_order) if prior.manual_order is not None else None
+            intake = prior.intake
+            if over_wave and self.intake_mode is not None and not self._wave_only:
+                intake = self.intake_mode
+                run.journal.append(PoolIntakeEvent(node_id=nid, intake=intake))
+        live = over_wave and intake == "live" and self.tasks is not None
+        task_units = {t: u for u in units for t in unit_tasks.get(u, [u])}
+        seed = {k: v for k, v in run.outputs.items() if k not in _FAILURE_KEYS}
+        # the tasks each unit's kept lane holds from earlier unit runs, read once for the pool
+        kept = kept_lane_tasks(self.runs_dir) if self.workflow.units.by != "task" else {}
+        limit = self._pool_concurrency(step)
+        state = self._wave_state
+        if state is not None:
+            state.lanes = limit
+
+        landed: list[str] = []
+        not_landed: list[str] = []
+        not_landed_tasks: set[str] = set()
+        pending = list(units)
+        running: dict[asyncio.Task[UnitEnd], str] = {}
+        # unit runs parked on an account limit whose reset lies beyond the wait: no unit starts
+        # while one is held, and the wave parks once nothing runs
+        held: dict[str, UnitEnd] = {}
+        # the reset each unit's wait was for: a unit that parks again on it is held
+        waited: dict[str, int] = {}
+
+        def parked(result: UnitEnd, *, again: bool) -> None:
+            """Wait for the reset of a unit run parked on an account limit and continue it, or hold
+            it while the reset lies beyond the wait; `again` re-checks a held unit."""
+            wait_s = self._reset_wait(result, waited.get(result.unit_id))
+            if wait_s is None and again:
+                return
+            is_quota = result.parked_account is not None or result.parked_until is not None
+            run.journal.append(
+                UnitRunParkedEvent(
+                    node_id=nid,
+                    unit=result.unit_id,
+                    run_id=result.run_id,
+                    account=result.parked_account,
+                    until=result.parked_until,
+                    wait_seconds=self._until_s(result.parked_until),
+                    reason=None if is_quota else result.error,
+                    waits=wait_s is not None,
+                )
+            )
+            if wait_s is None:
+                held[result.unit_id] = result
+                status = "interrupted"
+            else:
+                held.pop(result.unit_id, None)
+                assert result.parked_until is not None
+                waited[result.unit_id] = result.parked_until
+                job = asyncio.ensure_future(
+                    self._unit_run(
+                        run, nid, step, result.unit_id, tasks[result.unit_id], seed, resume=result.run_id, wait_s=wait_s
+                    )
+                )
+                running[job] = result.unit_id
+                status = "waiting"
+            if state is not None:
+                state.units.setdefault(result.unit_id, {}).update(
+                    status=status, error=result.error, until=result.parked_until
+                )
+                state.write()
+
+        dropped: set[str] = set(prior.dropped) if prior is not None else set()
+        # the task each ended unit stopped at; a unit that never ran has none
+        stopped: dict[str, str] = {}
+        # ended units whose stopped task was seen outside the intake since: only a board change after
+        # the end brings a unit back by itself, so one whose task stays admitted does not run forever
+        released: set[str] = set()
+        # a live pool reads the board when this is set, or at `next_load` while a lane is free
+        check_board = prior is not None
+        next_load = time.monotonic() + self.intake_poll_s
+
+        def keep_landed(unit_id: str, landed_tasks: list[str], met: dict[str, MetCriteria], *, unit_landed: bool) -> None:
+            if unit_landed and unit_id not in landed:
+                landed.append(unit_id)
+                wave.landed.append(unit_id)
+            wave.landed_tasks.extend(t for t in landed_tasks if t not in wave.landed_tasks)
+            wave.met_criteria.update(met)
+
+        def settle(result: UnitEnd) -> None:
+            if not result.landed:
+                not_landed.append(result.unit_id)
+                if result.status != "not_started":
+                    stopped[result.unit_id] = stopped_task(
+                        self.runs_dir, result.run_id, unit_tasks.get(result.unit_id, [result.unit_id])
+                    )
+            keep_landed(result.unit_id, result.landed_tasks, result.met_criteria, unit_landed=result.landed)
+            not_landed_tasks.update(
+                t for t in unit_tasks.get(result.unit_id, [result.unit_id]) if not result.landed and t not in wave.landed_tasks
+            )
+            self._wave_units_ended.append(result)
+            if state is not None:
+                state.units.setdefault(result.unit_id, {}).update(
+                    status=result.status, error=result.error, lane=f"lane-{result.unit_id}"
+                )
+                state.write()
+
+        def end(result: UnitEnd) -> None:
+            settle(result)
+            run.journal.append(
+                UnitRunEndedEvent(
+                    node_id=nid,
+                    unit=result.unit_id,
+                    run_id=result.run_id,
+                    landed=result.landed,
+                    status=result.status,
+                    error=result.error,
+                    landed_tasks=result.landed_tasks,
+                    met_criteria=result.met_criteria,
+                )
+            )
+            self._notify_unit_ended(
+                run.journal,
+                run.ws.path,
+                round_id=wave.id,
+                unit_id=result.unit_id,
+                run_id=result.run_id,
+                status=result.status,
+                landed=result.landed,
+                error=result.error,
+            )
+
+        def returned(result: UnitEnd) -> None:
+            nonlocal check_board
+            check_board = True
+            if result.status == "interrupted" and result.run_id is not None:
+                parked(result, again=False)
+            else:
+                end(result)
+
+        resume_runs: dict[str, str] = {}  # interrupted unit runs the pool continues, by unit
+        if prior is not None:
+            for earlier in prior.earlier_ends:
+                keep_landed(
+                    earlier.unit, earlier.landed_tasks, dict(earlier.met_criteria), unit_landed=earlier.landed
+                )
+            pending = []
+            for unit_id in units:
+                if (journaled := prior.unit_ends.get(unit_id)) is not None:
+                    settle(
+                        UnitEnd(
+                            unit_id=unit_id,
+                            pool=step.step_id,
+                            run_id=journaled.run_id,
+                            landed=journaled.landed,
+                            status=journaled.status,
+                            error=journaled.error,
+                            landed_tasks=_ended_landed_tasks(journaled, unit_tasks.get(unit_id, [unit_id])),
+                            met_criteria=dict(journaled.met_criteria),
+                        )
+                    )
+                elif unit_id in missing:
+                    end(UnitEnd(unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=missing[unit_id]))
+                elif (unit_run := prior.unit_runs.get(unit_id)) is None:
+                    pending.append(unit_id)
+                elif (result := self._unit_end_from_journal(run, step, tasks[unit_id], unit_run)) is not None:
+                    end(result)
+                else:
+                    resume_runs[unit_id] = unit_run
+            pending = [*resume_runs, *pending]
+            released.update(not_landed)  # the board may have changed while no one watched
+
+        def waiting_order() -> list[str]:
+            waiting = [u for u in pending if u not in resume_runs]
+            if manual_order is not None:
+                ordered = [u for u in manual_order if u in waiting]
+                ordered.extend(u for u in waiting if u not in ordered)
+                return ordered
+            return pool_start_order({u: tasks[u] for u in waiting}, order)
+
+        def apply_commands() -> None:
+            nonlocal manual_order
+            for cmd in open_wave_commands(run.journal.run_dir):
+                if cmd.node_id != nid:
+                    continue
+                if isinstance(cmd, WaveAddCommand):
+                    if cmd.unit in units:
+                        mark_wave_command_done(run.journal.run_dir, cmd.id, applied=False, reason="unit already in pool")
+                        continue
+                    if self.tasks is None:
+                        unit_id = cmd.unit
+                        found_tasks = [Task(id=t, title=t) for t in (cmd.tasks or [cmd.unit])]
+                    else:
+                        self._read_board_again()
+                        try:
+                            task = self.tasks.get_task(cmd.task_id)
+                        except KeyError:
+                            mark_wave_command_done(
+                                run.journal.run_dir, cmd.id, applied=False, reason=f"{cmd.task_id} not on the board"
+                            )
+                            continue
+                        if (reason := self.rules.intake(task)) is not None:
+                            mark_wave_command_done(
+                                run.journal.run_dir, cmd.id, applied=False, reason=f"intake refused: {reason}"
+                            )
+                            continue
+                        admitted, _ = select_tasks(self.tasks.list_tasks(), self.rules)
+                        formed = [u for u in self.rules.units(admitted) if cmd.task_id in u.tasks]
+                        if not formed:
+                            mark_wave_command_done(
+                                run.journal.run_dir, cmd.id, applied=False, reason=f"{cmd.task_id} formed no unit"
+                            )
+                            continue
+                        unit_id = formed[0].id
+                        if unit_id in units:
+                            mark_wave_command_done(
+                                run.journal.run_dir, cmd.id, applied=False, reason="unit already in pool"
+                            )
+                            continue
+                        by_id = {t.id: t for t in admitted}
+                        try:
+                            found_tasks = in_dependency_order([by_id[i] for i in formed[0].tasks])
+                        except ValueError as exc:
+                            mark_wave_command_done(run.journal.run_dir, cmd.id, applied=False, reason=str(exc))
+                            continue
+                    tids = [t.id for t in found_tasks]
+                    units.append(unit_id)
+                    pending.append(unit_id)
+                    tasks[unit_id] = found_tasks
+                    if tids != [unit_id]:
+                        unit_tasks[unit_id] = tids
+                    for tid in tids:
+                        task_units[tid] = unit_id
+                    if manual_order is not None and unit_id not in manual_order:
+                        manual_order.append(unit_id)
+                    dropped.difference_update(tids)
+                    run.journal.append(
+                        PoolUnitAddedEvent(
+                            node_id=nid, unit=unit_id, unit_tasks=tids if tids != [unit_id] else [], source="add"
+                        )
+                    )
+                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
+                elif isinstance(cmd, WaveDropCommand):
+                    if cmd.unit not in pending or cmd.unit in resume_runs:
+                        mark_wave_command_done(
+                            run.journal.run_dir, cmd.id, applied=False, reason="unit is not waiting"
+                        )
+                        continue
+                    pending.remove(cmd.unit)
+                    if cmd.unit in units:
+                        units.remove(cmd.unit)
+                    removed_tasks = unit_tasks.pop(cmd.unit, [cmd.unit])
+                    tasks.pop(cmd.unit, None)
+                    dropped.update(removed_tasks)
+                    for tid in removed_tasks:
+                        task_units.pop(tid, None)
+                    if manual_order is not None and cmd.unit in manual_order:
+                        manual_order.remove(cmd.unit)
+                    run.journal.append(PoolUnitDroppedEvent(node_id=nid, unit=cmd.unit))
+                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
+                elif isinstance(cmd, WaveRefreshCommand):
+                    back = load("refresh")
+                    mark_wave_command_done(
+                        run.journal.run_dir,
+                        cmd.id,
+                        applied=bool(back),
+                        reason=None if back else "the intake admits no new unit and none that did not land",
+                    )
+                elif isinstance(cmd, WaveMoveCommand):
+                    if cmd.unit not in pending or cmd.unit in resume_runs:
+                        mark_wave_command_done(
+                            run.journal.run_dir, cmd.id, applied=False, reason="unit is not waiting"
+                        )
+                        continue
+                    cur = waiting_order()
+                    idx = cur.index(cmd.unit)
+                    new_idx = max(0, idx - 1) if cmd.direction == "up" else min(len(cur) - 1, idx + 1)
+                    cur.insert(new_idx, cur.pop(idx))
+                    manual_order = cur
+                    run.journal.append(
+                        PoolUnitMovedEvent(node_id=nid, unit=cmd.unit, direction=cmd.direction, order=list(cur))
+                    )
+                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
+
+        def load(source: Literal["refresh", "intake"]) -> list[str]:
+            """Take in what the intake admits now: units the pool has not held, landed ones with new
+            tasks, and ended ones that did not land (`units_to_load`, `units_to_take_back`)."""
+            nonlocal kept
+            if self.tasks is None:
+                return []
+            self._read_board_again()
+            admitted, _ = select_tasks(self.tasks.list_tasks(), self.rules)
+            by_id = {t.id: t for t in admitted}
+            formed = {u.id: u.tasks for u in self.rules.units(admitted)}
+            released.update(u for u in not_landed if u in stopped and stopped[u] not in by_id)
+            if self.workflow.units.by != "task":
+                kept = kept_lane_tasks(self.runs_dir)
+            ended = {u: unit_tasks.get(u, [u]) for u in units if u in not_landed}
+            # a unit that comes back by itself needs a board change since it ended; "" is no task
+            waits = {u: "" for u in stopped if source == "intake" and u not in released}
+            found = units_to_take_back(
+                ended,
+                formed,
+                {t.id: list(t.dependencies) for t in admitted},
+                set(wave.landed_tasks),
+                stopped={**stopped, **waits},
+                kept=kept,
+            )
+            done = {u for u in landed if u not in not_landed and u not in pending and u not in running.values()}
+            if over_wave:
+                found |= units_to_load(formed, units, done, {*task_units, *wave.landed_tasks, *dropped})
+            added: list[str] = []
+            for unit_id, task_ids in found.items():
+                try:
+                    unit = in_dependency_order([by_id[i] for i in task_ids])
+                except ValueError as exc:
+                    log.warning("pool '%s' leaves unit %s out: %s", step.step_id, unit_id, exc)
+                    continue
+                if unit_id in not_landed:
+                    old = unit_tasks.get(unit_id, [unit_id])
+                    not_landed.remove(unit_id)
+                    not_landed_tasks.difference_update(old)
+                    for tid in old:
+                        task_units.pop(tid, None)
+                    self._wave_units_ended[:] = [r for r in self._wave_units_ended if r.unit_id != unit_id]
+                stopped.pop(unit_id, None)
+                released.discard(unit_id)
+                waited.pop(unit_id, None)
+                unit_tasks.pop(unit_id, None)
+                tids = [t.id for t in unit]
+                tasks[unit_id] = unit
+                if tids != [unit_id]:
+                    unit_tasks[unit_id] = tids
+                for tid in tids:
+                    task_units[tid] = unit_id
+                if unit_id not in units:
+                    units.append(unit_id)
+                pending.append(unit_id)
+                if manual_order is not None and unit_id not in manual_order:
+                    manual_order.append(unit_id)
+                if state is not None:
+                    state.units.pop(unit_id, None)
+                    state.write()
+                run.journal.append(
+                    PoolUnitAddedEvent(
+                        node_id=nid, unit=unit_id, unit_tasks=tids if tids != [unit_id] else [], source=source
+                    )
+                )
+                added.append(unit_id)
+            return added
+
+        stopping = False
+
+        def stop_changed() -> bool:
+            return over_wave and state is not None and state.stopping() != stopping
+
+        def read_stop() -> None:
+            nonlocal stopping
+            if state is not None and stop_changed():
+                stopping = not stopping
+                run.journal.append(PoolStoppingEvent(node_id=nid, stopping=stopping))
+                state.write()
+
+        def has_open_commands() -> bool:
+            return any(c.node_id == nid for c in open_wave_commands(run.journal.run_dir))
+
+        def load_due() -> bool:
+            return (
+                live
+                and not stopping
+                and (check_board or (len(running) < limit and time.monotonic() >= next_load))
+            )
+
+        async def wait_for_running(move_stamp: int) -> None:
+            while True:
+                if has_open_commands() or stop_changed() or load_due() or moves_stamp(self.runs_dir) != move_stamp:
+                    return
+                if (hook := _pool_wait_hook.get()) is not None:
+                    finished = await hook(running, self.wave_poll_s)
+                else:
+                    done, _ = await asyncio.wait(
+                        running, timeout=self.wave_poll_s, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    finished = list(done)
+                if finished:
+                    for job in finished:
+                        running.pop(job)
+                        returned(job.result())
+                    return
+
+        try:
+            while pending or running or held or has_open_commands() or load_due():
+                apply_commands()
+                read_stop()
+                for result in list(held.values()):
+                    parked(result, again=True)
+                if held:
+                    if not running:
+                        break
+                    check_board = False  # a held pool starts no unit; it loads on resume
+                    next_load = time.monotonic() + self.intake_poll_s
+                    await wait_for_running(moves_stamp(self.runs_dir))
+                    continue
+                if load_due():
+                    try:
+                        load("intake")
+                    except Exception as exc:  # noqa: BLE001 - the units the pool holds go on
+                        log.warning("pool '%s' cannot read the board for new units: %s", step.step_id, exc)
+                    check_board = False
+                    next_load = time.monotonic() + self.intake_poll_s
+                board = self.tasks.list_tasks() if self.tasks is not None and pending else []
+                move_stamp = moves_stamp(self.runs_dir)
+                moved: set[str] = set()
+                if pending:
+                    moves = open_moves(self.runs_dir)
+                    stale = stale_moves(moves, board) if board else {}
+                    running_tids = {t.id for u in running.values() for t in tasks[u]}
+                    spent_any = False
+                    for tid, reason in stale.items():
+                        if tid not in running_tids:
+                            spent_any = spend_move(self.runs_dir, tid, reason=reason) or spent_any
+                    if spent_any:
+                        move_stamp = moves_stamp(self.runs_dir)
+                    moved = {tid for tid in moves if tid not in stale}
+                waits: dict[str, str] = {}
+                waiting_ranked = waiting_order()
+                if moved:
+                    waiting_ranked = sorted(
+                        waiting_ranked,
+                        key=lambda u: not (u in moved or any(t.id in moved for t in tasks[u])),
+                    )
+                ranked = [u for u in pending if u in resume_runs] + waiting_ranked
+                for unit_id in ranked:
+                    if len(running) >= limit:
+                        break
+                    if stopping and unit_id not in resume_runs:
+                        waits[unit_id] = "dop stop: the wave starts no further unit"
+                        continue
+                    unit_moved = unit_id in moved or any(t.id in moved for t in tasks[unit_id])
+                    # a unit run that started is continued whatever the start rule says now
+                    why, final = (None, False) if unit_id in resume_runs else self._unit_waits(
+                        unit_id,
+                        tasks,
+                        task_units,
+                        wave.landed_tasks,
+                        not_landed_tasks,
+                        kept,
+                        board,
+                        [t for u in running.values() for t in tasks[u]],
+                        moved=unit_moved,
+                    )
+                    if why is None:
+                        pending.remove(unit_id)
+                        job = asyncio.ensure_future(
+                            self._unit_run(run, nid, step, unit_id, tasks[unit_id], seed, resume=resume_runs.get(unit_id))
+                        )
+                        running[job] = unit_id
+                    elif final:
+                        pending.remove(unit_id)
+                        end(UnitEnd(unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=why))
+                    else:
+                        waits[unit_id] = why
+                if not running:
+                    for unit_id in pending:
+                        why = waits.get(unit_id, "it cannot start")
+                        end(UnitEnd(unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=why))
+                    pending.clear()
+                    if not has_open_commands():
+                        break
+                    continue
+                await wait_for_running(move_stamp)
+        finally:
+            for job in running:
+                job.cancel()
+            if running:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.gather(*running, return_exceptions=True)
+
+        if held:
+            self._wave_units_ended.extend(held.values())
+            raise self._pool_parked(step, held, pending)
+        run.outputs[f"{step.step_id}.landed"] = landed
+        run.outputs[f"{step.step_id}.not_landed"] = not_landed
+        run.journal.append(PoolEndedEvent(node_id=nid, landed=landed, not_landed=not_landed))
+
+    def _restore_pool(self, run: LiveRun, step: StepSpec, prior: PoolPass) -> None:
+        """A pool that ended before the wave run stopped: read its result from the wave journal,
+        starting no unit run and journaling nothing."""
+        assert run.wave is not None and prior.ended is not None
+        for unit_id, ev in prior.unit_ends.items():
+            landed_tasks = _ended_landed_tasks(ev, prior.unit_tasks.get(unit_id, [unit_id]))
+            self._wave_units_ended.append(
+                UnitEnd(
+                    unit_id=unit_id,
+                    pool=step.step_id,
+                    run_id=ev.run_id,
+                    landed=ev.landed,
+                    status=ev.status,
+                    error=ev.error,
+                    landed_tasks=landed_tasks,
+                    met_criteria=dict(ev.met_criteria),
+                )
+            )
+            run.wave.landed_tasks.extend(t for t in landed_tasks if t not in run.wave.landed_tasks)
+            run.wave.met_criteria.update(ev.met_criteria)
+        for ev in prior.earlier_ends:
+            run.wave.landed_tasks.extend(t for t in ev.landed_tasks if t not in run.wave.landed_tasks)
+            run.wave.met_criteria.update({t: m for t, m in ev.met_criteria.items() if t not in run.wave.met_criteria})
+        run.wave.landed.extend(prior.ended.landed)
+        run.outputs[f"{step.step_id}.landed"] = list(prior.ended.landed)
+        run.outputs[f"{step.step_id}.not_landed"] = list(prior.ended.not_landed)
+
+    def _pool_resume_tasks(
+        self, step: StepSpec, units: list[str], prior: PoolPass
+    ) -> tuple[dict[str, list[Task]], dict[str, str]]:
+        """The tasks of the units of a pool that had started and have not ended, read again from the
+        board without the intake (a unit run that started moved its task on), and the units one of
+        whose tasks the board no longer holds, with why. A board that cannot answer fails the pool."""
+        if self.tasks is None:
+            return {i: [Task(id=t, title=t) for t in prior.unit_tasks.get(i, [i])] for i in units}, {}
+        tasks: dict[str, list[Task]] = {}
+        missing: dict[str, str] = {}
+        for unit_id in units:
+            if unit_id in prior.unit_ends:
+                continue
+            found: list[Task] = []
+            for task_id in prior.unit_tasks.get(unit_id, [unit_id]):
+                try:
+                    found.append(self.tasks.get_task(task_id))
+                except KeyError as exc:
+                    missing[unit_id] = f"not on the board: {exc}"
+                    break
+                except Exception as exc:
+                    raise _FlowFailure(
+                        f"pool '{step.step_id}' cannot read task {task_id} from the board: {type(exc).__name__}: {exc}"
+                    ) from exc
+            else:
+                tasks[unit_id] = found
+        return tasks, missing
+
+    def _unit_end_from_journal(self, run: LiveRun, step: StepSpec, tasks: list[Task], run_id: str) -> UnitEnd | None:
+        """How the unit run `run_id` of the unit of `tasks` ended, read from its own journal, or None
+        when it is interrupted and continues. A unit run a person closed counts as not landed, and
+        the task it stopped at gets `failure`."""
+        journal = EventJournal(self.runs_dir / run_id)
+        state = journal.reconstruct()
+        unit_id = state.only_task or tasks[0].id
+        end = UnitEnd(
+            unit_id=unit_id,
+            pool=step.step_id,
+            run_id=run_id,
+            landed=False,
+            status="failed",
+            error=state.error,
+            landed_tasks=list(state.landed_tasks),
+            met_criteria=dict(state.met_criteria),
+        )
+        match state.status:
+            case "completed":
+                # a unit run lands on the wave lane through the land flow, which an ok run ran
+                end.status, end.landed = "ok", self.workflow.scheduler.land is not None
+                end.landed_tasks = (list(state.landed_tasks) or [t.id for t in tasks]) if end.landed else []
+            case "parked":
+                end.status = "parked"
+                end.error = state.error or (state.park.reason if state.park is not None else None)
+            case "failed":
+                pass
+            case "closed":
+                reason = f": {state.closed_reason}" if state.closed_reason else ""
+                end.status, end.error = "closed", f"unit run {run_id} was closed{reason}"
+                self._fail_closed_unit(run, self._stopped_at(journal, tasks), end)
+            case _:
+                return None
+        return end
+
+    @staticmethod
+    def _stopped_at(journal: EventJournal, tasks: list[Task]) -> Task:
+        """The task a closed unit run was working on: the first whose pass did not end ok, else the last."""
+        done = set(journal.reconstruct().passed_tasks)
+        return next((t for t in tasks if t.id not in done), tasks[-1])
+
+    def _fail_closed_unit(self, run: LiveRun, task: Task, end: UnitEnd) -> None:
+        """Apply `failure` to the task of a unit run a person closed; a failed board write is
+        journaled and added to the unit's error."""
+        if self.tasks is None:
+            return
+        reason = end.error or "the unit run was closed"
+        try:
+            self._apply_task_transition(
+                "failure",
+                task,
+                self._wave_task_context(run, task),
+                journal=run.journal,
+                note=f"dopflow wave run {run.journal.run_id}: {truncate_tail(reason, 500)}",
+                reason=reason,
+            )
+        except Exception as exc:  # noqa: BLE001 - the unit counts as not landed whatever the board says
+            end.error = f"{reason}; board transition failure failed: {exc}"
+
+    def _until_s(self, until: int | None) -> int | None:
+        """Seconds from now until `until` (epoch seconds), by the router's clock."""
+        if until is None:
+            return None
+        now = self.router.now() if self.router is not None else time.time()
+        return max(0, int(until - now))
+
+    def _reset_wait(self, result: UnitEnd, waited_for: int | None) -> int | None:
+        """The seconds a pool waits for the reset of the account `result`'s unit run parked on, or
+        None when that reset lies beyond `policy.wait_for_reset_up_to_min` (0 waits for any
+        reset), is unknown, or is the one the pool already waited for."""
+        wait_s = self._until_s(result.parked_until)
+        if self.router is None or wait_s is None or result.parked_until is None:
+            return None
+        if waited_for is not None and result.parked_until <= waited_for:
+            return None
+        max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
+        return None if max_wait_s > 0 and wait_s > max_wait_s else wait_s
+
+    def _pool_parked(self, step: StepSpec, held: dict[str, UnitEnd], pending: list[str]) -> _RunParked:
+        """The park of the wave run whose pool holds parked unit runs: for quota parks it names
+        the account that frees up last and when; for non-quota parks it names each unit's reason."""
+        quota = [r for r in held.values() if r.parked_account is not None or r.parked_until is not None]
+        other = [r for r in held.values() if r.parked_account is None and r.parked_until is None]
+        parts: list[str] = []
+        account: str | None = None
+        until: int | None = None
+        if quota:
+            last = max(quota, key=lambda r: r.parked_until or 0)
+            account, until = last.parked_account, last.parked_until
+            when = (
+                datetime.fromtimestamp(last.parked_until, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if last.parked_until is not None
+                else "an unknown time"
+            )
+            named = ", ".join(f"{r.unit_id} (run {r.run_id}, {r.parked_account or 'its account'})" for r in quota)
+            parts.append(
+                f"unit runs {named} wait for an account limit; "
+                f"{last.parked_account or 'the account'} frees up at {when}, beyond policy.wait_for_reset_up_to_min"
+            )
+        if other:
+            named_other = ", ".join(f"{r.unit_id} (run {r.run_id}, {r.error or 'parked'})" for r in other)
+            parts.append(f"unit runs {named_other} parked")
+        text = f"pool '{step.step_id}' parked: {'; '.join(parts)}"
+        if pending:
+            text += f"; units not started: {', '.join(pending)}"
+        return _RunParked(text, account=account, until=until)
+
+    def _pool_items(self, run: LiveRun, step: StepSpec) -> list[str]:
+        """The task IDs a pool's `items:` names: the wave's units for `wave.units`, else the list of
+        task IDs the declared output `items:` names holds, each once, in order."""
+        assert run.wave is not None
+        items = (step.items or "").strip()
+        if items == WAVE_UNITS:
+            return run.wave.task_ids()
+        if items not in run.outputs:
+            raise _FlowFailure(
+                f"pool '{step.step_id}' reads its units from items: {items}, which no step delivered; "
+                "give the pool a when: that skips it when the step delivering it does not run"
+            )
+        value = run.outputs[items]
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise _FlowFailure(
+                f"pool '{step.step_id}' items: {items} is no list of task IDs: {truncate_tail(json.dumps(value), 200)}"
+            )
+        return list(dict.fromkeys(v.strip() for v in value if v.strip()))
+
+    def _read_board_again(self) -> None:
+        """Let the task provider see what changed on the board outside this process."""
+        if self.tasks is not None and "can_sync" in self.tasks.capabilities:
+            with self._board_lock:
+                self.tasks.sync()
+
+    def _pool_tasks(self, step: StepSpec, ids: list[str]) -> tuple[dict[str, list[Task]], list[KeptOut]]:
+        """The units a pool starts, by unit ID with the unit's tasks in the order of their passes
+        (dependencies first), and each task kept out with the reason. Each task is read again through
+        the provider and must pass the intake: the board's state decides, never the output that named
+        it. A task the provider does not hold (`KeyError`) stays out; any other provider error fails
+        the pool. Units form by `units.by`."""
+        if self.tasks is None:
+            return {i: [Task(id=i, title=i)] for i in ids}, []
+        admitted: list[Task] = []
+        kept_out: list[KeptOut] = []
+        for task_id in ids:
+            try:
+                task = self.tasks.get_task(task_id)
+            except KeyError as exc:
+                kept_out.append(KeptOut(task=task_id, reason=f"not on the board: {exc}"))
+                continue
+            except Exception as exc:  # the board could not answer, so the pool cannot decide
+                raise _FlowFailure(
+                    f"pool '{step.step_id}' cannot read task {task_id} from the board: {type(exc).__name__}: {exc}"
+                ) from exc
+            reason = self.rules.intake(task)
+            if reason is None:
+                admitted.append(task)
+            else:
+                kept_out.append(KeptOut(task=task_id, reason=reason))
+        by_id = {t.id: t for t in admitted}
+        try:
+            return {u.id: in_dependency_order([by_id[i] for i in u.tasks]) for u in self.rules.units(admitted)}, kept_out
+        except ValueError as exc:
+            raise _FlowFailure(f"pool '{step.step_id}' cannot run the tasks of a unit in order: {exc}") from exc
+
+    def _unit_waits(
+        self,
+        unit_id: str,
+        tasks: dict[str, list[Task]],
+        task_units: dict[str, str],
+        landed_tasks: list[str],
+        not_landed_tasks: set[str],
+        kept: dict[str, list[str]],
+        board: list[Task],
+        running: list[Task],
+        *,
+        moved: bool = False,
+    ) -> tuple[str | None, bool]:
+        """Why the unit `unit_id` does not start now, and whether it never will (a dependency of one
+        of its tasks, in the pool, did not land); `(None, False)` when it starts. A dependency on a
+        task of the unit itself is the order of its passes. One on a task that landed on the wave
+        lane, in this pool or an earlier one, holds it back no longer; a task of the pool that has
+        not landed yet holds it back. A dependency on a task the unit's kept lane holds (a unit mate
+        a stopped unit run passed) counts as met when the board shows that task in review or done.
+        Dependencies outside the wave and paths follow the start rule; with `moved` (`dop move`),
+        the path rule against `running` is lifted while dependencies still apply."""
+        mine = tasks[unit_id]
+        own = {t.id for t in mine}
+        outside: list[str] = []
+        for task in mine:
+            for dep in task.dependencies:
+                if dep in own or dep in landed_tasks:
+                    continue
+                if dep in not_landed_tasks:
+                    return f"dependency {dep} did not land on the wave lane", True
+                if dep in task_units:
+                    return f"dependency {dep} has not landed on the wave lane", False
+                outside.append(dep)
+        if self.tasks is None:
+            return None, False
+        outside = [d for d in dict.fromkeys(outside) if d not in kept.get(unit_id, [])]
+        merged = mine[0].model_copy(
+            update={"dependencies": outside, "paths": [p for t in mine for p in t.paths]}
+        )
+        return self.rules.start(merged, board, () if moved else running, provider=self.tasks), False
+
+    async def _unit_run(
+        self,
+        run: LiveRun,
+        nid: str,
+        step: StepSpec,
+        unit_id: str,
+        tasks: list[Task],
+        seed: dict[str, Any],
+        *,
+        resume: str | None = None,
+        wait_s: int = 0,
+    ) -> UnitEnd:
+        """One unit run through its tasks' flows and the land flow; how it ended, whatever it
+        raised. With `resume`, it waits `wait_s` seconds for an account's reset first and then
+        continues the parked unit run `resume` with its sessions."""
+        assert run.wave is not None
+        if wait_s > 0:
+            await self.sleep_fn(float(wait_s))
+        started: dict[str, str] = {}
+        state = self._wave_state
+        # each task's pass walks the pool's flow, or the flow of the arm an experiment picks for it
+        task_flows = {t.id: self._unit_flow(step, t) for t in tasks}
+        flow = task_flows[tasks[0].id]
+
+        def on_start(run_id: str, lane: str) -> None:
+            started["run_id"] = run_id
+            run.journal.append(UnitRunStartedEvent(node_id=nid, unit=unit_id, run_id=run_id, lane=lane))
+            if state is not None:
+                state.units[unit_id] = {"status": "running", "lane": lane, "run_id": run_id, "since": utc_now_iso()}
+                state.write()
+
+        link = UnitLink(
+            wave=run.wave,
+            flow=flow,
+            wave_ws=run.ws,
+            outputs=dict(seed),
+            tasks=[t.id for t in tasks],
+            task_flows=task_flows,
+            land_per=step.land_per or "unit",
+            split=step.split if len(tasks) > 1 else None,
+            on_start=on_start,
+        )
+        try:
+            outcome: RunOutcome = await self.run(only_task=unit_id, run_id=resume, unit=link)
+        except (asyncio.CancelledError, ResumeConfigChanged):
+            raise
+        except Exception as exc:  # noqa: BLE001 - one failing unit must not stop its siblings
+            return UnitEnd(
+                unit_id=unit_id,
+                pool=step.step_id,
+                flow=flow,
+                run_id=started.get("run_id") or resume,
+                landed=False,
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        status = (
+            "ok"
+            if outcome.ok
+            else "parked"
+            if outcome.task_park is not None
+            else "interrupted"
+            if outcome.parked
+            else "failed"
+        )
+        return UnitEnd(
+            unit_id=unit_id,
+            pool=step.step_id,
+            flow=flow,
+            run_id=outcome.run_id,
+            landed=outcome.ok and outcome.landed,
+            status=status,
+            error=outcome.error,
+            parked_account=outcome.parked_account,
+            parked_until=outcome.parked_until,
+            landed_tasks=outcome.landed_tasks,
+            met_criteria=outcome.met_criteria,
+        )

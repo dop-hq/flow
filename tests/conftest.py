@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from importlib.metadata import entry_points
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import dopflow.cli
+from dopflow.harnesses import HARNESS_GROUP, register_harness, unregister_harness
+from dopflow.testing import pool_end_order
+
+
+@pytest.fixture(autouse=True)
+def _no_user_policy(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Tests never read the machine's ~/.config/dop*/policy.yaml or DOP_POLICY: host accounts and
+    enforcement would change what a test without --policy sees."""
+    missing: Path = tmp_path_factory.mktemp("no-user-policy") / "policy.yaml"
+    monkeypatch.setattr(dopflow.cli, "DEFAULT_POLICY_PATH", missing)
+    monkeypatch.setattr(dopflow.cli, "LEGACY_POLICY_PATH", missing)
+    monkeypatch.delenv("DOP_POLICY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_repo_feedback(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """A test reads no feedback file unless it names one: the default `docs/evaluations/feedback.jsonl`
+    of the current directory is the repository's own, and its verdicts would change every report."""
+    monkeypatch.setenv("DOP_FEEDBACK", str(tmp_path_factory.mktemp("no-feedback") / "feedback.jsonl"))
+
+
+@pytest.fixture(autouse=True)
+def _no_repo_findings(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """A test reads or writes no findings file unless it names one: the default `.dopflow/findings.jsonl`
+    of the current directory belongs to the repository."""
+    monkeypatch.setenv("DOP_FINDINGS", str(tmp_path_factory.mktemp("no-findings") / "findings.jsonl"))
+
+
+@pytest.fixture(autouse=True)
+def _sane_terminal_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Headless shells and remote burst runners often set TERM=dumb, which makes Rich ignore
+    force_terminal=True in Console tests."""
+    if os.environ.get("TERM") in (None, "", "dumb"):
+        monkeypatch.setenv("TERM", "xterm-256color")
+
+
+@pytest.fixture(autouse=True)
+def _no_live_board_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never reach an outer dopflow session's live board broker through an inherited DOP_SOCKET."""
+    monkeypatch.delenv("DOP_SOCKET", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never shell out to a host's live quota probe (`agy usage`, `claude -p /usage`): live
+    quota state would block accounts in CLI tests. Every installed adapter's `read_usage` answers
+    None; tests that exercise usage reporting give the router their own adapters, and an adapter
+    distribution tests its own probe."""
+    for ep in entry_points(group=HARNESS_GROUP):
+        factory = ep.load()
+        if hasattr(factory, "read_usage"):
+            monkeypatch.setattr(factory, "read_usage", lambda self, bucket=None: None)
+
+
+@pytest.fixture(autouse=True)
+def _one_installed_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Runs without policy resolve their harness as on a machine with one harness installed
+    (`claude`); tests of several installed harnesses pass their own list."""
+    import dopflow.engine.core
+    from dopflow.harnesses import resolve_harness
+
+    def one(override: str | None, installed: list[str] | None = None) -> str:
+        return resolve_harness(override, ["claude"] if installed is None else installed)
+
+    monkeypatch.setattr(dopflow.engine.core, "resolve_harness", one)
+    monkeypatch.setattr(dopflow.cli, "resolve_harness", one, raising=False)
+
+
+class _MeteredAdapter:
+    """Stands in for a runner adapter billed per token, which this repository does not ship; a
+    policy keeps its accounts out of automatic routes with `opt_in: true`."""
+
+    name = "metered"
+    supports_subagents = False
+    default_model = "metered-default"
+
+    def fixes_effort(self, model: str) -> bool:
+        return False
+
+    def default_effort(self, tier: str | None) -> str | None:
+        return None
+
+
+@pytest.fixture
+def metered_adapter() -> Iterator[None]:
+    """A pay-per-token adapter installed as `metered` for the test."""
+    register_harness("metered", _MeteredAdapter)
+    try:
+        yield
+    finally:
+        unregister_harness("metered")
+
+
+@pytest.fixture(params=["forward", "reverse"])
+def pool_order(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Run a pool test once with concurrent unit runs ending in start order (`forward`) and once
+    in reverse start order (`reverse`), so an assertion on completion order fails in one pass."""
+    order: str = request.param
+    with pool_end_order(order):
+        yield order
+
+
+@pytest.fixture(autouse=True)
+def _require_pool_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test that enters a pool must run under `pool_end_order` (via the `pool_order` fixture
+    or an explicit `with pool_end_order(...)`), so no pool test silently skips forward/reverse
+    coverage."""
+    from dopflow.engine import wave
+
+    real_run_pool = wave.WaveMixin._run_pool
+
+    async def guarded_run_pool(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if wave._pool_wait_hook.get() is None:
+            raise AssertionError(
+                "Pool test ran without the `pool_order` fixture (or `pool_end_order(...)`); "
+                "add `@pytest.mark.usefixtures('pool_order')` so it runs forward and reversed."
+            )
+        return await real_run_pool(self, *args, **kwargs)
+
+    monkeypatch.setattr(wave.WaveMixin, "_run_pool", guarded_run_pool)

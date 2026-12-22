@@ -1,0 +1,595 @@
+"""Unit tests for `BacklogMdProvider`."""
+
+from __future__ import annotations
+
+import logging
+import os
+import stat
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from dopflow.cli import app
+from dopflow.plugin import CanonicalStatus, TaskSpec
+from dopflow.testing import FakeStatusRule
+from dopflow_backlog_md.provider import (
+    BacklogError,
+    BacklogMdProvider,
+    default_backlog_command,
+    parse_task_file,
+    plan_paths,
+)
+
+
+def _board(root: Path, tasks: dict[str, tuple[str, list[str]]]) -> Path:
+    tasks_dir = root / ".backlog" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    for tid, (status, labels) in tasks.items():
+        label_line = f"labels: [{', '.join(labels)}]\n" if labels else ""
+        (tasks_dir / f"{tid.lower()} - t.md").write_text(
+            f"---\nid: {tid}\ntitle: {tid} title\nstatus: {status}\n{label_line}---\n\n## Description\n\nx\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: Sequence[str], cwd: Path) -> str:
+        self.calls.append(list(args))
+        return ""
+
+
+def test_backlog_md_provider_reads_files_and_writes_via_injected_runner(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tmp_path / ".backlog" / "config.yml").write_text("project: demo\n", encoding="utf-8")
+    (tasks_dir / "task-0042 - Add-quick-open.md").write_text(
+        """---
+id: TASK-0042
+title: Add quick open
+status: Ready
+type: feature
+milestone: m-12
+labels:
+  - tier:standard
+  - topic:ui
+dependencies:
+  - TASK-0041
+---
+
+## Description
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Open files fast with Ctrl+K.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Pressing Ctrl+K opens modal
+- [x] #2 Escape closes modal
+<!-- AC:END -->
+
+## Implementation Plan
+<!-- SECTION:PLAN:BEGIN -->
+- edit: `src/ui/quick_open.py`, `src/ui/app.py`
+- create: `tests/test_quick_open.py`
+<!-- SECTION:PLAN:END -->
+""",
+        encoding="utf-8",
+    )
+
+    rec = _Recorder()
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=rec)
+    t = provider.get_task("42")
+    assert t.id == "TASK-0042"
+    assert t.status == "ready"
+    assert t.kind == "feature"
+    assert t.tier == "standard"
+    assert t.dependencies == ["TASK-0041"]
+    assert t.paths == ["src/ui/quick_open.py", "src/ui/app.py", "tests/test_quick_open.py"]
+    assert [c.text for c in t.criteria] == ["Pressing Ctrl+K opens modal", "Escape closes modal"]
+
+    assert provider.claim("TASK-0042", "lane-1") is True
+    assert provider.claim("TASK-0042", "lane-2") is False  # already in_progress
+    provider.set_status("TASK-0042", "in_review", note="pushed sha")
+    provider.add_comment("TASK-0042", "line1\n---\nline2")
+
+    assert rec.calls[0] == ["task", "edit", "TASK-0042", "-s", "In Progress", "-a", "@lane-1"]
+    assert rec.calls[1] == ["task", "edit", "TASK-0042", "-s", "In Review", "--append-notes", "pushed sha"]
+    assert rec.calls[2] == [
+        "task",
+        "edit",
+        "TASK-0042",
+        "--comment",
+        "line1\n- - -\nline2",
+        "--comment-author",
+        "dopflow",
+    ]
+
+
+def test_plan_paths_keep_a_declared_root_file() -> None:
+    plan = "- edit: `dopflow.yaml` (transitions)\n- edit: `src/dopflow/engine.py`\n- create: `setup.cfg`"
+    assert plan_paths(plan) == ["dopflow.yaml", "src/dopflow/engine.py", "setup.cfg"]
+    assert plan_paths("Mention `dopflow.yaml` and `src/dopflow/engine.py` in prose.") == ["src/dopflow/engine.py"]
+
+
+def test_backlog_reads_to_do_and_unmapped_status_as_todo(tmp_path: Path) -> None:
+    root = _board(tmp_path, {"TASK-1": ("To Do", []), "TASK-2": ("Someday", []), "TASK-3": ("Ready", [])})
+    p = BacklogMdProvider(root, rules=FakeStatusRule(), command=_Recorder())
+    assert [p.get_task(t).status for t in ("TASK-1", "TASK-2", "TASK-3")] == ["todo", "todo", "ready"]
+
+
+def test_backlog_reads_blocked_from_a_mapped_status_or_the_blocked_label(tmp_path: Path) -> None:
+    root = _board(
+        tmp_path,
+        {
+            "TASK-1": ("Blocked", []),
+            "TASK-2": ("Ready", ["waiting"]),
+            "TASK-3": ("Ready", []),
+            "TASK-4": ("Done", ["waiting"]),
+        },
+    )
+    p = BacklogMdProvider(
+        root,
+        rules=FakeStatusRule(blocked_label="waiting"),
+        command=_Recorder(),
+        status_map={"blocked": "Blocked"},
+        blocked_label="waiting",
+    )
+    assert [p.get_task(f"TASK-{i}").status for i in range(1, 5)] == ["blocked", "blocked", "ready", "done"]
+    plain = BacklogMdProvider(root, rules=FakeStatusRule(), command=_Recorder())
+    assert [plain.get_task(f"TASK-{i}").status for i in range(1, 5)] == ["todo", "ready", "ready", "done"]
+
+
+def test_set_status_blocked_writes_the_mapped_status(tmp_path: Path) -> None:
+    rec = _Recorder()
+    p = BacklogMdProvider(
+        _board(tmp_path, {"TASK-1": ("Ready", [])}),
+        rules=FakeStatusRule(),
+        command=rec,
+        status_map={"blocked": "Blocked"},
+    )
+    p.set_status("TASK-1", "blocked")
+    assert rec.calls == [["task", "edit", "TASK-1", "-s", "Blocked"]]
+    assert p.get_task("TASK-1").status == "blocked"
+
+
+def test_set_status_blocked_adds_the_label_and_never_writes_to_do(tmp_path: Path) -> None:
+    rec = _Recorder()
+    root = _board(tmp_path, {"TASK-1": ("In Progress", [])})
+    p = BacklogMdProvider(
+        root,
+        rules=FakeStatusRule(blocked_label="waiting"),
+        command=rec,
+        blocked_label="waiting",
+    )
+    p.set_status("TASK-1", "blocked", note="needs input")
+    assert rec.calls == [["task", "edit", "TASK-1", "--add-label", "waiting", "--append-notes", "needs input"]]
+    assert all("To Do" not in call for call in rec.calls)
+    assert p.get_task("TASK-1").status == "blocked"
+    (root / ".backlog" / "tasks" / "task-1 - t.md").write_text(
+        "---\nid: TASK-1\ntitle: t\nstatus: In Progress\nlabels: [waiting]\n---\n", encoding="utf-8"
+    )
+    p.sync()
+    assert p.get_task("TASK-1").status == "blocked"
+    p.set_status("TASK-1", "ready")
+    assert rec.calls[-1] == ["task", "edit", "TASK-1", "-s", "Ready", "--remove-label", "waiting"]
+    assert p.get_task("TASK-1").status == "ready"
+
+
+def test_set_status_blocked_without_setting_names_the_missing_setting(tmp_path: Path) -> None:
+    rec = _Recorder()
+    p = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("Ready", [])}), rules=FakeStatusRule(), command=rec)
+    with pytest.raises(BacklogError, match=r"tasks\.options\.status_map\.blocked or tasks\.blocked_label"):
+        p.set_status("TASK-1", "blocked")
+    assert rec.calls == []
+
+
+def test_backlog_delegates_canonical_status_to_a_custom_status_rule(tmp_path: Path) -> None:
+    seen: list[tuple[str, list[str]]] = []
+
+    class CustomRule:
+        def canonical_status(
+            self, board_status: str, labels: Sequence[str], status_map: Mapping[str, str]
+        ) -> CanonicalStatus:
+            seen.append((board_status, list(labels)))
+            return "ready" if board_status == "Someday" else "todo"
+
+    p = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("Someday", [])}), rules=CustomRule(), command=_Recorder())
+    assert p.get_task("TASK-1").status == "ready"
+    assert seen == [("Someday", [])]
+
+
+def test_backlog_set_status_assigns_the_owner_and_edit_labels_writes_both_ways(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "task-1 - t.md").write_text(
+        "---\nid: TASK-1\ntitle: t\nstatus: Ready\nlabels: [old]\n---\n\n## Description\n\nx\n", encoding="utf-8"
+    )
+    rec = _Recorder()
+    p = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=rec)
+    p.set_status("TASK-1", "in_progress", owner="lane-TASK-1")
+    p.edit_labels("TASK-1", ["new"], ["old"])
+    assert rec.calls == [
+        ["task", "edit", "TASK-1", "-s", "In Progress", "-a", "@lane-TASK-1"],
+        ["task", "edit", "TASK-1", "--add-label", "new", "--remove-label", "old"],
+    ]
+    assert p.get_task("TASK-1").labels == ["new"]
+
+
+def test_the_backlog_provider_creates_a_task_with_its_board_status(tmp_path: Path) -> None:
+    (tmp_path / ".backlog" / "tasks").mkdir(parents=True)
+    calls: list[list[str]] = []
+
+    def command(args: Any, cwd: Path) -> str:
+        calls.append(list(args))
+        (tmp_path / ".backlog" / "tasks" / "task-7 - Fix.md").write_text(
+            "---\nid: TASK-7\ntitle: Fix\nstatus: Ready\nlabels: [fix]\n---\n", encoding="utf-8"
+        )
+        return "Created task TASK-7\n"
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=command)
+    made = provider.create_task(
+        TaskSpec(title="Fix", status="ready", labels=["fix"], criteria=["a"], dependencies=["TASK-1"])
+    )
+    assert made.task.id == "TASK-7" and made.labels_dropped == []
+    assert calls == [
+        ["task", "create", "Fix", "-s", "Ready", "-l", "fix", "--ac", "a", "--depends-on", "TASK-1"]
+    ]
+
+
+def test_parse_task_file_reports_verifier_of_each_item() -> None:
+    text = """---
+id: TASK-0001
+title: T
+status: Ready
+---
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 first
+- [ ] #2 (human) second
+- [ ] #3 third
+<!-- AC:END -->
+
+## Definition of Done
+<!-- DOD:BEGIN -->
+- [x] #1 docs
+- [ ] #2 (human) lint
+<!-- DOD:END -->
+"""
+    task = parse_task_file(text, rules=FakeStatusRule())
+    assert [i.verifier for i in task.criteria] == ["agent", "human", "agent"]
+    assert [(i.number, i.verifier, i.checked) for i in task.dod] == [(1, "agent", True), (2, "human", False)]
+    assert not any(k in task.meta for k in ("criteria_numbers", "criteria_checked", "definition_of_done"))
+
+
+def test_backlog_check_criteria_invokes_cli_and_respects_setting(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "task-1 - T.md").write_text(
+        "---\nid: TASK-1\ntitle: T\nstatus: Ready\n---\n\n"
+        "<!-- AC:BEGIN -->\n- [ ] #1 a\n- [ ] #3 c\n<!-- AC:END -->\n"
+        "<!-- DOD:BEGIN -->\n- [ ] #2 d\n<!-- DOD:END -->\n",
+        encoding="utf-8",
+    )
+    rec = _Recorder()
+    p = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=rec)
+    p.check_criteria("TASK-1", [3, 1, 1], [2])
+    assert rec.calls == [["task", "edit", "TASK-1", "--check-ac", "1", "--check-ac", "3", "--check-dod", "2"]]
+    assert [c.checked for c in p.get_task("TASK-1").criteria] == [True, True]
+    assert [d.checked for d in p.get_task("TASK-1").dod] == [True]
+
+    disabled = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=rec, check_criteria=False)
+    assert "can_check_criteria" not in disabled.capabilities
+
+
+def test_backlog_command_pins_board_over_inherited_backlog_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "backlog"
+    script.write_text('#!/bin/sh\nprintf "%s" "$BACKLOG_CWD"\n', encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("BACKLOG_CWD", str(tmp_path / "some-other-board"))
+    board = tmp_path / "board"
+    board.mkdir()
+    assert default_backlog_command(["task", "list"], board) == str(board)
+
+
+def test_workflow_configures_blocked_label_under_tasks(tmp_path: Path) -> None:
+    wf_file = tmp_path / "workflow.yaml"
+    wf_file.write_text(
+        "name: t\ntasks:\n  provider: backlog-md\n  options: {board: .}\n  blocked_label: waiting\n"
+        "modules:\n  gate:\n    type: exec\n    cmd: 'true'\nflows:\n  build:\n    - use: gate\n",
+        encoding="utf-8",
+    )
+    _board(tmp_path, {"TASK-1": ("Ready", ["waiting"]), "TASK-2": ("Ready", [])})
+    res = CliRunner().invoke(
+        app, ["plan", str(wf_file), "--repo", str(tmp_path), "--runs-dir", str(tmp_path / "r")], env={"COLUMNS": "200"}
+    )
+    assert res.exit_code == 0, res.output
+    assert "TASK-1: status blocked, intake takes ready" in res.output
+    assert "Task: TASK-2" in res.output
+
+
+def test_backlog_md_provider_records_and_reads_task_runs(tmp_path: Path) -> None:
+    _board(tmp_path, {"TASK-1": ("Ready", [])})
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+    assert provider.get_task("TASK-1").runs == []
+
+    provider.record_run("TASK-1", "20261215-1000-aaaa")
+    provider.record_run("TASK-1", "20261215-1000-aaaa")  # deduplicated
+    provider.record_run("TASK-1", "20261215-1005-bbbb")
+    assert provider.get_task("TASK-1").runs == ["20261215-1000-aaaa", "20261215-1005-bbbb"]
+
+    reloaded = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+    task = reloaded.get_task("TASK-1")
+    assert task.runs == ["20261215-1000-aaaa", "20261215-1005-bbbb"]
+    assert task.description == "x"
+
+
+def test_backlog_md_record_run_preserves_other_front_matter_lines(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    long_title = "Keep Unicode — em dash and a very long title that exceeds eighty characters without folding it"
+    task_file = tasks_dir / "task-1 - unicode.md"
+    original = (
+        f"---\nid: TASK-1\ntitle: '{long_title}'\nstatus: Ready\nassignee:\n---\n\n## Description\n\nBody — kept.\n"
+    )
+    task_file.write_text(original, encoding="utf-8")
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+    provider.record_run("TASK-1", "20261215-1000-aaaa")
+    provider.record_run("TASK-1", "20261215-1005-bbbb")
+
+    updated = task_file.read_text(encoding="utf-8")
+    assert f"title: '{long_title}'" in updated
+    assert "\\u2014" not in updated
+    assert "assignee:\n" in updated
+    assert "assignee: null" not in updated
+    assert "runs:\n  - 20261215-1000-aaaa\n  - 20261215-1005-bbbb\n---" in updated
+    assert updated.endswith("\n\n## Description\n\nBody — kept.\n")
+
+
+def _write_task(directory: Path, tid: str, status: str, deps: list[str] | None = None) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    dep_block = ""
+    if deps:
+        dep_block = "dependencies:\n" + "".join(f"  - {d}\n" for d in deps)
+    (directory / f"{tid.lower()} - t.md").write_text(
+        f"---\nid: {tid}\ntitle: {tid} title\nstatus: {status}\n{dep_block}---\n\n## Description\n\nx\n",
+        encoding="utf-8",
+    )
+
+
+def test_backlog_md_get_task_falls_back_to_archive_while_list_tasks_stays_active(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    archive_dir = tmp_path / ".backlog" / "archive" / "tasks"
+    _write_task(tasks_dir, "TASK-0010", "Ready")
+    _write_task(archive_dir, "TASK-0001", "Done")
+    _write_task(archive_dir, "TASK-0002", "In Progress")
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=_Recorder())
+
+    assert [t.id for t in provider.list_tasks()] == ["TASK-0010"]
+
+    active = provider.get_task("TASK-0010")
+    assert active.meta.get("archived") is None
+
+    archived_done = provider.get_task("TASK-0001")
+    assert archived_done.id == "TASK-0001"
+    assert archived_done.status == "done"
+    assert archived_done.meta["archived"] is True
+
+    # Shorthand numeric ID also resolves archived tasks
+    archived_open = provider.get_task("2")
+    assert archived_open.id == "TASK-0002"
+    assert archived_open.status == "in_progress"
+    assert archived_open.meta["archived"] is True
+
+    with pytest.raises(KeyError):
+        provider.get_task("TASK-9999")
+
+
+def test_backlog_md_start_rule_resolves_archived_and_missing_dependencies(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from dopflow.rules import BuiltinRules
+
+    tasks_dir = tmp_path / ".backlog" / "tasks"
+    archive_dir = tmp_path / ".backlog" / "archive" / "tasks"
+    _write_task(tasks_dir, "TASK-0010", "Ready", deps=["TASK-0001"])
+    _write_task(tasks_dir, "TASK-0011", "Ready", deps=["TASK-0002"])
+    _write_task(tasks_dir, "TASK-0012", "Ready", deps=["TASK-9999"])
+    _write_task(archive_dir, "TASK-0001", "Done")
+    _write_task(archive_dir, "TASK-0002", "In Review")
+
+    rules = BuiltinRules()
+    provider = BacklogMdProvider(tmp_path, rules=rules, command=_Recorder())
+    board = provider.list_tasks()
+    assert [t.id for t in board] == ["TASK-0010", "TASK-0011", "TASK-0012"]
+
+    with caplog.at_level(logging.INFO, logger="dopflow.rules"):
+        assert rules.start(provider.get_task("TASK-0010"), board, [], provider=provider) is None
+    assert any(
+        r.levelno == logging.INFO and "TASK-0001" in r.message and "archived" in r.message for r in caplog.records
+    )
+
+    assert (
+        rules.start(provider.get_task("TASK-0011"), board, [], provider=provider)
+        == "dependency TASK-0002 is in_review, not done"
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
+        assert rules.start(provider.get_task("TASK-0012"), board, [], provider=provider) is None
+    assert any(r.levelno == logging.WARNING and "TASK-9999" in r.message for r in caplog.records)
+
+
+def test_sync_reads_outside_changes_and_keeps_a_task_whose_file_is_half_written(tmp_path: Path) -> None:
+    root = _board(tmp_path, {"TASK-1": ("To Do", []), "TASK-2": ("Ready", [])})
+    p = BacklogMdProvider(root, rules=FakeStatusRule(), command=_Recorder())
+    first, second = (Path(str(p.get_task(t).meta["file"])) for t in ("TASK-1", "TASK-2"))
+    first.write_text(first.read_text(encoding="utf-8").replace("To Do", "Ready"), encoding="utf-8")
+    second.write_text("---\nid: TASK-2\nti", encoding="utf-8")
+    assert p.get_task("TASK-1").status == "todo"
+    p.sync()
+    assert [p.get_task(t).status for t in ("TASK-1", "TASK-2")] == ["ready", "ready"]
+    assert [path for path, _ in p.problems] == [second]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _edits_files(args: Sequence[str], cwd: Path) -> str:
+    """A `backlog task edit` that changes the task's file."""
+    path = next((cwd / ".backlog" / "tasks").glob(f"{args[2].lower()} - *.md"))
+    path.write_text(path.read_text(encoding="utf-8") + "edited\n", encoding="utf-8")
+    return ""
+
+
+@pytest.fixture
+def board_repo(tmp_path: Path) -> Path:
+    _board(tmp_path, {"TASK-1": ("Ready", []), "TASK-2": ("Ready", []), "TASK-3": ("Ready", [])})
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "user.name", "Fixture")
+    _git(tmp_path, "config", "user.email", "fixture@example.invalid")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "start")
+    return tmp_path
+
+
+def test_commit_writes_commits_only_the_tasks_written_since_the_last_commit(board_repo: Path) -> None:
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit=True)
+    other = board_repo / ".backlog" / "tasks" / "task-3 - t.md"
+    other.write_text(other.read_text(encoding="utf-8") + "by a person\n", encoding="utf-8")
+    _git(board_repo, "add", str(other))
+
+    provider.set_status("TASK-1", "in_progress")
+    provider.add_comment("TASK-1", "a")
+    provider.record_run("TASK-2", "20261217-1000-aaaa")
+    provider.commit_writes("dopflow run 20261217-1000-aaaa")
+
+    assert _git(board_repo, "log", "-1", "--format=%B") == (
+        "Update board: TASK-1 in_progress, TASK-2 ready\n\ndopflow run 20261217-1000-aaaa"
+    )
+    assert _git(board_repo, "show", "--name-only", "--format=").splitlines() == [
+        ".backlog/tasks/task-1 - t.md",
+        ".backlog/tasks/task-2 - t.md",
+    ]
+    assert _git(board_repo, "diff", "--cached", "--name-only") == ".backlog/tasks/task-3 - t.md"
+
+    provider.commit_writes("nothing new")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "2"
+
+
+def test_commit_writes_does_nothing_without_the_option(board_repo: Path) -> None:
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files)
+    provider.add_comment("TASK-1", "a")
+    provider.commit_writes("dopflow run x")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "1"
+
+
+def test_commit_wave_skips_unit_runs_and_commits_once_on_wave_end(board_repo: Path) -> None:
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit="wave")
+    provider.set_status("TASK-1", "in_review")
+    provider.commit_writes("dopflow run unit-1", scope="unit")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "1"
+
+    provider.set_status("TASK-2", "in_review")
+    provider.commit_writes("dopflow run unit-2", scope="unit")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "1"
+
+    provider.set_status("TASK-1", "done")
+    provider.set_status("TASK-2", "done")
+    provider.commit_writes("dopflow wave run w-1", scope="wave")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "2"
+    assert _git(board_repo, "log", "-1", "--format=%B") == (
+        "Update board: TASK-1 done, TASK-2 done\n\ndopflow wave run w-1"
+    )
+    assert _git(board_repo, "show", "--name-only", "--format=").splitlines() == [
+        ".backlog/tasks/task-1 - t.md",
+        ".backlog/tasks/task-2 - t.md",
+    ]
+
+
+def test_commit_wave_commits_a_standalone_run(board_repo: Path) -> None:
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit="wave")
+    provider.set_status("TASK-1", "done")
+    provider.commit_writes("dopflow run r-1", scope="run")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "2"
+    assert _git(board_repo, "show", "--name-only", "--format=").splitlines() == [".backlog/tasks/task-1 - t.md"]
+
+
+def test_commit_true_commits_unit_and_wave_runs(board_repo: Path) -> None:
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit=True)
+    provider.set_status("TASK-1", "in_review")
+    provider.commit_writes("dopflow run unit-1", scope="unit")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "2"
+
+    provider.set_status("TASK-1", "done")
+    provider.commit_writes("dopflow wave run w-1", scope="wave")
+    assert _git(board_repo, "rev-list", "--count", "HEAD") == "3"
+
+
+def test_commit_writes_keeps_the_tasks_of_a_failed_commit(
+    board_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("dopflow_backlog_md.provider._LOCK_WAIT_S", 0)
+    provider = BacklogMdProvider(board_repo, rules=FakeStatusRule(), command=_edits_files, commit=True)
+    provider.add_comment("TASK-1", "a")
+    lock = board_repo / ".git" / "index.lock"
+    lock.touch()
+    with pytest.raises(BacklogError, match=r"index\.lock"):
+        provider.commit_writes("first")
+    lock.unlink()
+    provider.commit_writes("second")
+    assert _git(board_repo, "log", "-1", "--format=%b") == "second"
+
+
+@pytest.mark.parametrize(
+    ("front", "expected"),
+    [
+        ("references:\n  - REQ-7\n  - 'docs/spec.md'\n", ["REQ-7", "docs/spec.md"]),
+        ("references: []\n", []),
+        ("", []),
+    ],
+)
+def test_task_meta_carries_the_references(front: str, expected: list[str]) -> None:
+    task = parse_task_file(f"---\nid: TASK-1\ntitle: T\nstatus: Ready\n{front}---\n", rules=FakeStatusRule())
+    assert task.meta["references"] == expected
+
+
+def test_status_map_lists_read_every_status_and_write_the_first() -> None:
+    from dopflow_backlog_md.provider import read_status_map, write_status_map
+
+    um = {"done": ["Done", "In Review"]}
+    read = read_status_map(um)
+    assert read["done"] == ["Done", "In Review"]
+    assert "in_review" not in read  # the default gave up the status the workflow names
+    assert write_status_map(um)["done"] == "Done"
+    assert write_status_map(um)["in_review"] == "In Review"
+    assert read_status_map(None)["done"] == ["Done"]
+    assert write_status_map({"in_review": "Review"})["in_review"] == "Review"
+
+
+def test_status_map_list_makes_in_review_count_as_done() -> None:
+    from dopflow_backlog_md.provider import parse_task_file
+
+    def status(raw: str) -> str:
+        text = f"---\nid: TASK-1\ntitle: t\nstatus: {raw}\n---\n"
+        return parse_task_file(text, rules=FakeStatusRule(), status_map={"done": ["Done", "In Review"]}).status
+
+    assert status("Done") == "done"
+    assert status("In Review") == "done"
+    assert status("To Do") == "todo"

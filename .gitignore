@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.dopflow/runs/
+.dopflow/worktrees/
+.dopflow/skill-evals/
+
+# operator-local workflows, never shipped
+examples/local-*.yaml
+
+# Claude Code worktrees
+.claude/worktrees/
+site/

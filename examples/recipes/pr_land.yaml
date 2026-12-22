@@ -1,0 +1,156 @@
+# yaml-language-server: $schema=https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json
+# Minimal wave workflow that lands both normal build tasks and existing pull requests (`pr:<nr>`).
+# Queue PRs interactively before starting the wave:
+#   uv run python examples/recipes/pr_land.py collect --workflow examples/recipes/pr_land.yaml --base main
+#   uv run dop run examples/recipes/pr_land.yaml --base-ref main
+version: 1
+name: pr-land
+entry: wave
+
+tasks:
+  provider: yaml
+  conflict_rule: hard-paths
+  transitions:
+    landed:
+      to: done
+    parked:
+      to: todo
+      labels: { add: [parked] }
+      comment: "Parked: {{transition.reason}}"
+
+intake:
+  status: [ready]
+
+scheduler:
+  land: land
+
+modules:
+  classify:
+    type: exec
+    access: read-only
+    cmd: "python examples/recipes/pr_land.py classify {{task.labels}}"
+    outputs:
+      - name: classify.mode
+        enum: [build, land-pr]
+      - pr.number
+
+  # `--base` names the branch the wave lands on: inside a unit run `{{base.ref}}` is the wave lane
+  fetch-pr:
+    type: exec
+    access: worktree-write
+    park_on_exit: 75
+    cmd: "python examples/recipes/pr_land.py fetch --pr {{pr.number}} --base main"
+    outputs: [pr.number, pr.head_sha, pr.base_ref, pr.url, pr.title]
+
+  implement:
+    type: agent
+    requires: "llm(task:{{task.tier}})"
+    access: worktree-write
+    prompt: ../prompts/implementer.md
+    outputs:
+      - name: implement.summary
+        optional: true
+      - task.park
+
+  gate:
+    type: exec
+    cmd: "uv run --quiet pytest -q && uv run --quiet ruff check src tests"
+
+  review:
+    type: agent
+    requires: "llm(review:{{task.tier}})"
+    access: read-only
+    session: fresh
+    prompt: ../prompts/reviewer.md
+    residual_findings: note
+    outputs: [review.findings, review.criteria]
+
+  pr-review:
+    type: agent
+    requires: "llm(review:reasoning)"
+    access: read-only
+    session: fresh
+    prompt: pr_review.md
+    residual_findings: note
+    outputs: [review.findings, review.criteria, task.park]
+
+  commit:
+    type: exec
+    access: worktree-write
+    cmd: >-
+      git add -A && (git diff --cached --quiet || git commit -q -m {{task.title}}
+      --trailer "Dopflow: {{task.id}} | {{run.id}}")
+
+  rebase:
+    type: exec
+    cmd: "git rebase {{base.ref}}"
+
+  resolve-conflicts:
+    type: agent
+    requires: "llm(task:standard)"
+    access: worktree-write
+    prompt: ../prompts/repair.md
+
+  merge:
+    type: exec
+    access: base-write
+    lock: base
+    cmd: "git -C {{base.dir}} merge --ff-only {{lane.branch}}"
+
+flows:
+  wave:
+    - id: lanes
+      type: pool
+      items: wave.units
+      concurrency: 2
+      run: unit
+    - use: gate
+      when: "lanes.landed"
+
+  unit:
+    - use: classify
+    - id: route
+      type: switch
+      by: classify.mode
+      cases:
+        build: build
+        land-pr: pr-land
+
+  build:
+    - use: implement
+    - use: gate
+      on_fail: { goto: implement, session: resume, max: 2 }
+    - use: review
+      on_findings:
+        goto: implement
+        session: resume
+        min_severity: medium
+        stop_on_stagnation: true
+        max: 3
+        exhausted: fail
+    - use: commit
+
+  pr-land:
+    - use: fetch-pr
+      on_fail: { call: resolve, max: 2 }
+    - use: gate
+      on_fail: { call: implement, then: gate, max: 2 }
+    - use: pr-review
+      on_findings:
+        call: implement
+        then: gate
+        min_severity: medium
+        stop_on_stagnation: true
+        max: 3
+        exhausted: fail
+    - use: commit
+
+  resolve:
+    - use: resolve-conflicts
+    - use: gate
+
+  land:
+    - use: rebase
+      on_fail: { call: resolve, max: 2 }
+    - use: merge
+      on_fail: { goto: rebase, max: 3 }

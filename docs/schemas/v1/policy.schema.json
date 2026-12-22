@@ -1,0 +1,692 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dop-hq.github.io/flow/schemas/v1/policy.schema.json",
+  "$defs": {
+    "AccountSpec": {
+      "description": "Billable access to a runner (a subscription or an API key): its models, concurrency and quotas.",
+      "properties": {
+        "harness": {
+          "title": "Harness",
+          "type": "string"
+        },
+        "billing": {
+          "default": "api",
+          "enum": [
+            "api",
+            "subscription"
+          ],
+          "title": "Billing",
+          "type": "string"
+        },
+        "opt_in": {
+          "default": false,
+          "title": "Opt In",
+          "type": "boolean"
+        },
+        "quota_bucket": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quota Bucket"
+        },
+        "max_concurrent": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrent"
+        },
+        "stop_at": {
+          "$ref": "#/$defs/StopThresholds"
+        },
+        "models": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/ModelEntry"
+              },
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/$defs/ModelEntry"
+                    }
+                  ]
+                },
+                "type": "object"
+              }
+            ]
+          },
+          "title": "Models",
+          "type": "object"
+        },
+        "prices": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelPrice"
+          },
+          "title": "Prices",
+          "type": "object"
+        },
+        "settings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Settings",
+          "type": "array"
+        },
+        "hooks": {
+          "additionalProperties": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "title": "Hooks",
+          "type": "object"
+        }
+      },
+      "required": [
+        "harness"
+      ],
+      "title": "AccountSpec",
+      "type": "object"
+    },
+    "AuditSpec": {
+      "additionalProperties": false,
+      "description": "`audit:` of `policy.yaml`: how `dop skill-audit` reads the skill audit rows.\n\n`renames` maps an old skill name to its new one, so old rows count under the new name and their\nclusters stay together. `exempt_categories` are categories (names or `fnmatch` patterns such as\n`review.*`) that never form an open cluster.",
+      "properties": {
+        "renames": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Renames",
+          "type": "object"
+        },
+        "exempt_categories": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Exempt Categories",
+          "type": "array"
+        }
+      },
+      "title": "AuditSpec",
+      "type": "object"
+    },
+    "EnforcementSpec": {
+      "additionalProperties": false,
+      "description": "How this machine enforces node access levels (ADR-0001 P4: opt-in, per machine).\n\n`sandbox` names a provider registered under the entry_points group `dopflow.sandboxes`;\n`none` enforces nothing and changes nothing in the environment. `isolate_credentials` runs\nevery node below `lane-push`, agent session or exec node, without push credentials: its\nenvironment lacks the `credential_variables` and git's credential helpers are disabled for it.\n`lane-push` nodes keep their credentials, so they can push. `read_only: disposable-checkout`\nruns every read-only node in a throwaway checkout of its lane, built by the workspace provider\nfrom a snapshot of the lane and removed after the attempt, so its writes never reach the lane;\n`lane` runs it in the lane itself.",
+      "properties": {
+        "sandbox": {
+          "default": "none",
+          "title": "Sandbox",
+          "type": "string"
+        },
+        "isolate_credentials": {
+          "default": false,
+          "title": "Isolate Credentials",
+          "type": "boolean"
+        },
+        "read_only": {
+          "default": "lane",
+          "enum": [
+            "lane",
+            "disposable-checkout"
+          ],
+          "title": "Read Only",
+          "type": "string"
+        },
+        "credential_variables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Credential Variables",
+          "type": "array"
+        }
+      },
+      "title": "EnforcementSpec",
+      "type": "object"
+    },
+    "ExperimentArmSpec": {
+      "properties": {
+        "account": {
+          "default": "",
+          "title": "Account",
+          "type": "string"
+        },
+        "pool": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pool"
+        },
+        "flow": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Flow"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "weight": {
+          "default": 50,
+          "minimum": 1,
+          "title": "Weight",
+          "type": "integer"
+        }
+      },
+      "title": "ExperimentArmSpec",
+      "type": "object"
+    },
+    "ExperimentSpec": {
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "hypothesis": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hypothesis"
+        },
+        "applies_to": {
+          "title": "Applies To",
+          "type": "string"
+        },
+        "assign_by": {
+          "default": "hash(task.id)",
+          "enum": [
+            "hash(task.id)",
+            "hash(unit.id)"
+          ],
+          "title": "Assign By",
+          "type": "string"
+        },
+        "min_samples_per_arm": {
+          "default": 10,
+          "minimum": 1,
+          "title": "Min Samples Per Arm",
+          "type": "integer"
+        },
+        "metrics": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Metrics",
+          "type": "array"
+        },
+        "on_limit": {
+          "default": "fallback",
+          "enum": [
+            "fallback",
+            "wait"
+          ],
+          "title": "On Limit",
+          "type": "string"
+        },
+        "arms": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExperimentArmSpec"
+          },
+          "title": "Arms",
+          "type": "object"
+        }
+      },
+      "required": [
+        "applies_to",
+        "arms"
+      ],
+      "title": "ExperimentSpec",
+      "type": "object"
+    },
+    "ModelEntry": {
+      "additionalProperties": false,
+      "description": "A model of an account with the effort its sessions run at, written `{model, effort}`.",
+      "properties": {
+        "model": {
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "title": "ModelEntry",
+      "type": "object"
+    },
+    "ModelPrice": {
+      "additionalProperties": false,
+      "description": "A model's price in US dollars per million tokens. Thinking tokens are part of the output and\ncost the output price unless `thinking` sets one of their own. Cache-write tokens cost the\n`input` price unless `cache_write` sets one of their own.",
+      "properties": {
+        "input": {
+          "minimum": 0,
+          "title": "Input",
+          "type": "number"
+        },
+        "output": {
+          "minimum": 0,
+          "title": "Output",
+          "type": "number"
+        },
+        "cache_read": {
+          "minimum": 0,
+          "title": "Cache Read",
+          "type": "number"
+        },
+        "cache_write": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Thinking"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "cache_read"
+      ],
+      "title": "ModelPrice",
+      "type": "object"
+    },
+    "PathsSpec": {
+      "additionalProperties": false,
+      "description": "`paths:` of `policy.yaml`: where dopflow keeps its runtime directories, records and versioned\nfiles on this machine.\n\nA value may contain `{repo}` (the repository's main checkout) or `{checkout}` (the root of the\ncheckout `dop` runs in; see `dopflow.paths`).",
+      "properties": {
+        "runs": {
+          "default": "{repo}/.dopflow/runs",
+          "title": "Runs",
+          "type": "string"
+        },
+        "worktrees": {
+          "default": "{repo}/.dopflow/worktrees",
+          "title": "Worktrees",
+          "type": "string"
+        },
+        "feedback": {
+          "default": "{repo}/docs/evaluations/feedback.jsonl",
+          "title": "Feedback",
+          "type": "string"
+        },
+        "findings": {
+          "default": "{repo}/.dopflow/findings.jsonl",
+          "title": "Findings",
+          "type": "string"
+        },
+        "evaluations": {
+          "default": "{repo}/docs/evaluations",
+          "title": "Evaluations",
+          "type": "string"
+        },
+        "expectations": {
+          "default": "{checkout}/.dopflow/expectations",
+          "title": "Expectations",
+          "type": "string"
+        },
+        "audit": {
+          "default": "{repo}/.dopflow/audit",
+          "title": "Audit",
+          "type": "string"
+        },
+        "audit_checks": {
+          "default": "{repo}/.dopflow/audit/checks",
+          "title": "Audit Checks",
+          "type": "string"
+        }
+      },
+      "title": "PathsSpec",
+      "type": "object"
+    },
+    "PolicyOptions": {
+      "properties": {
+        "prefer": {
+          "default": "least-busy",
+          "enum": [
+            "order",
+            "least-busy",
+            "least-headroom",
+            "most-headroom"
+          ],
+          "title": "Prefer",
+          "type": "string"
+        },
+        "spread_across_subscriptions": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Spread Across Subscriptions"
+        },
+        "wait_for_reset_up_to_min": {
+          "default": 20,
+          "minimum": 0,
+          "title": "Wait For Reset Up To Min",
+          "type": "integer"
+        },
+        "limit_retries": {
+          "default": 3,
+          "minimum": 1,
+          "title": "Limit Retries",
+          "type": "integer"
+        }
+      },
+      "title": "PolicyOptions",
+      "type": "object"
+    },
+    "RouteBranch": {
+      "additionalProperties": false,
+      "description": "Accounts in list order, an optional preference and optional `fallback` accounts for an\n`after:` branch of a route; None `prefer` takes the parent route's `prefer`, else `policy.prefer`.",
+      "properties": {
+        "accounts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Accounts",
+          "type": "array"
+        },
+        "prefer": {
+          "anyOf": [
+            {
+              "enum": [
+                "order",
+                "least-busy",
+                "least-headroom",
+                "most-headroom"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prefer"
+        },
+        "fallback": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Fallback",
+          "type": "array"
+        }
+      },
+      "required": [
+        "accounts"
+      ],
+      "title": "RouteBranch",
+      "type": "object"
+    },
+    "RouteSpec": {
+      "additionalProperties": false,
+      "description": "A route's accounts in list order, its preference (None takes `policy.prefer`), optional\n`fallback` accounts used only when no primary account is free, and optional `after` branches\nkeyed by the account that ran the preceding agent node of another route kind in the same run.",
+      "properties": {
+        "accounts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Accounts",
+          "type": "array"
+        },
+        "prefer": {
+          "anyOf": [
+            {
+              "enum": [
+                "order",
+                "least-busy",
+                "least-headroom",
+                "most-headroom"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prefer"
+        },
+        "fallback": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Fallback",
+          "type": "array"
+        },
+        "after": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RouteBranch"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "title": "After",
+          "type": "object"
+        }
+      },
+      "required": [
+        "accounts"
+      ],
+      "title": "RouteSpec",
+      "type": "object"
+    },
+    "StopThresholds": {
+      "properties": {
+        "five_hour": {
+          "default": 0.92,
+          "title": "Five Hour",
+          "type": "number"
+        },
+        "seven_day": {
+          "default": 0.92,
+          "title": "Seven Day",
+          "type": "number"
+        }
+      },
+      "title": "StopThresholds",
+      "type": "object"
+    }
+  },
+  "description": "Root schema of ~/.config/dop/policy.yaml (falling back to ~/.config/dopflow/policy.yaml).",
+  "properties": {
+    "version": {
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "accounts": {
+      "additionalProperties": {
+        "$ref": "#/$defs/AccountSpec"
+      },
+      "title": "Accounts",
+      "type": "object"
+    },
+    "pools": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/AccountSpec"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Pools"
+    },
+    "routes": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/RouteSpec"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      "title": "Routes",
+      "type": "object"
+    },
+    "experiments": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ExperimentSpec"
+      },
+      "title": "Experiments",
+      "type": "object"
+    },
+    "policy": {
+      "$ref": "#/$defs/PolicyOptions"
+    },
+    "enforcement": {
+      "$ref": "#/$defs/EnforcementSpec"
+    },
+    "paths": {
+      "$ref": "#/$defs/PathsSpec"
+    },
+    "audit": {
+      "$ref": "#/$defs/AuditSpec"
+    },
+    "notifiers": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Notifiers",
+      "type": "array"
+    },
+    "locks": {
+      "additionalProperties": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "title": "Locks",
+      "type": "object"
+    },
+    "burst": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Burst"
+    },
+    "pm": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Pm"
+    }
+  },
+  "title": "PolicySpec",
+  "type": "object"
+}

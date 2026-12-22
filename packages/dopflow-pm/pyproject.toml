@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dopflow-pm"
+version = "0.1.0"
+description = "External PM agent, notifier, heartbeat, and Slack Socket Mode companion for dopflow"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["dopflow>=0.1,<0.2"]
+
+[project.scripts]
+dop-pm = "dopflow_pm.cli:app"
+
+[project.entry-points."dopflow.notifiers"]
+pm = "dopflow_pm.notifier:PmNotifier"
+
+[project.entry-points."dop.commands"]
+pm = "dopflow_pm.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dopflow_pm"]
+
+[tool.uv.sources]
+dopflow = { workspace = true }

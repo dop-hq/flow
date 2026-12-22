@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dopflow-pr-live"
+version = "0.1.0"
+description = "Notifier that keeps one live section of a wave run in the wave's pull request body"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["dopflow>=0.1,<0.2"]
+
+[project.entry-points."dopflow.notifiers"]
+pr-live = "dopflow_pr_live.notifier:PrLiveNotifier"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dopflow_pr_live"]
+
+[tool.uv.sources]
+dopflow = { workspace = true }

@@ -1,0 +1,44 @@
+# A starter workflow: an agent implements a task, a gate checks the lane, a second agent reviews it
+# and sends its findings back to the implementer. Start it with `dop run .dopflow/workflow.yaml
+# --tasks tasks.yaml --no-land`; see examples/build.yaml for commit and landing modules.
+version: 1
+name: starter
+entry: build
+
+tasks:
+  provider: yaml
+
+modules:
+  implement:
+    type: agent
+    requires: "llm(task:{{task.tier}})"
+    access: worktree-write
+    prompt: prompts/implement.md
+
+  # replace it with your project's checks, for example `make test`
+  gate:
+    type: exec
+    cmd: "git diff --check"
+
+  review:
+    type: agent
+    requires: "llm(review:{{task.tier}})"
+    access: read-only
+    session: fresh
+    prompt: prompts/review.md
+    outputs: [review.findings]
+
+flows:
+  build:
+    - use: implement
+    - use: gate
+      on_fail: { goto: implement, session: resume, max: 2 }
+    - use: review
+      on_findings:
+        goto: implement
+        session: resume
+        min_severity: medium
+        stop_on_stagnation: true
+        max: 3
+        exhausted: pass
+        fail_severity: high

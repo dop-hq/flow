@@ -1,0 +1,1182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json",
+  "$defs": {
+    "AttemptComment": {
+      "additionalProperties": false,
+      "description": "`tasks.comments` entry: after each attempt of the step `node` (a step id in any flow), the\nengine renders `template` and posts the text as a board comment, headed as a step comment,\nwith the run id and attempt. The template sees the prompt context, `attempt.ref`, `attempt.node`,\n`attempt.number`, and the attempt's own declared outputs as `output.<key>` (for example\n`{{output.implement.summary}}`; empty when the attempt left it out), `attempt.result` (a review's\n`findings: 1 high, 2 medium`) and `attempt.audit` (the `dop audit` call for the full output). An empty rendering posts nothing.",
+      "properties": {
+        "node": {
+          "title": "Node",
+          "type": "string"
+        },
+        "template": {
+          "title": "Template",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node",
+        "template"
+      ],
+      "title": "AttemptComment",
+      "type": "object"
+    },
+    "DiffConfig": {
+      "additionalProperties": false,
+      "description": "`diff:` block: how the engine reads the lane's change against its base.",
+      "properties": {
+        "test_paths": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Test Paths",
+          "type": "array"
+        }
+      },
+      "title": "DiffConfig",
+      "type": "object"
+    },
+    "EdgeSpec": {
+      "description": "Bounded edge triggered by failure or review findings.\n\n`min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings`\nloop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the\nloop ends once an attempt has at least as many blocking findings as the attempt before; a loop\nthat ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on\n(`exhausted: pass`), except that with `fail_severity` an actionable finding at or above\n`fail_severity` still fails the flow as exhausted.\n\n`park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max`\ntimes, the run parks on the failing step instead of failing, and a resume runs that step again.",
+      "properties": {
+        "goto": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Goto"
+        },
+        "call": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Call"
+        },
+        "then": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Then"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "enum": [
+                "fresh",
+                "resume"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Session"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "When"
+        },
+        "max": {
+          "minimum": 1,
+          "title": "Max",
+          "type": "integer"
+        },
+        "min_severity": {
+          "default": "low",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Min Severity",
+          "type": "string"
+        },
+        "stop_on_stagnation": {
+          "default": false,
+          "title": "Stop On Stagnation",
+          "type": "boolean"
+        },
+        "exhausted": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "pass"
+          ],
+          "title": "Exhausted",
+          "type": "string"
+        },
+        "fail_severity": {
+          "anyOf": [
+            {
+              "enum": [
+                "high",
+                "medium",
+                "low"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fail Severity"
+        },
+        "park": {
+          "default": false,
+          "title": "Park",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max"
+      ],
+      "title": "EdgeSpec",
+      "type": "object"
+    },
+    "IntakeConfig": {
+      "description": "Which tasks dopflow picks up: a canonical status in `status`, every label in `labels`, and\nno label in `exclude_labels`.",
+      "properties": {
+        "status": {
+          "items": {
+            "enum": [
+              "todo",
+              "ready",
+              "in_progress",
+              "in_review",
+              "done",
+              "blocked"
+            ],
+            "type": "string"
+          },
+          "title": "Status",
+          "type": "array"
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Labels",
+          "type": "array"
+        },
+        "exclude_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Exclude Labels",
+          "type": "array"
+        }
+      },
+      "title": "IntakeConfig",
+      "type": "object"
+    },
+    "JournalConfig": {
+      "additionalProperties": false,
+      "description": "`journal:` block: what the run journals beyond the run itself.",
+      "properties": {
+        "actor": {
+          "default": false,
+          "title": "Actor",
+          "type": "boolean"
+        }
+      },
+      "title": "JournalConfig",
+      "type": "object"
+    },
+    "LabelChange": {
+      "additionalProperties": false,
+      "properties": {
+        "add": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Add",
+          "type": "array"
+        },
+        "remove": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Remove",
+          "type": "array"
+        }
+      },
+      "title": "LabelChange",
+      "type": "object"
+    },
+    "ModuleSpec": {
+      "additionalProperties": false,
+      "description": "Reusable node definition referenced by flow steps.\n\n`outputs` lists the declared output names. An entry is a name (a required output) or a mapping\n`{name: <key>, optional: true, enum: [...], record: true}`; the names of optional outputs also\nland in `optional_outputs`, each declared enum in `output_enums`, and the names of recorded\noutputs in `recorded_outputs`.\nA missing optional output does not fail the node, and no `when:`, edge condition or findings loop\nmay read one (ADR-0003). `task.park` is always optional: a session that delivers it parks the\ntask and ends the run with the task event `parked`.",
+      "properties": {
+        "type": {
+          "enum": [
+            "exec",
+            "agent"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "access": {
+          "default": "worktree-write",
+          "enum": [
+            "read-only",
+            "worktree-write",
+            "lane-push",
+            "base-write"
+          ],
+          "title": "Access",
+          "type": "string"
+        },
+        "requires": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Requires"
+        },
+        "cmd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cmd"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "resume_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resume Prompt"
+        },
+        "prompt_source": {
+          "default": "workflow",
+          "enum": [
+            "workflow",
+            "lane"
+          ],
+          "title": "Prompt Source",
+          "type": "string"
+        },
+        "session": {
+          "default": "fresh",
+          "enum": [
+            "fresh",
+            "resume"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "inputs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "outputs": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/OutputDecl"
+              }
+            ]
+          },
+          "title": "Outputs",
+          "type": "array"
+        },
+        "optional_outputs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Optional Outputs",
+          "type": "array"
+        },
+        "output_enums": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Output Enums",
+          "type": "object"
+        },
+        "recorded_outputs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Recorded Outputs",
+          "type": "array"
+        },
+        "lock": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lock"
+        },
+        "interactive": {
+          "default": false,
+          "title": "Interactive",
+          "type": "boolean"
+        },
+        "on_detached": {
+          "default": "run",
+          "enum": [
+            "run",
+            "skip",
+            "fail"
+          ],
+          "title": "On Detached",
+          "type": "string"
+        },
+        "park_on_exit": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Park On Exit"
+        },
+        "retry_on_exit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryOnExit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "residual_findings": {
+          "default": "note",
+          "enum": [
+            "note",
+            "ignore"
+          ],
+          "title": "Residual Findings",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "ModuleSpec",
+      "type": "object"
+    },
+    "ResumeConfig": {
+      "additionalProperties": false,
+      "description": "`resume:` block: how a resumed run reacts when its configuration items differ from the\ninterrupted run's.",
+      "properties": {
+        "on_change": {
+          "default": "warn",
+          "enum": [
+            "warn",
+            "stop"
+          ],
+          "title": "On Change",
+          "type": "string"
+        }
+      },
+      "title": "ResumeConfig",
+      "type": "object"
+    },
+    "RetryOnExit": {
+      "additionalProperties": false,
+      "description": "`retry_on_exit` of an exec module: the exit codes that run the command again.",
+      "properties": {
+        "codes": {
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 1,
+          "title": "Codes",
+          "type": "array"
+        },
+        "max": {
+          "default": 3,
+          "maximum": 20,
+          "minimum": 1,
+          "title": "Max",
+          "type": "integer"
+        },
+        "wait_seconds": {
+          "default": 60,
+          "minimum": 0,
+          "title": "Wait Seconds",
+          "type": "number"
+        }
+      },
+      "required": [
+        "codes"
+      ],
+      "title": "RetryOnExit",
+      "type": "object"
+    },
+    "RoundsConfig": {
+      "additionalProperties": false,
+      "description": "`rounds:` block: whether edge round counts carry across runs of the same task.",
+      "properties": {
+        "across_runs": {
+          "default": "keep",
+          "enum": [
+            "keep",
+            "reset"
+          ],
+          "title": "Across Runs",
+          "type": "string"
+        }
+      },
+      "title": "RoundsConfig",
+      "type": "object"
+    },
+    "SchedulerConfig": {
+      "additionalProperties": false,
+      "description": "`land` names the flow that lands a lane on its base: after the entry flow ends ok, the engine\nruns it in the same run, journal and lane, for `dop run --only` and the scheduler alike. Without\nit nothing lands; landing changes the user's checkout and is therefore opt-in (ADR-0001 P4).\n\n`land_branch` names an integration branch for the land flow (static or templated, such as\n`wave/{{wave.id}}`): the engine acquires a worktree of that branch under the workspace\nprovider and points `base.ref` and `base.dir` at it for landing, so the base checkout is never\ntouched. Requires `land`.\n\n`release_landed` (default true) gives a landed lane back through the workspace provider after\nits run: the lanes are dopflow's own, under `.dopflow/` (ADR-0001 P4); false keeps them.\n\n`concurrency` is how many units `dop run` without `--only` runs at once in scheduler mode; the\naccounts' combined `max_concurrent` caps it. A wave workflow takes none: each pool step's\n`concurrency` counts its unit runs.",
+      "properties": {
+        "land": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Land"
+        },
+        "land_branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Land Branch"
+        },
+        "release_landed": {
+          "default": true,
+          "title": "Release Landed",
+          "type": "boolean"
+        },
+        "concurrency": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Concurrency"
+        }
+      },
+      "title": "SchedulerConfig",
+      "type": "object"
+    },
+    "StepSpec": {
+      "description": "One node inside a named flow.\n\nA `file-tasks` step creates a board task per task draft of the output `from:` names, through the\ntask provider, and delivers the created task IDs, in draft order, as the output `into:` names;\n`labels:` are templates rendered and added to every created task.",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id"
+        },
+        "use": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Use"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "enum": [
+                "pool",
+                "subflow",
+                "file-tasks",
+                "switch"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Type"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "From"
+        },
+        "into": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Into"
+        },
+        "labels": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Labels"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "When"
+        },
+        "concurrency": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Concurrency"
+        },
+        "items": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Items"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run"
+        },
+        "by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "By"
+        },
+        "cases": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cases"
+        },
+        "default": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default"
+        },
+        "land_per": {
+          "anyOf": [
+            {
+              "enum": [
+                "unit",
+                "task"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Land Per"
+        },
+        "split": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split"
+        },
+        "order": {
+          "anyOf": [
+            {
+              "enum": [
+                "critical-path",
+                "board"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Order"
+        },
+        "intake": {
+          "anyOf": [
+            {
+              "enum": [
+                "fixed",
+                "live"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intake"
+        },
+        "lock": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lock"
+        },
+        "on_fail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EdgeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "on_findings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EdgeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "StepSpec",
+      "type": "object"
+    },
+    "TaskConfig": {
+      "additionalProperties": false,
+      "description": "`tasks:` block: what the engine reads of the task board, plus `options`, which belong to the\nprovider `provider` names and which it validates with its own model (see `dopflow.plugins`).",
+      "properties": {
+        "provider": {
+          "default": "yaml",
+          "title": "Provider",
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": true,
+          "title": "Options",
+          "type": "object"
+        },
+        "conflict_rule": {
+          "default": "hard-paths",
+          "enum": [
+            "hard-paths",
+            "none"
+          ],
+          "title": "Conflict Rule",
+          "type": "string"
+        },
+        "blocked_label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Blocked Label"
+        },
+        "comments": {
+          "items": {
+            "$ref": "#/$defs/AttemptComment"
+          },
+          "title": "Comments",
+          "type": "array"
+        },
+        "transitions": {
+          "$ref": "#/$defs/TaskTransitions"
+        }
+      },
+      "title": "TaskConfig",
+      "type": "object"
+    },
+    "TaskTransition": {
+      "additionalProperties": false,
+      "description": "What dopflow writes to the board on one run event: a canonical status, label changes and a\ncomment rendered with the prompt context plus `transition.event`, `transition.reason`,\n`transition.kind` (the park's kind, empty for other events), `transition.findings` and the\ntask's latest attempt in the run as `attempt.ref`\n(`<run>/<node>#<attempt>`), `attempt.runner` and `attempt.label`.",
+      "properties": {
+        "to": {
+          "enum": [
+            "todo",
+            "ready",
+            "in_progress",
+            "in_review",
+            "done",
+            "blocked"
+          ],
+          "title": "To",
+          "type": "string"
+        },
+        "labels": {
+          "$ref": "#/$defs/LabelChange"
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comment"
+        }
+      },
+      "required": [
+        "to"
+      ],
+      "title": "TaskTransition",
+      "type": "object"
+    },
+    "TaskTransitions": {
+      "description": "Board writes per run event. `start`: a fresh run the intake admitted, before the first node\n(the lane becomes the owner); `success`: the run ends ok without landing (after checking met\ncriteria); `landed`: the run ends ok and its `scheduler.land` flow merged the lane (after checking\nmet criteria), and when `landed` is not configured such a run applies `success`; `failure`: the\nrun fails and no loop ran out (a failed landing included); `exhausted`: a bounded loop ran out\nand failed the run; `parked`: a node delivered `task.park`, which ends the run without failing\nit (`transition.reason` and `transition.kind` carry the park's). An event set to null, and\n`failure`, `exhausted` and `parked` by default, write nothing.",
+      "properties": {
+        "start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTransition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "success": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTransition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "landed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTransition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTransition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "exhausted": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTransition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "parked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTransition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "TaskTransitions",
+      "type": "object"
+    },
+    "UnitConfig": {
+      "description": "Which tasks form a unit: each task alone (`task`), by parent task (`parent`), or by a label\nstarting with `label_prefix` (`label`). A task without a parent or such a label is its own unit.",
+      "properties": {
+        "by": {
+          "default": "task",
+          "enum": [
+            "task",
+            "parent",
+            "label"
+          ],
+          "title": "By",
+          "type": "string"
+        },
+        "label_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label Prefix"
+        }
+      },
+      "title": "UnitConfig",
+      "type": "object"
+    },
+    "OutputDecl": {
+      "additionalProperties": false,
+      "description": "One `outputs:` entry written as a mapping: `{name: implement.summary, optional: true}`.\n\n`enum` is the closed set of strings the output takes, such as `[fix, escalate, abort]`.\n`record: true` marks the output as a measurement: `dop report --json` lists the task's latest\nvalue of it under `records`; the engine gives it no other meaning.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "optional": {
+          "default": false,
+          "title": "Optional",
+          "type": "boolean"
+        },
+        "enum": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enum"
+        },
+        "record": {
+          "default": false,
+          "title": "Record",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "OutputDecl",
+      "type": "object"
+    }
+  },
+  "description": "Root schema of workflow.yaml.",
+  "properties": {
+    "version": {
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "entry": {
+      "default": "build",
+      "title": "Entry",
+      "type": "string"
+    },
+    "tasks": {
+      "$ref": "#/$defs/TaskConfig"
+    },
+    "intake": {
+      "$ref": "#/$defs/IntakeConfig"
+    },
+    "units": {
+      "$ref": "#/$defs/UnitConfig"
+    },
+    "scheduler": {
+      "$ref": "#/$defs/SchedulerConfig"
+    },
+    "diff": {
+      "$ref": "#/$defs/DiffConfig"
+    },
+    "journal": {
+      "$ref": "#/$defs/JournalConfig"
+    },
+    "resume": {
+      "$ref": "#/$defs/ResumeConfig"
+    },
+    "rounds": {
+      "$ref": "#/$defs/RoundsConfig"
+    },
+    "modules": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ModuleSpec"
+      },
+      "title": "Modules",
+      "type": "object"
+    },
+    "flows": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/StepSpec"
+            },
+            "type": "array"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/$defs/StepSpec"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "steps"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "title": "Flows",
+      "type": "object"
+    },
+    "flow_descriptions": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Flow Descriptions",
+      "type": "object"
+    }
+  },
+  "required": [
+    "name",
+    "modules",
+    "flows"
+  ],
+  "title": "WorkflowSpec",
+  "type": "object"
+}

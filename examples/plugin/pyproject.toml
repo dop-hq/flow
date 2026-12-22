@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dopflow-example-plugin"
+version = "0.1.0"
+description = "Reference dopflow plugin: a notifier and a task provider, to copy when writing your own"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["dopflow>=0.1,<0.2"]
+
+[project.entry-points."dopflow.notifiers"]
+example-log = "dopflow_example_plugin.notifier:LogNotifier"
+
+[project.entry-points."dopflow.task_providers"]
+example-json = "dopflow_example_plugin.provider:JsonTaskProvider"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dopflow_example_plugin"]
+
+[tool.uv.sources]
+dopflow = { workspace = true }

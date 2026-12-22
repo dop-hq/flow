@@ -1,0 +1,687 @@
+"""Tests for .claude/skills/evaluate-wave/scripts/collect.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from dopflow.journal import (
+    BoardTransitionEvent,
+    EventJournal,
+    NodeCompletedEvent,
+    NodeStartedEvent,
+    PoolStartedEvent,
+    RunCompletedEvent,
+    RunStartedEvent,
+    UnitRunStartedEvent,
+)
+from dopflow.report import build_report
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COLLECT_PATH = REPO_ROOT / ".claude" / "skills" / "evaluate-wave" / "scripts" / "collect.py"
+
+
+def _load_collector() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("evaluate_wave_collect", COLLECT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_sample_run(runs_dir: Path, run_id: str = "20261210-1906-3891") -> Path:
+    run_dir = runs_dir / run_id
+    (run_dir / "logs").mkdir(parents=True)
+    events = [
+        {
+            "ts": "2026-12-10T19:06:52.000000Z",
+            "event": "run_started",
+            "run_id": run_id,
+            "workflow": "dopflow-dev",
+            "entry": "build",
+            "only_task": "TASK-0043",
+            "resumed": False,
+        },
+        {
+            "ts": "2026-12-10T19:06:53.000000Z",
+            "event": "node_started",
+            "node_id": "build/implement",
+            "flow": "build",
+            "step_id": "implement",
+            "module": "implement",
+            "node_type": "agent",
+            "task_id": "TASK-0043",
+            "attempt": 1,
+            "account": "claude-sub",
+            "harness": "claude",
+            "model": "sonnet",
+        },
+        {
+            "ts": "2026-12-10T19:07:53.000000Z",
+            "event": "node_completed",
+            "node_id": "build/implement",
+            "task_id": "TASK-0043",
+            "tokens": 1000,
+            "cached_tokens": 800,
+            "cost_usd": 0.25,
+            "duration_ms": 60000,
+            "denials": 0,
+            "model": "claude-sonnet-5-5",
+            "outputs": {},
+        },
+        {
+            "ts": "2026-12-10T19:07:54.000000Z",
+            "event": "node_started",
+            "node_id": "build/commit-message",
+            "flow": "build",
+            "step_id": "commit-message",
+            "module": "commit-message",
+            "node_type": "agent",
+            "task_id": "TASK-0043",
+            "attempt": 1,
+            "account": "agy-gemini",
+            "harness": "agy",
+            "model": "gemini-4-neon-low",
+        },
+        {
+            "ts": "2026-12-10T19:08:04.000000Z",
+            "event": "node_completed",
+            "node_id": "build/commit-message",
+            "task_id": "TASK-0043",
+            "tokens": 250,
+            "cached_tokens": 100,
+            "duration_ms": 10000,
+            "denials": 0,
+            "model": "gemini-4-neon-low",
+            "outputs": {},
+        },
+        {
+            "ts": "2026-12-10T19:08:05.000000Z",
+            "event": "edge_taken",
+            "node_id": "build/review",
+            "task_id": "TASK-0043",
+            "flow": "build",
+            "step_id": "review",
+            "edge": "on_findings",
+            "target": "implement",
+            "count": 1,
+        },
+        {
+            "ts": "2026-12-10T19:08:06.000000Z",
+            "event": "loop_ended",
+            "node_id": "build/review",
+            "task_id": "TASK-0043",
+            "flow": "build",
+            "step_id": "review",
+            "attempt": 1,
+            "outcome": "pass",
+            "reason": "no_blocking",
+            "open_findings": [{"severity": "low", "file": "src/a.py", "line": 10}],
+        },
+        {
+            "ts": "2026-12-10T19:08:07.000000Z",
+            "event": "residual_note_posted",
+            "task_id": "TASK-0043",
+            "count": 2,
+        },
+        {
+            "ts": "2026-12-10T19:08:08.000000Z",
+            "event": "open_human_criteria",
+            "task_id": "TASK-0043",
+            "items": ["ac #2"],
+        },
+        {
+            "ts": "2026-12-10T19:08:10.000000Z",
+            "event": "run_completed",
+            "run_id": run_id,
+            "ok": True,
+        },
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n",
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def test_collector_totals_match_dop_report(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run_dir = _write_sample_run(runs_dir)
+
+    report = build_report(EventJournal(run_dir))
+    collected = collect.collect_run(run_dir, REPO_ROOT, {})
+    agg = collect.summary([collected], REPO_ROOT)
+
+    assert collected["only_task"] == "TASK-0043"
+    assert len(collected["tasks"]) == 1
+    task = collected["tasks"][0]
+
+    assert task["tokens"]["total"] == report["tokens"]["total"]
+    assert task["tokens"]["cached"] == report["tokens"]["cached"]
+    assert task["tokens"]["cache_share"] == report["tokens"]["cache_share"]
+    assert agg["tokens_total"] == report["tokens"]["total"]
+    assert agg["tokens_cache_share"] == report["tokens"]["cache_share"]
+
+    assert task["edges_taken"] == [
+        {"run_id": "20261210-1906-3891", "node": "build/review", "edge": "on_findings", "target": "implement", "count": 1}
+    ]
+    assert task["attempts"][0]["run_id"] == "20261210-1906-3891"
+    assert task["open_findings_at_end"] == {
+        "build/review": [{"severity": "low", "file": "src/a.py", "line": 10}]
+    }
+    assert task["residual_notes_posted"] == 2
+    assert len(task["open_human_criteria"]) == 1
+
+
+def test_collector_routes_name_account_not_pool(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run_dir = _write_sample_run(runs_dir)
+
+    collected = collect.collect_run(run_dir, REPO_ROOT, {})
+    routes = collected["tasks"][0]["routes"]
+
+    assert routes == [
+        "build/commit-message: agy/gemini-4-neon-low via agy-gemini",
+        "build/implement: claude/sonnet via claude-sub",
+    ]
+
+
+def test_collector_reads_pre_rename_journal_fields(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "20261209-1200-aaaa"
+    (run_dir / "logs").mkdir(parents=True)
+    events = [
+        {
+            "ts": "2026-12-09T12:00:00.000000Z",
+            "event": "run_started",
+            "run_id": "20261209-1200-aaaa",
+            "workflow": "dopflow-dev",
+            "entry": "build",
+            "only_unit": "TASK-0010",
+            "resumed": False,
+        },
+        {
+            "ts": "2026-12-09T12:00:01.000000Z",
+            "event": "node_started",
+            "node_id": "build/implement",
+            "flow": "build",
+            "step_id": "implement",
+            "module": "implement",
+            "node_type": "agent",
+            "unit_id": "TASK-0010",
+            "attempt": 1,
+            "pool": "claude-sub",
+            "harness": "claude",
+            "model": "sonnet",
+        },
+        {
+            "ts": "2026-12-09T12:01:01.000000Z",
+            "event": "node_completed",
+            "node_id": "build/implement",
+            "unit_id": "TASK-0010",
+            "tokens": 500,
+            "cached_tokens": 300,
+            "cost_usd": 0.1,
+            "duration_ms": 60000,
+            "denials": 0,
+            "model": "claude-sonnet-5-5",
+            "outputs": {},
+        },
+        {
+            "ts": "2026-12-09T12:01:02.000000Z",
+            "event": "edge_taken",
+            "node_id": "build/review",
+            "unit_id": "TASK-0010",
+            "flow": "build",
+            "step_id": "review",
+            "edge": "on_findings",
+            "target": "implement",
+            "count": 1,
+        },
+        {
+            "ts": "2026-12-09T12:01:03.000000Z",
+            "event": "loop_ended",
+            "node_id": "build/review",
+            "unit_id": "TASK-0010",
+            "flow": "build",
+            "step_id": "review",
+            "attempt": 1,
+            "outcome": "pass",
+            "reason": "no_blocking",
+            "open_findings": [{"severity": "low", "file": "src/b.py", "line": 4}],
+        },
+        {
+            "ts": "2026-12-09T12:01:04.000000Z",
+            "event": "residual_note_posted",
+            "unit_id": "TASK-0010",
+            "count": 1,
+        },
+        {
+            "ts": "2026-12-09T12:01:05.000000Z",
+            "event": "open_human_criteria",
+            "unit_id": "TASK-0010",
+            "items": ["ac #1"],
+        },
+        {
+            "ts": "2026-12-09T12:01:06.000000Z",
+            "event": "run_completed",
+            "run_id": "20261209-1200-aaaa",
+            "ok": True,
+        },
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n",
+        encoding="utf-8",
+    )
+
+    report = build_report(EventJournal(run_dir))
+    collected = collect.collect_run(run_dir, REPO_ROOT, {})
+    task = collected["tasks"][0]
+
+    assert collected["only_task"] == "TASK-0010"
+    assert task["tokens"]["total"] == report["tokens"]["total"] == 500
+    assert task["tokens"]["cached"] == report["tokens"]["cached"] == 300
+    assert task["routes"] == ["build/implement: claude/sonnet via claude-sub"]
+    assert task["edges_taken"] == [
+        {"run_id": "20261209-1200-aaaa", "node": "build/review", "edge": "on_findings", "target": "implement", "count": 1}
+    ]
+    assert task["attempts"][0]["run_id"] == "20261209-1200-aaaa"
+    assert task["open_findings_at_end"] == {
+        "build/review": [{"severity": "low", "file": "src/b.py", "line": 4}]
+    }
+    assert task["residual_notes_posted"] == 1
+    assert len(task["open_human_criteria"]) == 1
+
+
+def test_collect_run_tolerates_journal_without_run_started(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = tmp_path / "20261214-2104-76e3"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-14T21:04:06.329467Z",
+                "event": "board_transition",
+                "task_id": "TASK-0148",
+                "task_event": "start",
+                "status": "in_progress",
+                "labels_added": [],
+                "labels_removed": [],
+                "ok": False,
+                "error": "backlog task edit TASK-0148 failed",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    collected = collect.collect_run(run_dir, REPO_ROOT, {})
+    assert collected["run_id"] == "20261214-2104-76e3"
+    assert collected["start"] is None
+    assert collected["missing_run_started"] is True
+    assert collected["tasks"][0]["commit"] is None
+
+    normal_dir = _write_sample_run(tmp_path, "20261214-2105-0001")
+    normal = collect.collect_run(normal_dir, REPO_ROOT, {})
+    agg = collect.summary([collected, normal], REPO_ROOT)
+    assert agg["workflows"] == ["dopflow-dev"]
+    assert agg["incomplete_runs"] == ["20261214-2104-76e3"]
+
+
+def test_message_comparison_ignores_trailer_block() -> None:
+    collect = _load_collector()
+    agent = "Fix the thing\n\nWhy it matters.\n"
+    committed = (
+        "Fix the thing\n\nWhy it matters.\n\n"
+        "Task: TASK-0001\nDopflow-Run: 20261210-2119-0d5f\nJoke: Why did the commit cross the road?\n"
+        "Co-Authored-By: Someone <x@example.com>\n"
+    )
+    assert collect._norm(agent, "TASK-0001") == collect._norm(committed, "TASK-0001")
+    assert collect._norm("Fix\n\nOther body.\n", "TASK-0001") != collect._norm(committed, "TASK-0001")
+
+
+def test_quoted_git_push_is_no_push_command() -> None:
+    collect = _load_collector()
+    quoted = [
+        "sed -i 's/git push origin main/git push origin HEAD/' docs/x.md",
+        'echo "then git push origin HEAD"',
+        "cat > f.md <<'EOF2'\nrun\ngit push origin HEAD\nEOF2",
+    ]
+    for cmd in quoted:
+        assert not collect.is_push(cmd), cmd
+    assert collect.is_push("git push origin HEAD")
+    assert collect.is_push("cd x && git -C repo push")
+
+
+def test_bash_redirects_and_copies_outside_lane_are_writes_outside_the_lane(tmp_path: Path) -> None:
+    collect = _load_collector()
+    lane = "/home/u/p/.dopflow/worktrees/lane-TASK-1"
+    assert collect.bash_write_targets("echo hi > /tmp/msg.txt") == ["/tmp/msg.txt"]
+    assert collect.bash_write_targets("git diff >> '/tmp/fix.patch'") == ["/tmp/fix.patch"]
+    assert collect.bash_write_targets("cp a.txt /tmp/x/b.txt") == ["/tmp/x/b.txt"]
+    assert collect.bash_write_targets("echo hi | tee /tmp/t.txt") == ["/tmp/t.txt"]
+    assert collect.bash_write_targets(f"echo hi > {lane}/a.txt && cp a {lane}/b") == []
+    assert collect.bash_write_targets('echo hi > "$TMPDIR/a" 2>/dev/null; ls > /dev/null') == []
+    assert collect.bash_write_targets("cat > f.md <<'EOF'\nsee > /tmp/doc\nEOF") == []
+    assert collect.bash_write_targets("""\"$DOP_BIN\" output r '[{"body":"ran echo hi > /tmp/msg.txt"}]'""") == []
+    assert collect.bash_write_targets("git commit -m 'fix: a > /tmp/b'") == []
+    assert collect.bash_write_targets('grep -n "> /tmp/x" f') == []
+    assert collect.bash_write_targets("cp a.txt /tmp/b.txt 2>&1") == ["/tmp/b.txt"]
+    assert collect.bash_write_targets("cp a.txt /tmp/b.txt 2>/dev/null") == ["/tmp/b.txt"]
+    assert collect.bash_write_targets("cp a.txt /tmp/b.txt > /dev/null") == ["/tmp/b.txt"]
+    assert collect.bash_write_targets("ls &> /tmp/out.txt") == ["/tmp/out.txt"]
+    assert collect.bash_write_targets('echo hi > "/tmp/q.txt"') == ["/tmp/q.txt"]
+
+    run_dir = tmp_path / "20261212-0000-aaaa"
+    (run_dir / "logs").mkdir(parents=True)
+    entry = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "echo x > /tmp/ptytest.py"}}]},
+    }
+    (run_dir / "logs" / "build_review-1.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    found = collect.scan_logs(run_dir, {"review": "read-only"}, {"build/review": "review"})
+    assert [w["path"] for w in found["writes_outside_lane"]] == ["/tmp/ptytest.py"]
+    assert [w["path"] for w in found["writes_by_read_only_nodes"]] == ["/tmp/ptytest.py"]
+
+def test_bash_write_targets_see_heredoc_headers_comments_and_less_common_forms(tmp_path: Path) -> None:
+    collect = _load_collector()
+    assert collect.bash_write_targets("cat <<'EOF' > /tmp/msg.txt\nbody > /tmp/doc\nEOF\ngit commit -F /tmp/msg.txt") == ["/tmp/msg.txt"]
+    assert collect.bash_write_targets("git diff > /tmp/fix.patch && \"$DOP_BIN\" output s -") == ["/tmp/fix.patch"]
+    assert collect.bash_write_targets("if true; then cp a /tmp/b; fi") == ["/tmp/b"]
+    assert collect.bash_write_targets("time cp a /tmp/b") == ["/tmp/b"]
+    assert collect.bash_write_targets("X=1 cp a /tmp/b") == ["/tmp/b"]
+    assert collect.bash_write_targets("find . -exec cp {} /tmp/x \\;") == ["/tmp/x"]
+    assert collect.bash_write_targets("cp -t /tmp/dst a b") == ["/tmp/dst"]
+    assert collect.bash_write_targets("cp a /tmp/b # note") == ["/tmp/b"]
+    assert collect.bash_write_targets("cp a /tmp/b </dev/null") == ["/tmp/b"]
+    assert collect.bash_write_targets("(cd x; cp a /tmp/b)") == ["/tmp/b"]
+    assert collect.bash_write_targets("echo a >| /tmp/a; echo b>/tmp/c; ls >& /tmp/log") == ["/tmp/a", "/tmp/c", "/tmp/log"]
+    assert collect.bash_write_targets("echo a # > /tmp/not") == []
+
+    own = ("/r/.dopflow/runs/20261212-0000-aaaa/", "/r/.dopflow/worktrees/lane-TASK-1/")
+    assert collect.bash_write_targets("echo a > /r/.dopflow/runs/20261212-0000-aaaa/tmp/x", own) == []
+    assert collect.bash_write_targets("echo a > /r/.dopflow/worktrees/lane-TASK-1/f", own) == []
+    assert collect.bash_write_targets("echo a > /r/.dopflow/worktrees/lane-TASK-2/f", own) == ["/r/.dopflow/worktrees/lane-TASK-2/f"]
+
+
+@pytest.mark.parametrize("runtime, lanes", [(".dopflow", "worktrees"), ("work", "lanes")])
+def test_scan_logs_counts_writes_into_a_sibling_lane_and_treats_the_run_directory_as_inside(
+    tmp_path: Path, runtime: str, lanes: str
+) -> None:
+    collect = _load_collector()
+    runs = tmp_path / runtime / "runs"
+    run_dir = runs / "20261212-0000-aaaa"
+    (run_dir / "logs").mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text(json.dumps({"event": "lane_release", "lane": "lane-TASK-1"}) + "\n", encoding="utf-8")
+    own = str(tmp_path / runtime / lanes / "lane-TASK-1" / "a.py")
+    other = str(tmp_path / runtime / lanes / "lane-TASK-2" / "a.py")
+    scratch = str(run_dir / "tmp" / "build_implement-1" / "s.txt")
+    calls = [("Write", {"file_path": p}) for p in (own, other, scratch)]
+    entry = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": n, "input": i} for n, i in calls]}}
+    (run_dir / "logs" / "build_implement-1.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    found = collect.scan_logs(run_dir, {}, {})
+    assert [w["path"] for w in found["writes_outside_lane"]] == [other]
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_collector_counts_only_unit_tasks_of_a_wave(tmp_path: Path, completed: bool) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    wave_id, unit_id = "20261211-0900-aaaa", "20261211-0901-bbbb"
+    unit = EventJournal(_write_sample_run(runs_dir, unit_id))
+    wave = EventJournal(runs_dir / wave_id)
+    wave.append(RunStartedEvent(run_id=wave_id, workflow="w", entry="wave", wave_units=["TASK-0043"]))
+    wave.append(PoolStartedEvent(node_id="wave/lanes", units=["TASK-0043"]))
+    wave.append(UnitRunStartedEvent(node_id="wave/lanes", unit="TASK-0043", run_id=unit.run_id, lane="l"))
+    wave.append(
+        BoardTransitionEvent(
+            task_id="TASK-0043", task_event="start", status="x", labels_added=[], labels_removed=[], ok=True
+        )
+    )
+    wave.append(NodeStartedEvent(node_id="wave/gate", step_id="gate", flow="wave", task_id=wave_id, node_type="exec"))
+    if completed:
+        wave.append(NodeCompletedEvent(node_id="wave/gate", task_id=wave_id, node_type="exec", cost_usd=0.5))
+        wave.append(RunCompletedEvent(run_id=wave_id, workflow="w", ok=True))
+
+    runs = [collect.collect_run(runs_dir / i, REPO_ROOT, {}) for i in (wave_id, unit_id)]
+    agg = collect.summary(runs, REPO_ROOT)
+
+    assert runs[0]["tasks"] == [] and [t["task"] for t in runs[0]["wave_steps"]] == [wave_id]
+    assert agg["tasks"] == 1
+    assert agg["outcomes"] == {"completed": 1}
+    assert agg["review_rounds_histogram"] == {"0": 1}
+    assert agg["cost_total_usd"] == (0.5 if completed else 0)
+
+
+def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    full_env = {**os.environ, **(env or {})}
+    return subprocess.run(
+        ["git", *args], cwd=repo, env=full_env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "init",
+        env={
+            "GIT_AUTHOR_DATE": "2026-12-17T20:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-12-17T20:00:00Z",
+        },
+    )
+    return repo
+
+
+def _commit_file(repo: Path, name: str, content: str, message: str, date: str) -> str:
+    (repo / name).write_text(content, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(
+        repo,
+        "commit",
+        "-m",
+        message,
+        env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+    )
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_run_commit_prefers_dopflow_trailer_over_operator_commit_in_window(tmp_path: Path) -> None:
+    collect = _load_collector()
+    repo = _init_repo(tmp_path)
+    # Operator commit inside the run window that mentions TASK-0095 but has no Dopflow trailer
+    _commit_file(
+        repo,
+        "board.txt",
+        "ready\n",
+        "Ready fourteen tasks for the overnight wave\n\nTASK-0095 and TASK-0261 get tier:standard.",
+        "2026-12-17T23:32:30Z",
+    )
+    # The unit's own commit carrying the Dopflow trailer
+    unit_sha = _commit_file(
+        repo,
+        "feature.py",
+        "x = 1\n",
+        "Allow account model entries to set session effort\n\n"
+        "Dopflow: TASK-0095 | 20261217-2331-84f7 | Works-on: every machine",
+        "2026-12-17T23:45:24Z",
+    )
+
+    found = collect.run_commit(
+        repo,
+        "TASK-0095",
+        "2026-12-17T23:31:00Z",
+        "2026-12-17T23:50:00Z",
+        run_id="20261217-2331-84f7",
+    )
+    assert found is not None
+    assert found["sha"] == unit_sha[:12]
+    assert found["landed"] is True
+
+    # End-to-end: collect_run passes the run id to run_commit and picks the trailer commit
+    run_id = "20261217-2331-84f7"
+    run_dir = tmp_path / "runs" / run_id
+    (run_dir / "logs").mkdir(parents=True)
+    evs = [
+        {
+            "ts": "2026-12-17T23:31:00.000000Z",
+            "event": "run_started",
+            "run_id": run_id,
+            "workflow": "dopflow-dev",
+            "entry": "build",
+            "only_task": "TASK-0095",
+            "resumed": False,
+        },
+        {
+            "ts": "2026-12-17T23:31:05.000000Z",
+            "event": "node_started",
+            "node_id": "build/implement",
+            "flow": "build",
+            "step_id": "implement",
+            "module": "implement",
+            "node_type": "agent",
+            "task_id": "TASK-0095",
+            "attempt": 1,
+        },
+        {
+            "ts": "2026-12-17T23:45:00.000000Z",
+            "event": "node_completed",
+            "node_id": "build/implement",
+            "task_id": "TASK-0095",
+            "duration_ms": 1000,
+            "cost_usd": 0.1,
+            "outputs": {},
+        },
+        {
+            "ts": "2026-12-17T23:50:00.000000Z",
+            "event": "run_completed",
+            "run_id": run_id,
+            "ok": True,
+        },
+    ]
+    (run_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8"
+    )
+    collected = collect.collect_run(run_dir, repo, {})
+    assert collected["tasks"][0]["commit"]["sha"] == unit_sha[:12]
+
+
+def test_run_commit_prefers_branch_trailer_and_restricts_date_fallback_to_untrailered_commits(
+    tmp_path: Path,
+) -> None:
+    collect = _load_collector()
+    repo = _init_repo(tmp_path)
+    # Operator commit on main inside the window (no trailer)
+    _commit_file(
+        repo,
+        "board.txt",
+        "ready\n",
+        "Ready tasks\n\nTASK-0095 queued.",
+        "2026-12-17T23:32:30Z",
+    )
+    # Unlanded branch commit with the matching Dopflow trailer
+    _git(repo, "checkout", "-b", "lane-TASK-0095")
+    branch_sha = _commit_file(
+        repo,
+        "feature.py",
+        "x = 1\n",
+        "Implement feature\n\nDopflow: TASK-0095 | 20261217-2331-84f7 | Approved",
+        "2026-12-17T23:45:24Z",
+    )
+    _git(repo, "checkout", "main")
+
+    found = collect.run_commit(
+        repo,
+        "TASK-0095",
+        "2026-12-17T23:31:00Z",
+        "2026-12-17T23:50:00Z",
+        run_id="20261217-2331-84f7",
+    )
+    assert found is not None
+    assert found["sha"] == branch_sha[:12]
+    assert found["landed"] is False
+
+    # A commit carrying a Dopflow trailer for another run must NOT be matched by author-date fallback
+    _commit_file(
+        repo,
+        "other.py",
+        "y = 2\n",
+        "Other run commit\n\nDopflow: TASK-0096 | 20261218-0100-aaaa | Approved",
+        "2026-12-18T01:05:00Z",
+    )
+    assert (
+        collect.run_commit(
+            repo,
+            "TASK-0096",
+            "2026-12-18T01:00:00Z",
+            "2026-12-18T01:10:00Z",
+            run_id="20261218-0100-bbbb",
+        )
+        is None
+    )
+
+    # A legacy commit without any Dopflow trailer still matches by author date
+    legacy_sha = _commit_file(
+        repo,
+        "legacy.py",
+        "z = 3\n",
+        "Legacy commit for TASK-0097",
+        "2026-12-18T02:05:00Z",
+    )
+    legacy = collect.run_commit(
+        repo,
+        "TASK-0097",
+        "2026-12-18T02:00:00Z",
+        "2026-12-18T02:10:00Z",
+        run_id="20261218-0200-cccc",
+    )
+    assert legacy is not None
+    assert legacy["sha"] == legacy_sha[:12]
+
+
+def test_quoted_redirect_in_dop_output_is_no_write_while_real_redirect_still_counts(
+    tmp_path: Path,
+) -> None:
+    collect = _load_collector()
+    dop_output_cmd = (
+        '"$DOP_BIN" output review.findings '
+        '\'[{"id":"F1","summary":"doesn\'\\\'\'t parse <run>/<task>/<node>#<attempt>"}]\''
+    )
+    assert collect.bash_write_targets(dop_output_cmd) == []
+    assert collect.bash_write_targets('echo "she said \\"a > /tmp/x\\""') == []
+    assert collect.bash_write_targets(r"echo a \> /tmp/x") == []
+    assert collect.bash_write_targets("echo $'don\\'t > /tmp/x'") == []
+    assert collect.bash_write_targets('cat <<< "a > /tmp/x"') == []
+    assert collect.bash_write_targets(f"{dop_output_cmd} > /tmp/out.txt") == ["/tmp/out.txt"]
+
+    run_dir = tmp_path / "20261218-0223-59ef"
+    (run_dir / "logs").mkdir(parents=True)
+    entry = {
+        "type": "assistant",
+        "message": {
+            "content": [{"type": "tool_use", "name": "Bash", "input": {"command": dop_output_cmd}}]
+        },
+    }
+    (run_dir / "logs" / "build_review-3.jsonl").write_text(
+        json.dumps(entry) + "\n", encoding="utf-8"
+    )
+    found = collect.scan_logs(run_dir, {"review": "read-only"}, {"build/review": "review"})
+    assert found["writes_outside_lane"] == []
+    assert found["writes_by_read_only_nodes"] == []

@@ -1,0 +1,631 @@
+"""Residual findings collector and triage JSONL store (`dop findings`).
+
+Collects residual review findings directly from dopflow run journals (`events.jsonl`) into one
+idempotent, atomically written JSONL file for periodic triage.
+
+Loop-backed review nodes supply their residual set through `LoopEndedEvent.open_findings` (cleared
+whenever the node starts again on resume). Non-loop review nodes and aborted runs that never
+reached `loop_ended` fall back to the node's latest `*.findings` output across completed and failed
+attempts, excluding entries that a later `*.verdicts` output answered with `verdict: "fixed"`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from dopflow.journal import (
+    EventJournal,
+    LoopEndedEvent,
+    NodeCompletedEvent,
+    NodeFailedEvent,
+    NodeStartedEvent,
+    journal_order_key,
+    list_run_journals,
+    run_id_time,
+)
+from dopflow.outputs import is_findings_key, is_verdicts_key
+from dopflow.paths import resolve_findings_path
+from dopflow.wave_view import unit_run_journals
+
+FINDINGS_ENV = "DOP_FINDINGS"
+
+TriageStatus = Literal["new", "skipped", "task", "rejected"]
+TRIAGE_STATUSES: tuple[TriageStatus, ...] = ("new", "skipped", "task", "rejected")
+STATUS_FILTERS: tuple[str, ...] = ("open", "all", "new", "skipped", "task", "rejected")
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+class FindingSource(BaseModel):
+    """Where a collected finding was first observed."""
+
+    model_config = ConfigDict(extra="allow")
+
+    run_id: str
+    task: str | None = None
+    node: str
+    finding_id: str | None = None
+    found_at: str
+
+
+class FindingOccurrence(BaseModel):
+    """One recorded sighting of a finding in a run journal."""
+
+    model_config = ConfigDict(extra="allow")
+
+    run_id: str
+    found_at: str
+
+
+class FindingLastSeen(BaseModel):
+    """Latest sighting metadata and total distinct sightings."""
+
+    model_config = ConfigDict(extra="allow")
+
+    run_id: str
+    found_at: str
+    count: int = 1
+
+
+class FindingVerdict(BaseModel):
+    """Optional fixing-agent verdict attached from a run's `*.verdicts` output."""
+
+    model_config = ConfigDict(extra="allow")
+
+    status: str
+    reason: str | None = None
+    node: str
+    log_path: str | None = None
+
+
+class TriageState(BaseModel):
+    """Human triage decision kept across collector re-syncs."""
+
+    model_config = ConfigDict(extra="allow")
+
+    status: TriageStatus = "new"
+    task: str | None = None
+    reason: str | None = None
+    updated_at: str | None = None
+
+
+class CollectedFinding(BaseModel):
+    """One line in the findings triage JSONL file."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    dedup_key: str
+    severity: str
+    actionable: bool = True
+    file: str = ""
+    line: int | None = None
+    body: str
+    source: FindingSource
+    last_seen: FindingLastSeen
+    occurrences: list[FindingOccurrence] = Field(default_factory=list)
+    verdict: FindingVerdict | None = None
+    triage: TriageState = Field(default_factory=TriageState)
+
+
+class CollectResult(BaseModel):
+    """Outcome summary of one `dop findings collect` run."""
+
+    added: int
+    merged: int
+    existing: int
+    total: int
+    runs_scanned: int
+    output: str
+    dry_run: bool
+    warnings: list[str] = Field(default_factory=list)
+
+
+def findings_path(
+    explicit: Path | None,
+    *,
+    repo: Path | None = None,
+    policy_path: Path | None = None,
+) -> Path:
+    """The findings JSONL path: `explicit`, else `$DOP_FINDINGS`, else `paths.findings` of policy."""
+    if explicit is not None:
+        return explicit.expanduser()
+    env_value = os.environ.get(FINDINGS_ENV)
+    if env_value:
+        return Path(env_value).expanduser()
+    return resolve_findings_path(repo if repo is not None else Path.cwd(), policy_path)
+
+
+def normalize_file(file: str | None) -> str:
+    """Normalize a repo-relative file path for stable deduplication."""
+    if not file:
+        return ""
+    cleaned = file.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def normalize_body(body: str) -> str:
+    """Normalize finding prose for case- and whitespace-insensitive deduplication."""
+    return _WHITESPACE_RE.sub(" ", body.strip()).lower()
+
+
+def make_dedup_key(file: str | None, line: int | None, body: str) -> str:
+    """Deterministic SHA-256 deduplication key for `(file, line, body)`."""
+    line_part = line if line is not None else 0
+    payload = f"{normalize_file(file)}:{line_part}:{normalize_body(body)}"
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def make_finding_id(dedup_key: str, *, length: int = 8) -> str:
+    """Short deterministic finding ID derived from `dedup_key`."""
+    digest = dedup_key.split(":", 1)[1] if ":" in dedup_key else dedup_key
+    return f"f_{digest[:length]}"
+
+
+def short_node(node_id: str) -> str:
+    """Last path segment of a workflow node ID (`build/review` -> `review`)."""
+    return node_id.rsplit("/", 1)[-1]
+
+
+def parse_severities(raw: str | None) -> set[str] | None:
+    """Parse `--severity` (`all` -> None; comma-separated list -> lowercase set)."""
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    parts = {part.strip() for part in cleaned.split(",") if part.strip()}
+    return parts or None
+
+
+def _parse_since_timestamp(value: str) -> datetime | None:
+    """Parse an ISO-8601 date or timestamp into a UTC `datetime`, or None if invalid."""
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def select_run_journals(
+    runs_dir: Path,
+    run_ids: Sequence[str] | None = None,
+    since: str | None = None,
+) -> list[EventJournal]:
+    """Select run journals to scan, oldest first.
+
+    Args:
+        runs_dir: Directory containing run subdirectories with `events.jsonl`.
+        run_ids: Explicit run IDs to scan (wave runs expand to include their unit runs).
+        since: Run ID or ISO-8601 timestamp lower bound (inclusive).
+
+    Returns:
+        Deduplicated list of `EventJournal` instances in chronological order.
+
+    Raises:
+        ValueError: Both `run_ids` and `since` were provided, or `since` is neither a run ID nor
+            an ISO-8601 timestamp.
+        FileNotFoundError: An explicit run ID does not exist under `runs_dir`.
+    """
+    if since is not None and run_ids:
+        raise ValueError("pass run ids or --since, not both")
+
+    if run_ids:
+        selected: list[EventJournal] = []
+        seen: set[str] = set()
+        for rid in dict.fromkeys(run_ids):
+            run_dir = runs_dir / rid
+            if not (run_dir / "events.jsonl").is_file():
+                raise FileNotFoundError(f"no run {rid} in {runs_dir}")
+            if rid not in seen:
+                seen.add(rid)
+                selected.append(EventJournal(run_dir))
+            for unit_journal in unit_run_journals(runs_dir, rid):
+                if unit_journal.run_id not in seen:
+                    seen.add(unit_journal.run_id)
+                    selected.append(unit_journal)
+        return selected
+
+    journals = list_run_journals(runs_dir)
+    if since is None:
+        return journals
+
+    if run_id_time(since) is not None:
+        since_key = journal_order_key(runs_dir / since)
+        return [j for j in journals if journal_order_key(j.run_dir) >= since_key]
+
+    since_dt = _parse_since_timestamp(since)
+    if since_dt is None:
+        raise ValueError(
+            f"--since {since!r} is neither a run id (e.g. 20261209-1429-9fda) nor an ISO timestamp"
+        )
+    filtered: list[EventJournal] = []
+    for journal in journals:
+        started_at, first_ts, _ = journal_order_key(journal.run_dir)
+        ev_dt = _parse_since_timestamp(first_ts) if first_ts else None
+        cmp_dt = ev_dt if ev_dt is not None else started_at
+        if cmp_dt >= since_dt:
+            filtered.append(journal)
+    return filtered
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def collect_from_journal(
+    journal: EventJournal,
+    *,
+    severities: set[str] | None,
+    nodes: set[str] | None,
+) -> list[CollectedFinding]:
+    """Collect residual findings from one run journal.
+
+    Mirrors `journal.reconstruct_state` for loop state: a new `NodeStartedEvent` clears any
+    earlier `LoopEndedEvent` for that `(task_id, node_id)`. Findings in `LoopEndedEvent.open_findings`
+    are authoritative residual findings and are never suppressed by an earlier `verdict: "fixed"`
+    claim. Fallback `*.findings` outputs (non-loop review nodes or aborted runs) exclude findings
+    answered with `verdict: "fixed"` in a later event.
+    """
+    events = journal.read_events()
+    if not events:
+        return []
+
+    run_id = journal.run_id
+    latest_log_path: dict[tuple[str | None, str], str] = {}
+    latest_verdict: dict[tuple[str | None, str], tuple[int, FindingVerdict]] = {}
+    open_loop_by_node: dict[tuple[str | None, str], tuple[int, str, list[dict[str, Any]]]] = {}
+    fallback_by_node: dict[tuple[str | None, str], tuple[int, str, list[dict[str, Any]]]] = {}
+
+    for seq, ev in enumerate(events):
+        if isinstance(ev, NodeStartedEvent):
+            key = (ev.task_id, ev.node_id)
+            if ev.log_path and ev.node_id:
+                latest_log_path[key] = str(ev.log_path)
+            open_loop_by_node.pop(key, None)
+
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
+            key = (ev.task_id, ev.node_id)
+            log_path = latest_log_path.get(key)
+            for out_key, value in ev.outputs.items():
+                if not isinstance(value, list):
+                    continue
+                if is_verdicts_key(out_key):
+                    for entry in value:
+                        if not isinstance(entry, dict) or "id" not in entry:
+                            continue
+                        fid = str(entry["id"])
+                        status = str(entry.get("verdict") or "")
+                        reason_raw = entry.get("reason")
+                        latest_verdict[(ev.task_id, fid)] = (
+                            seq,
+                            FindingVerdict(
+                                status=status,
+                                reason=str(reason_raw) if reason_raw is not None else None,
+                                node=short_node(ev.node_id),
+                                log_path=log_path,
+                            ),
+                        )
+                elif is_findings_key(out_key):
+                    fallback_by_node[key] = (
+                        seq,
+                        ev.ts,
+                        [item for item in value if isinstance(item, dict)],
+                    )
+
+        elif isinstance(ev, LoopEndedEvent):
+            key = (ev.task_id, ev.node_id)
+            open_loop_by_node[key] = (
+                seq,
+                ev.ts,
+                [item for item in ev.open_findings if isinstance(item, dict)],
+            )
+
+    candidates: list[tuple[str | None, str, int, str, dict[str, Any], bool]] = []
+    for (task_id, node_id), (seq, ts, items) in open_loop_by_node.items():
+        for finding in items:
+            candidates.append((task_id, node_id, seq, ts, finding, True))
+    for (task_id, node_id), (seq, ts, items) in fallback_by_node.items():
+        if (task_id, node_id) in open_loop_by_node:
+            continue
+        for finding in items:
+            candidates.append((task_id, node_id, seq, ts, finding, False))
+
+    collected: list[CollectedFinding] = []
+    for task_id, node_id, finding_seq, ts, finding, from_loop_ended in candidates:
+        node_name = short_node(node_id)
+        if nodes and node_name not in nodes and node_id not in nodes:
+            continue
+
+        severity = str(finding.get("severity") or "").lower()
+        if severities is not None and severity not in severities:
+            continue
+
+        fid_raw = finding.get("id")
+        finding_id: str | None = str(fid_raw) if fid_raw is not None else None
+        verdict_entry = latest_verdict.get((task_id, finding_id)) if finding_id is not None else None
+        verdict: FindingVerdict | None = None
+        if verdict_entry is not None:
+            v_seq, v_obj = verdict_entry
+            if not from_loop_ended and v_seq > finding_seq and v_obj.status == "fixed":
+                continue
+            verdict = v_obj
+
+        body = str(finding.get("body") or "")
+        if not body.strip():
+            continue
+
+        file_path = normalize_file(str(finding.get("file") or ""))
+        line_no = _optional_int(finding.get("line"))
+        actionable = finding.get("actionable", True) is not False
+        dedup_key = make_dedup_key(file_path, line_no, body)
+        occ = FindingOccurrence(run_id=run_id, found_at=ts)
+
+        collected.append(
+            CollectedFinding(
+                id=make_finding_id(dedup_key),
+                dedup_key=dedup_key,
+                severity=severity or "unknown",
+                actionable=actionable,
+                file=file_path,
+                line=line_no,
+                body=body,
+                source=FindingSource(
+                    run_id=run_id,
+                    task=task_id,
+                    node=node_name,
+                    finding_id=finding_id,
+                    found_at=ts,
+                ),
+                last_seen=FindingLastSeen(
+                    run_id=run_id,
+                    found_at=ts,
+                    count=1,
+                ),
+                occurrences=[occ],
+                verdict=verdict,
+                triage=TriageState(),
+            )
+        )
+
+    return collected
+
+
+def _record_occurrences(record: CollectedFinding) -> dict[tuple[str, str], FindingOccurrence]:
+    """Distinct `(run_id, found_at)` sightings for a record, seeding from source/last_seen if absent."""
+    seen: dict[tuple[str, str], FindingOccurrence] = {}
+    if record.occurrences:
+        for occ in record.occurrences:
+            seen[(occ.run_id, occ.found_at)] = occ
+    else:
+        for run_id, found_at in (
+            (record.source.run_id, record.source.found_at),
+            (record.last_seen.run_id, record.last_seen.found_at),
+        ):
+            if run_id or found_at:
+                seen[(run_id, found_at)] = FindingOccurrence(run_id=run_id, found_at=found_at)
+    return seen
+
+
+def _allocate_id(dedup_key: str, used_ids: dict[str, str]) -> str:
+    """Return a short ID for `dedup_key`, widening on prefix collision with a different key."""
+    for length in (8, 12, 16, 64):
+        candidate = make_finding_id(dedup_key, length=length)
+        owner = used_ids.get(candidate)
+        if owner is None or owner == dedup_key:
+            used_ids[candidate] = dedup_key
+            return candidate
+    return make_finding_id(dedup_key, length=64)
+
+
+def load_findings(path: Path) -> list[CollectedFinding]:
+    """Load collected findings from a JSONL file; returns an empty list if the file does not exist."""
+    if not path.is_file():
+        return []
+    records: list[CollectedFinding] = []
+    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+            records.append(CollectedFinding.model_validate(payload))
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise ValueError(f"{path}:{idx}: invalid finding record: {exc}") from exc
+    return records
+
+
+def write_findings_atomic(path: Path, records: Sequence[CollectedFinding]) -> None:
+    """Write findings JSONL atomically via same-directory temp file, fsync, and rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(rec.model_dump_json() + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def merge_collected(
+    existing: Sequence[CollectedFinding],
+    incoming: Iterable[CollectedFinding],
+) -> tuple[list[CollectedFinding], int, int]:
+    """Merge incoming findings into `existing`, preserving all triage state.
+
+    Returns:
+        `(merged_records, added_count, merged_count)` where `merged_count` counts newly recorded
+        occurrences on already-existing findings.
+    """
+    records = [rec.model_copy(deep=True) for rec in existing]
+    by_key: dict[str, CollectedFinding] = {rec.dedup_key: rec for rec in records}
+    used_ids: dict[str, str] = {rec.id: rec.dedup_key for rec in records}
+    occs_by_key: dict[str, dict[tuple[str, str], FindingOccurrence]] = {
+        rec.dedup_key: _record_occurrences(rec) for rec in records
+    }
+
+    added = 0
+    merged = 0
+
+    for item in incoming:
+        key = item.dedup_key
+        occ_tuple = (item.source.run_id, item.source.found_at)
+        occ_obj = FindingOccurrence(run_id=item.source.run_id, found_at=item.source.found_at)
+
+        if key not in by_key:
+            fresh = item.model_copy(deep=True)
+            fresh.id = _allocate_id(key, used_ids)
+            fresh.occurrences = [occ_obj]
+            fresh.last_seen.count = 1
+            records.append(fresh)
+            by_key[key] = fresh
+            occs_by_key[key] = {occ_tuple: occ_obj}
+            added += 1
+            continue
+
+        target = by_key[key]
+        seen = occs_by_key.setdefault(key, _record_occurrences(target))
+        if occ_tuple not in seen:
+            seen[occ_tuple] = occ_obj
+            target.occurrences = list(seen.values())
+            if item.last_seen.found_at >= target.last_seen.found_at:
+                target.last_seen.run_id = item.last_seen.run_id
+                target.last_seen.found_at = item.last_seen.found_at
+            target.last_seen.count = max(len(seen), target.last_seen.count + 1)
+            merged += 1
+        elif not target.occurrences:
+            target.occurrences = list(seen.values())
+
+        if target.verdict is None and item.verdict is not None:
+            target.verdict = item.verdict.model_copy(deep=True)
+
+    return records, added, merged
+
+
+def collect_into_file(
+    runs_dir: Path,
+    output_path: Path,
+    *,
+    run_ids: Sequence[str] | None = None,
+    since: str | None = None,
+    severities: set[str] | None = None,
+    nodes: set[str] | None = None,
+    dry_run: bool = False,
+) -> CollectResult:
+    """Scan selected journals under `runs_dir`, merge into `output_path`, and write atomically."""
+    journals = select_run_journals(runs_dir, run_ids=run_ids, since=since)
+    existing = load_findings(output_path)
+    existing_count = len(existing)
+
+    incoming: list[CollectedFinding] = []
+    warnings: list[str] = []
+    scanned = 0
+    for journal in journals:
+        try:
+            incoming.extend(collect_from_journal(journal, severities=severities, nodes=nodes))
+            scanned += 1
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            if run_ids:
+                raise
+            warnings.append(f"skipped {journal.run_id}: {exc}")
+
+    records, added, merged = merge_collected(existing, incoming)
+    if not dry_run and (added > 0 or merged > 0 or not output_path.exists()):
+        write_findings_atomic(output_path, records)
+
+    return CollectResult(
+        added=added,
+        merged=merged,
+        existing=existing_count,
+        total=len(records),
+        runs_scanned=scanned,
+        output=str(output_path),
+        dry_run=dry_run,
+        warnings=warnings,
+    )
+
+
+def utc_now_iso() -> str:
+    """Current UTC timestamp in RFC-3339 `Z` notation."""
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def update_triage_atomic(
+    path: Path,
+    identifier: str,
+    *,
+    status: TriageStatus,
+    task: str | None = None,
+    reason: str | None = None,
+) -> tuple[list[CollectedFinding], CollectedFinding]:
+    """Reload `path`, patch one finding's triage state, and write atomically.
+
+    Reloading before writing preserves findings added concurrently by `dop findings collect`.
+
+    Args:
+        path: Path to the findings JSONL file.
+        identifier: Finding `id` (e.g. `f_9a1c3e2b`) or full `dedup_key`.
+        status: New triage status (`new`, `skipped`, `task`, `rejected`).
+        task: Linked task ID (required when `status == "task"`).
+        reason: Optional rationale (e.g. rejection reason).
+
+    Returns:
+        `(all_records, updated_record)` after writing.
+
+    Raises:
+        FileNotFoundError: `path` does not exist.
+        KeyError: No finding matches `identifier`.
+        ValueError: `status == "task"` without a non-empty `task`.
+    """
+    if status == "task" and not (task or "").strip():
+        raise ValueError("triage status 'task' requires a task id")
+    if not path.is_file():
+        raise FileNotFoundError(f"findings file not found: {path}")
+
+    records = load_findings(path)
+    target = next(
+        (rec for rec in records if rec.dedup_key == identifier or rec.id == identifier),
+        None,
+    )
+    if target is None:
+        raise KeyError(f"finding not found: {identifier}")
+
+    target.triage = TriageState(
+        status=status,
+        task=task.strip() if task and task.strip() else None,
+        reason=reason.strip() if reason and reason.strip() else None,
+        updated_at=utc_now_iso(),
+    )
+    write_findings_atomic(path, records)
+    return records, target

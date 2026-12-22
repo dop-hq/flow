@@ -1,0 +1,15 @@
+tasks:
+  - id: TASK-1
+    title: Add keyboard shortcut for quick open
+    status: ready
+    kind: feature
+    tier: standard
+    paths: ["src/ui/quick_open.py"]
+    criteria:
+      - Pressing Ctrl+K opens the quick open modal
+  - id: TASK-2
+    title: Rename legacy helper
+    status: ready
+    kind: task
+    tier: mechanical
+    paths: ["src/core/helpers.py"]

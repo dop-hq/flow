@@ -1,0 +1,663 @@
+"""Node execution: replay of journaled attempts, locks, disposable checkouts, exec nodes and their
+logs, snapshots."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+import shlex
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypedDict
+
+from dopflow.engine.context import parse_requires, render_template
+from dopflow.engine.errors import _RunParked
+from dopflow.engine.host import EngineHost
+from dopflow.engine.node_outputs import _absent, _outputs_or_error
+from dopflow.engine.run_files import _node_tmp_dir, _safe_filename
+from dopflow.engine.run_state import LiveRun
+from dopflow.findings import settle_or_error
+from dopflow.journal import (
+    CommitSize,
+    EventJournal,
+    ExecutionRecord,
+    NodeCompletedEvent,
+    NodeFailedEvent,
+    NodeSkippedEvent,
+    NodeStartedEvent,
+    NodeWaitingEvent,
+    SnapshotTakenEvent,
+    node_key,
+)
+from dopflow.lane_env import lane_environment
+from dopflow.processes import end_process_group
+from dopflow.protocols import SandboxProvider, Task, Workspace
+from dopflow.sandboxes import (
+    NO_SANDBOX,
+    confining,
+    disposable,
+    makes_copies,
+    withheld_credentials,
+    workspace_name,
+)
+from dopflow.schema import ModuleSpec
+
+EXEC_META_FILE_ENV = "DOP_EXEC_META_FILE"
+
+
+def _read_exec_cost_usd(path: Path) -> float | None:
+    """Read optional measured `cost_usd` written to `DOP_EXEC_META_FILE` by an external runner."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("cost_usd")
+    if isinstance(raw, int | float) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+        return round(float(raw), 6)
+    return None
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+ExecRunner = Callable[..., Awaitable[ExecResult]]
+"""`(cmd, cwd, env)`; called with `withhold_credentials=<variables>` when credentials are isolated,
+and with `interactive=True` when the command gets the terminal."""
+
+
+async def default_exec_runner(
+    cmd: str,
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    withhold_credentials: list[str] | None = None,
+    interactive: bool = False,
+) -> ExecResult:
+    """Run `cmd` with stdin closed and both streams captured; `interactive` hands it dopflow's own
+    stdin, stdout and stderr instead, so its streams come back empty."""
+    stream = None if interactive else asyncio.subprocess.PIPE
+    proc = await asyncio.create_subprocess_shell(
+        cmd,
+        cwd=str(cwd),
+        env=lane_environment(env, withhold_credentials=withhold_credentials),
+        stdin=None if interactive else asyncio.subprocess.DEVNULL,
+        stdout=stream,
+        stderr=stream,
+        start_new_session=not interactive,  # an interactive command needs the terminal's session
+    )
+    try:
+        out, err = await proc.communicate()
+    except asyncio.CancelledError:
+        if not interactive:
+            await end_process_group(proc)
+        raise
+    return ExecResult(
+        returncode=proc.returncode or 0,
+        stdout=(out or b"").decode("utf-8", errors="replace"),
+        stderr=(err or b"").decode("utf-8", errors="replace"),
+    )
+
+
+def _deprecated_env(task_id: str) -> dict[str, str]:
+    """`DOP_UNIT_ID`, the deprecated name of `DOP_TASK_ID`, for commands written against it."""
+    return {"DOP_UNIT_ID": task_id}
+
+
+def _enforcement(
+    mod: ModuleSpec, sandbox: SandboxProvider | None, withheld: list[str] | None, lane_ws: Workspace | None
+) -> dict[str, Any]:
+    """The `node_started` fields of the enforcement a node runs under: its access level, the
+    `confining()` provider (or `none`), whether `withheld_credentials()` strips its credentials and
+    whether it runs in a disposable checkout (`lane_ws` is the lane it was copied from)."""
+    return {
+        "access": mod.access,
+        "sandbox": sandbox.name if sandbox is not None else NO_SANDBOX,
+        "credentials_withheld": withheld is not None,
+        "checkout": "disposable" if lane_ws is not None else None,
+    }
+
+
+def _append_log(path: Path, lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _exec_log_header(path: Path, cmd: str, run_cmd: str) -> None:
+    """Start one exec attempt's log, before the command runs: the rendered command, and the line it
+    runs as when a sandbox wraps it. A rerun of the same attempt appends to the file."""
+    lines = [f"$ {cmd}"]
+    if run_cmd != cmd:
+        lines.append(f"# ran as: {run_cmd}")
+    _append_log(path, lines)
+
+
+def _exec_log_result(path: Path, res: ExecResult) -> None:
+    """End one exec attempt's log: each stream's lines marked, then the exit code.
+
+    The runner hands both streams over whole, so stdout's lines come before stderr's.
+    """
+    lines: list[str] = []
+    for stream, text in (("stdout", res.stdout), ("stderr", res.stderr)):
+        lines += [f"[{stream}] {line}" for line in text.splitlines()]
+    lines.append(f"exit {res.returncode}")
+    _append_log(path, lines)
+
+
+def _deliver(outputs: dict[str, Any], delivered: dict[str, Any], absent: list[str]) -> None:
+    """Take one attempt's outputs into the run's latest values: `absent` (the optional outputs it
+    left out) are removed, so an earlier attempt's value no longer reads as the latest."""
+    for key in absent:
+        outputs.pop(key, None)
+    outputs.update(delivered)
+
+
+def _exec_error(res: ExecResult) -> str:
+    """Error text of a failed exec: both streams, stderr first, so noise on one cannot hide the failure."""
+    out, err = res.stdout.strip(), res.stderr.strip()
+    if out and err:
+        # stdout last: tail truncation then keeps the test report, not the warnings before it
+        return f"[stderr]\n{err}\n[stdout]\n{out}"
+    return out or err or f"exit {res.returncode}"
+
+
+class MovedHeads(TypedDict, total=False):
+    """The `head` and `base_head` fields of a node's completion, each one only when the node moved it,
+    and `commit_size` when the node added commits on top of the HEAD it started on."""
+
+    head: str
+    base_head: str
+    commit_size: CommitSize
+
+
+class WorkspaceState(TypedDict):
+    """The `head` and `dirty` fields of a node's start, each None when the workspace provider cannot tell."""
+
+    head: str | None
+    dirty: bool | None
+
+
+class NodeMixin(EngineHost):
+    """How a `StepEngine` executes one node: replay, lock, checkout, exec command, snapshots.
+
+    A mixin of `StepEngine`: it reads the engine's attributes and calls its other methods."""
+
+    def _snapshot(self, run: LiveRun, *, nid: str, module_name: str, attempt: int) -> None:
+        """Keep the workspace state at the end of a node attempt, when the workspace provider can."""
+        snapshot = getattr(self.workspace, "snapshot", None)
+        if snapshot is None:
+            return
+        task, ws, journal = run.task, run.ws, run.journal
+        ctx = self._context(task, fresh=run.fresh, outputs=run.outputs, journal=journal, ws=ws)
+        if module_name not in self._snapshot_modules(ctx, ws.path):
+            return
+        ref = snapshot(ws, f"{journal.run_id}/{task.id}/{nid}-{attempt}")
+        if ref:
+            journal.append(
+                SnapshotTakenEvent(node_id=nid, task_id=task.id, module=module_name, attempt=attempt, ref=ref)
+            )
+
+    async def _execute_module(
+        self,
+        run: LiveRun,
+        *,
+        flow_name: str,
+        step_id: str,
+        module_name: str,
+        mod: ModuleSpec,
+        lock: str | None = None,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        """Run one attempt of a node, or replay it from the journal, and return `(ok, outputs, error)`.
+
+        The attempt's outputs also go into `outputs`, the run's latest value per declared output: a
+        delivered one replaces the earlier value, and an optional one the attempt left out (`absent`)
+        is removed, live as on replay."""
+        nid = f"{flow_name}/{step_id}"
+        nkey = node_key(nid, run.task.id)
+        attempt, rec = run.next_execution(nkey)
+
+        # Replay check: if this execution already terminated in the journal, skip it.
+        interrupted_rec: ExecutionRecord | None = None
+        if rec is not None:
+            if rec.session_id:
+                run.live_sessions[nkey] = rec.session_id
+            if rec.route is not None:
+                run.live_routes[nkey] = rec.route
+                if mod.type == "agent":
+                    ctx = self._context(
+                        run.task,
+                        fresh=run.fresh,
+                        outputs=run.outputs,
+                        journal=run.journal,
+                        ws=run.ws,
+                        attempt=(step_id, attempt),
+                        node=(nid, mod),
+                    )
+                    replayed_kind, _ = parse_requires(mod.requires, ctx, default_tier=run.task.tier)
+                    run.record_account(replayed_kind, rec.route.account)
+            if rec.terminal is not None:
+                # a journaled attempt whose comment a stopped run did not post yet posts it now
+                self._post_attempt_comment(
+                    run, step_id=step_id, module_name=module_name, nid=nid, attempt=attempt, attempt_outputs=rec.outputs
+                )
+                _deliver(run.outputs, rec.outputs, rec.absent)
+            if rec.terminal == "completed":
+                return True, dict(rec.outputs), None
+            if rec.terminal == "failed":
+                return False, dict(rec.outputs), rec.error
+            interrupted_rec = rec
+
+        lock_name = lock or mod.lock
+        if lock_name:
+            sem = self._locks.get(lock_name)
+            if sem is None:
+                sem = asyncio.Semaphore(self.lock_counts.get(lock_name, 1))
+                self._locks[lock_name] = sem
+            held: Any = sem
+        else:
+            held = contextlib.nullcontext()
+        async with held:
+            result = await self._dispatch_module(
+                run,
+                flow_name=flow_name,
+                step_id=step_id,
+                module_name=module_name,
+                mod=mod,
+                interrupted_rec=interrupted_rec,
+                attempt=attempt,
+            )
+        self._snapshot(run, nid=nid, module_name=module_name, attempt=attempt)
+        self._carry_snapshots(run, nid=nid, attempt=attempt)
+        self._post_attempt_comment(
+            run, step_id=step_id, module_name=module_name, nid=nid, attempt=attempt, attempt_outputs=result[1]
+        )
+        _deliver(run.outputs, result[1], run.journal.absent(nid, run.task.id))
+        return result
+
+    def _carry_snapshots(self, run: LiveRun, *, nid: str, attempt: int) -> None:
+        """After a node that moved the lane onto a new base (a rebase), carry each module's last
+        snapshot onto that base, when the workspace provider can: a later diff against it then
+        shows the lane's own change, not the base's."""
+        carry = getattr(self.workspace, "carry_snapshot", None)
+        if carry is None:
+            return
+        task, journal = run.task, run.journal
+        for module, refs in journal.snapshots(task.id).items():
+            if not refs:
+                continue
+            ref = carry(run.ws, refs[-1], f"{journal.run_id}/{task.id}/{module}-onto-base-after-{nid}-{attempt}")
+            if ref:
+                journal.append(
+                    SnapshotTakenEvent(node_id=nid, task_id=task.id, module=module, attempt=attempt, ref=ref)
+                )
+
+    def _dirty(self, ws: Workspace) -> bool | None:
+        """Whether `ws` holds uncommitted changes, read through the workspace provider's optional `dirty`."""
+        dirty = getattr(self.workspace, "dirty", None)
+        return dirty(ws) if dirty is not None else None
+
+    def _workspace_state(self, ws: Workspace) -> WorkspaceState:
+        """The workspace's `head` and `dirty` fields for `node_started`."""
+        head = getattr(self.workspace, "head", None)
+        return {
+            "head": head(ws) if head is not None else None,
+            "dirty": self._dirty(ws),
+        }
+
+    def _heads(self, ws: Workspace, mod: ModuleSpec) -> tuple[str | None, str | None]:
+        """The workspace's HEAD and, for a node that writes the base checkout (`access: base-write`),
+        the base checkout's HEAD, both read through the workspace provider."""
+        head = getattr(self.workspace, "head", None)
+        if head is None:
+            return None, None
+        base = None
+        if mod.access == "base-write" and ws.base_dir is not None:
+            base = head(ws.model_copy(update={"path": ws.base_dir}))
+        return head(ws), base
+
+    def _moved_heads(self, ws: Workspace, mod: ModuleSpec, before: tuple[str | None, str | None]) -> MovedHeads:
+        """The `head` and `base_head` fields of a node's completion: each HEAD the node moved."""
+        after = self._heads(ws, mod)
+        moved: MovedHeads = {}
+        if after[0] is not None and after[0] != before[0]:
+            moved["head"] = after[0]
+            size = self._commit_size(ws, before[0], after[0])
+            if size is not None:
+                moved["commit_size"] = size
+        if after[1] is not None and after[1] != before[1]:
+            moved["base_head"] = after[1]
+        return moved
+
+    def _commit_size(self, ws: Workspace, since: str | None, head: str) -> CommitSize | None:
+        """The size of the commits from `since` to `head`, read now: a later rebase replaces them,
+        and git may drop the replaced ones. None without a start HEAD, when `head` does not build
+        on `since`, or when the workspace provider has no `commit_stats` or cannot tell."""
+        stats_of = getattr(self.workspace, "commit_stats", None)
+        if since is None or stats_of is None:
+            return None
+        stats = stats_of(ws, since, head)
+        if stats is None:
+            return None
+        return CommitSize(
+            files=len(stats), added=sum(a for _, a, _ in stats), deleted=sum(d for _, _, d in stats)
+        )
+
+    async def _dispatch_module(
+        self,
+        run: LiveRun,
+        *,
+        flow_name: str,
+        step_id: str,
+        module_name: str,
+        mod: ModuleSpec,
+        interrupted_rec: ExecutionRecord | None,
+        attempt: int,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        if not disposable(mod.type, mod.access, self.read_only):
+            return await self._run_node(
+                run,
+                flow_name=flow_name,
+                step_id=step_id,
+                module_name=module_name,
+                mod=mod,
+                interrupted_rec=interrupted_rec,
+                attempt=attempt,
+            )
+        nid = f"{flow_name}/{step_id}"
+        task, journal = run.task, run.journal
+        try:
+            if not makes_copies(self.workspace):
+                raise RuntimeError(f"workspace provider '{workspace_name(self.workspace)}' makes no disposable checkouts")
+            copy: Workspace = self.workspace.checkout_copy(  # type: ignore[union-attr]
+                run.ws, f"{journal.run_id}/{task.id}/{module_name}-checkout-{attempt}"
+            )
+        except (RuntimeError, OSError) as exc:  # GitError is a RuntimeError
+            # the node never ran: journal it as started and failed before its process started
+            err = f"enforcement.read_only is disposable-checkout: {exc}"
+            journal.append(
+                NodeStartedEvent(
+                    node_id=nid,
+                    flow=flow_name,
+                    step_id=step_id,
+                    module=module_name,
+                    node_type=mod.type,
+                    task_id=task.id,
+                    attempt=attempt,
+                    fingerprint=self._module_fingerprint(mod, cwd=run.ws.path),
+                    **self._workspace_state(run.ws),
+                    **_enforcement(mod, confining(mod.type, mod.access, self.sandbox), None, None),
+                )
+            )
+            journal.append(NodeFailedEvent(node_id=nid, task_id=task.id, end_kind="error", error=err))
+            return False, {}, err
+        try:
+            return await self._run_node(
+                run.with_workspace(copy),
+                flow_name=flow_name,
+                step_id=step_id,
+                module_name=module_name,
+                mod=mod,
+                interrupted_rec=interrupted_rec,
+                attempt=attempt,
+                lane_ws=run.ws,
+            )
+        finally:
+            self.workspace.remove_copy(copy)  # type: ignore[union-attr]
+
+    async def _run_node(
+        self,
+        run: LiveRun,
+        *,
+        flow_name: str,
+        step_id: str,
+        module_name: str,
+        mod: ModuleSpec,
+        interrupted_rec: ExecutionRecord | None,
+        attempt: int,
+        lane_ws: Workspace | None = None,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        """Run the node in `run.ws`; `lane_ws` is the lane when `run.ws` is a disposable copy of it."""
+        if mod.type == "exec":
+            return await self._run_exec(
+                run,
+                flow_name=flow_name,
+                step_id=step_id,
+                module_name=module_name,
+                mod=mod,
+                attempt=attempt,
+                lane_ws=lane_ws,
+            )
+        return await self._run_agent(
+            run,
+            flow_name=flow_name,
+            step_id=step_id,
+            module_name=module_name,
+            mod=mod,
+            interrupted_rec=interrupted_rec,
+            attempt=attempt,
+            lane_ws=lane_ws,
+        )
+
+    async def _run_exec(
+        self,
+        run: LiveRun,
+        *,
+        flow_name: str,
+        step_id: str,
+        module_name: str,
+        mod: ModuleSpec,
+        attempt: int,
+        lane_ws: Workspace | None = None,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        nid = f"{flow_name}/{step_id}"
+        task, ws, journal = run.task, run.ws, run.journal
+        ctx = self._context(
+            task, fresh=run.fresh, outputs=run.outputs, journal=journal, ws=ws, attempt=(step_id, attempt), node=(nid, mod)
+        )
+        assert mod.cmd is not None
+        rendered = cmd = render_template(mod.cmd, ctx, quote=shlex.quote)
+        sandbox = confining(mod.type, mod.access, self.sandbox)
+        if sandbox is not None:
+            cmd = shlex.join(sandbox.wrap(["/bin/sh", "-c", cmd], access=mod.access, cwd=ws.path))
+        withheld = withheld_credentials(mod.type, mod.access, self.withheld)
+        log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.log"
+        # one interactive node at a time holds the terminal
+        held = self.terminal.lock if mod.interactive else contextlib.nullcontext()
+        async with held:
+            on_terminal = mod.interactive and self.terminal.attached()
+            if mod.interactive and not on_terminal and mod.on_detached == "skip":
+                journal.append(
+                    NodeSkippedEvent(
+                        node_id=nid,
+                        flow=flow_name,
+                        step_id=step_id,
+                        module=module_name,
+                        task_id=task.id,
+                        reason="interactive module skipped without an attached terminal (on_detached: skip)",
+                    )
+                )
+                return True, {}, None
+            return await self._run_exec_command(
+                nid=nid,
+                flow_name=flow_name,
+                step_id=step_id,
+                module_name=module_name,
+                mod=mod,
+                task=task,
+                ws=ws,
+                journal=journal,
+                attempt=attempt,
+                lane_ws=lane_ws,
+                rendered=rendered,
+                cmd=cmd,
+                sandbox=sandbox,
+                withheld=withheld,
+                log_path=log_path,
+                on_terminal=on_terminal,
+            )
+
+    async def _run_exec_command(
+        self,
+        *,
+        nid: str,
+        flow_name: str,
+        step_id: str,
+        module_name: str,
+        mod: ModuleSpec,
+        task: Task,
+        ws: Workspace,
+        journal: EventJournal,
+        attempt: int,
+        lane_ws: Workspace | None,
+        rendered: str,
+        cmd: str,
+        sandbox: SandboxProvider | None,
+        withheld: list[str] | None,
+        log_path: Path,
+        on_terminal: bool,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        heads = self._heads(lane_ws or ws, mod)
+        journal.append(
+            NodeStartedEvent(
+                node_id=nid,
+                flow=flow_name,
+                step_id=step_id,
+                module=module_name,
+                node_type="exec",
+                task_id=task.id,
+                attempt=attempt,
+                log_path=str(log_path),
+                fingerprint=self._module_fingerprint(mod, cwd=(lane_ws or ws).path),
+                head=heads[0],
+                dirty=self._dirty(lane_ws or ws),
+                **_enforcement(mod, sandbox, withheld, lane_ws),
+                stdin=("terminal" if on_terminal else "closed") if mod.interactive else None,
+            )
+        )
+        if mod.interactive and not on_terminal and mod.on_detached == "fail":
+            err = "interactive module requires an attached terminal (on_detached: fail)"
+            journal.append(NodeFailedEvent(node_id=nid, task_id=task.id, end_kind="error", error=err))
+            return False, {}, err
+        t0 = time.monotonic()
+
+        exec_cost_usd: float | None = None
+        with _node_tmp_dir(
+            journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
+        ) as tmp_dir:
+            meta_path = tmp_dir / "exec_meta.json"
+            exec_env = {
+                **ws.env,
+                "DOP_TASK_ID": task.id,
+                "DOP_TASK_IDS": self._pass_task_ids(journal, task),
+                "DOP_LANE": ws.lane,
+                "TMPDIR": str(tmp_dir),
+                **_deprecated_env(task.id),
+            }
+            exec_env.setdefault(EXEC_META_FILE_ENV, str(meta_path))
+            _exec_log_header(log_path, rendered, cmd)
+            runner_kwargs: dict[str, Any] = {}
+            if withheld is not None:
+                runner_kwargs["withhold_credentials"] = withheld
+            if on_terminal:
+                runner_kwargs["interactive"] = True
+                _append_log(log_path, ["# on the terminal: streams not captured"])
+            handed = self.terminal.handed_over() if on_terminal else contextlib.nullcontext()
+            try:
+                async with handed:
+                    res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
+                    retry = mod.retry_on_exit
+                    retries = 0
+                    while retry is not None and res.returncode in retry.codes and retries < retry.max:
+                        retries += 1
+                        _append_log(
+                            log_path,
+                            [f"# exit {res.returncode}: retry {retries}/{retry.max} in {retry.wait_seconds:g}s"],
+                        )
+                        await asyncio.sleep(retry.wait_seconds)
+                        res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
+            except BaseException as exc:
+                # the runner returns the streams only when the command ends, so none reach the log here
+                reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                _append_log(log_path, [f"interrupted: {reason}"])
+                raise
+            exec_cost_usd = _read_exec_cost_usd(Path(exec_env[EXEC_META_FILE_ENV]))
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _exec_log_result(log_path, res)
+        node_out, out_err = _outputs_or_error(
+            res.stdout, mod.outputs, mod.optional_outputs, mod.output_enums, mod.output_shapes
+        )
+        if out_err is None:
+            node_out, out_err = settle_or_error(node_out, journal.journaled())
+        absent = _absent(mod, node_out, out_err)
+        if res.returncode == 0 and out_err is not None:
+            journal.append(
+                NodeFailedEvent(
+                    node_id=nid,
+                    task_id=task.id,
+                    end_kind="error",
+                    error=out_err,
+                    cost_usd=exec_cost_usd,
+                    duration_ms=elapsed_ms,
+                    cmd=rendered,
+                    exit_code=res.returncode,
+                )
+            )
+            return False, {}, out_err
+        if res.returncode == 0:
+            journal.append(
+                NodeCompletedEvent(
+                    node_id=nid,
+                    task_id=task.id,
+                    cost_usd=exec_cost_usd,
+                    duration_ms=elapsed_ms,
+                    outputs=node_out,
+                    absent=absent,
+                    cmd=rendered,
+                    exit_code=res.returncode,
+                    **self._moved_heads(lane_ws or ws, mod, heads),
+                )
+            )
+            return True, node_out, None
+
+        err = _exec_error(res)
+        retry_spent = mod.retry_on_exit is not None and res.returncode in mod.retry_on_exit.codes
+        if retry_spent or (mod.park_on_exit is not None and res.returncode == mod.park_on_exit):
+            journal.append(
+                NodeWaitingEvent(
+                    node_id=nid,
+                    task_id=task.id,
+                    reason=err,
+                    cost_usd=exec_cost_usd,
+                    duration_ms=elapsed_ms,
+                    cmd=rendered,
+                    exit_code=res.returncode,
+                )
+            )
+            raise _RunParked(err)
+        journal.append(
+            NodeFailedEvent(
+                node_id=nid,
+                task_id=task.id,
+                end_kind="error",
+                error=err,
+                cost_usd=exec_cost_usd,
+                duration_ms=elapsed_ms,
+                outputs=node_out,
+                absent=absent,
+                cmd=rendered,
+                exit_code=res.returncode,
+            )
+        )
+        return False, node_out, err

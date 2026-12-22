@@ -1,0 +1,100 @@
+"""Shared plumbing of harness adapters: an injectable process spawner and the usual tier efforts."""
+
+from __future__ import annotations
+
+import asyncio
+import signal
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from dopflow.lane_env import lane_environment
+from dopflow.processes import end_process_group
+
+LineCallback = Callable[[str], None]
+
+CANCEL_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def ended_by_cancel(returncode: int) -> bool:
+    """True when a runner process ended by SIGINT or SIGTERM: killed by the signal (a negative
+    exit code) or exiting with 128 + the signal number, as shells and node do."""
+    return any(returncode in (-sig, 128 + sig) for sig in CANCEL_SIGNALS)
+
+
+TIER_EFFORTS: dict[str, str] = {"mechanical": "low", "standard": "medium", "reasoning": "high"}
+
+
+def tier_effort(tier: str | None) -> str | None:
+    """The `--effort` value of a runner whose efforts are `low`/`medium`/`high` for a node of
+    `tier`; None for no tier or another tier, so the runner's own default applies."""
+    return TIER_EFFORTS.get(tier) if tier else None
+
+
+@dataclass
+class ProcessResult:
+    """Outcome of one harness subprocess: exit code, stdout lines (NDJSON) and stderr text."""
+
+    returncode: int
+    lines: list[str] = field(default_factory=list)
+    stderr: str = ""
+
+
+class ProcessSpawner(Protocol):
+    """Runs one harness CLI invocation, streaming stdout lines to `on_line` as they arrive."""
+
+    async def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        on_line: LineCallback | None = None,
+        withhold_credentials: Sequence[str] | None = None,
+    ) -> ProcessResult: ...
+
+
+async def default_process_spawner(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    on_line: LineCallback | None = None,
+    withhold_credentials: Sequence[str] | None = None,
+) -> ProcessResult:
+    """Spawn `argv` with the lane environment and stream its stdout line by line."""
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=str(cwd),
+        env=lane_environment(env, withhold_credentials=withhold_credentials),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=64 * 1024 * 1024,
+        start_new_session=True,
+    )
+    lines: list[str] = []
+
+    async def _read_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            lines.append(line)
+            if on_line is not None:
+                on_line(line)
+
+    async def _read_stderr() -> bytes:
+        assert proc.stderr is not None
+        return await proc.stderr.read()
+
+    try:
+        _, err = await asyncio.gather(_read_stdout(), _read_stderr())
+        code = await proc.wait()
+    except asyncio.CancelledError:
+        await end_process_group(proc)
+        raise
+    return ProcessResult(returncode=code, lines=lines, stderr=err.decode("utf-8", errors="replace"))

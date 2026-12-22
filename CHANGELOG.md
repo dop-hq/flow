@@ -1,0 +1,191 @@
+# Changelog
+
+Release notes for `dopflow` are generated from commit messages (see [CONTRIBUTING.md](CONTRIBUTING.md#commit-form) for the commit format and [AGENTS.md](AGENTS.md) for the present-tense rule).
+
+During `0.x`, minor versions may break the workflow, policy or journal format and the provisional plugin API; every such change is noted here alongside migration guidance.
+
+## [Unreleased]
+
+### Breaking
+
+- `CONTRACT_VERSION` is `4.0`, so the registries refuse adapters built against `3.x`, and every bundled adapter in `packages/` declares `4.0`.
+  `StatusRule.canonical_status` widens its `status_map` parameter from `Mapping[str, str]` to `Mapping[str, str | Sequence[str]]`, and `Task.meta` requires JSON-serialisable values because `run_started` journals it whole.
+  Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.
+
+### Added
+
+- A route in `policy.yaml` takes `fallback:` (last-resort accounts), and so does each of its `after:` branches; a task label `impl-model:<account or model>` selects the `after:` branch when no earlier agent node ran in the pass.
+  `TierRouteRead` gains `fallback` and `after`, and `dopflow.plugin` exports `AfterRouteRead`.
+  `CONTRACT_VERSION` is `4.2` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` or `4.1` keep loading.
+  Nothing needs migrating.
+
+- `SessionStats` gains an optional `usage: TokenUsage | None`, filled by the Claude and agy harnesses. `CONTRACT_VERSION` is `4.1` (backwards-compatible minor bump); adapters built against `4.0` keep loading, and nothing needs migrating.
+
+- `backlog-md` accepts `tasks.options.commit: wave` alongside `true` and `false`: in a wave, unit runs leave their board writes uncommitted and the wave run commits every task file the wave and its units wrote once when it ends, however it ends; a run outside a wave commits when it ends as with `true`.
+  The optional `TaskProvider.commit_writes` takes an optional keyword `scope: CommitScope = "run"` (`"run"`, `"unit"` or `"wave"`), passed by the engine when the method accepts it.
+  `CONTRACT_VERSION` is `4.1` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` keep loading.
+  Nothing needs migrating.
+
+- The prompts `implement.md`, `review.md` and `security-review.md` and the example `implementer.md` and `reviewer.md` render a task's notes under their own heading, where rulings bind like the description. Each entry of `{{unit.details}}` and `{{package.details}}` has a `notes` key.
+- A pool step takes `split: <module>`: before its first pass, a unit run of several tasks runs that module once on the unit lane, and the module's declared output `unit.packages` splits the unit's tasks into packages, each of which runs as one pass (one plan, one test and implementation round, one gate, one review, one commit; ADR-0005).
+  The engine refuses a plan that names an unknown task, names a task twice, leaves a task unnamed (a task is left out only through `left_out`, which parks it), puts a task before one it depends on, or mixes tiers or experiment arms in a package; the unit run then fails before any task starts.
+  A pool without `split`, and a unit of one task, run one package per task as before.
+  The unit run journals `unit_planned`, a resumed unit run keeps its packages, and `dop report`, `dop status`, `dop plan` and `dop audit` show them.
+  In a pass over several tasks `{{task.*}}`, `$DOP_TASK_ID` and `{{task.tier}}` are the lead's, and `{{package.id}}`, `{{package.tasks}}`, `{{package.ids}}`, `{{package.details}}`, `{{unit.details}}` and `$DOP_TASK_IDS` list the tasks.
+  A review's `review.criteria` items take an optional `task`, and in a package of several tasks an item counts only for the task it names.
+  A `task.park`, a failure or an exhausted loop in a package applies its transition to every task of the package and stops the unit.
+  `RunRead`, `UnitRead` and `StepRead` gain `packages`, `left_out` and `split`, and `Criterion` gains `task`.
+  `CONTRACT_VERSION` is `3.12` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `3.11` keep loading.
+  Nothing needs migrating: a workflow without `split` runs as before, and an older dopflow reading a newer journal does not know `unit_planned`.
+
+- Control step `type: switch` (`id`, `by`, `cases`, optional `default`, `when`, `description`, ADR-0010): runs the case flow matching the value of the declared enum output `by` in the same run, outputs, workspace and lane, then continues with the next step.
+  `dop validate` rejects a switch whose `by` is not a required enum output declared before it, a case value outside the enum, an uncovered enum value without `default`, or an unknown flow, and warns when `default` is never reached.
+  The engine journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before the chosen flow's first node, and resume continues in the journaled target flow.
+  `StepRead` gains `by`, `cases` and `default` and drops the unreleased `runs_for`; case flows count as reached in `flow_order`.
+  `CONTRACT_VERSION` is `3.11` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `3.10` keep loading.
+
+- The `dopflow-pr-live` package ships the opt-in notifier `pr-live`: it keeps one section between `<!-- dopflow:live:begin -->` and `<!-- dopflow:live:end -->` in the wave pull request's body (run id, run folder, units landed or parked with reasons, review rounds, last verify) and updates it at round start, unit end, verify result and round end.
+  A round that ends not ok (failed or aborted) puts the PR back to draft, adds the `wave:red` label and posts one comment. Without a PR or on a forge failure it posts nothing and the engine journals `notifier_failed`. Nothing needs migrating.
+
+- `description:` on the workflow, a flow, a module and a step: prose for the people who review a workflow, which no prompt, command or condition reads.
+  A flow that takes one is written as a mapping, `flows.<name>: {description, steps}`; the list form stays valid.
+  `dop validate` refuses an empty description and warns about a `{{placeholder}}` in one; a description changes no node fingerprint, so a resume does not report it.
+  An older dopflow refuses a module's `description` (modules take no unknown key) and the mapping form of a flow; a step's and the workflow's `description` it ignores.
+
+- `dopflow.plugin` exports `read_workflow(path, policy_path)` and `read_journaled_workflow(runs_dir, run_id, policy_path)`, which read a workflow for review as a `WorkflowFileRead`: its descriptions, the flows in the order a run reaches them, its modules (`ModuleRead`) with their prompt templates read from the files next to the workflow, every output (`OutputRead`) with the places that read it (`OutputReaderRead`), what `dop validate` reports at the flow and step or module it concerns (`IssueRead`), what it reads of the task board and writes to it (`BoardRead`: provider, intake, units and the board write of each run event as a `TransitionRead`), and with a policy how it routes each agent module per tier (`ModuleRouteRead`, `TierRouteRead`, `AccountRouteRead`) before any quota is read.
+  A task provider, notifier or sandbox provider not installed beside the reader leaves the workflow and the policy readable.
+  `StepRead` gains `description`, a pool's `items`, `concurrency`, `land_per`, `order` and `intake`, and a `file-tasks` step's `from_output`, `into` and `labels`; `WorkflowRead` gains `description` and `flow_descriptions`.
+  `CONTRACT_VERSION` is `3.10` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `3.9` keep loading.
+
+- An `exec` module takes `retry_on_exit: {codes, max, wait_seconds}`: a command that exits with a listed code runs again after the wait, in the same attempt, and past `max` reruns the node parks the run like `park_on_exit`. A workflow that sends such a code through an `on_fail` edge today can list it here; nothing else changes.
+  `ModuleRead` reports it as `retry_on_exit` (`RetryOnExitRead`: `codes`, `max`, `wait_seconds`), next to `park_on_exit`.
+
+- `dopflow.plugin` exports read access to run directories for companions that show runs: `read_wave` (a wave run, its units and unit runs, live or latest when no run is named), `read_run`, `read_attempt_prompt` and `read_attempt_log` (an attempt's session log as its harness's `LogReader` reads it, raw lines without one), with the read models `WaveRead`, `UnitRead`, `RunRead`, `AttemptRead`, `EdgeTaken`, `WorkflowRead`, `StepRead`, `EdgeRead` and `AttemptLog`. An attempt carries the policy experiment and arm that routed it, a run each task's arms as `dop report` lists them, and `read_experiments` returns the policy's experiments (`ExperimentRead`, `ArmRead`).
+  They read files under the runs directory and write nothing.
+  `CONTRACT_VERSION` is `3.9` (backwards-compatible minor bump); adapters built against `3.8` keep loading.
+
+- `dop skill-audit` sums the skill audit rows no check has read yet per skill and category, carries open clusters of older rows along, and records the check file with `--record`.
+  The audit CSVs and the check files sit under the new `paths.audit` and `paths.audit_checks`, and the new `audit:` section of the policy holds skill renames and exempt categories.
+  A plugin's `dopflow.metrics` entry point may be a callable `(repo, arg) -> number`, printed with `--metric NAME=ARG`.
+
+### Changed
+
+- A `when:` or edge condition with a parenthesis outside a quoted literal fails `dop validate` and the start of `dop run`, naming the flow, step and condition.
+  Such a condition was never grouped: `a and (b or c)` read the names `(b` and `c)`, which are `None`, so it was false for every run.
+  Write it without parentheses, `and` binding tighter than `or`: `a and b or a and c`.
+
+- The default runs directory is `paths.runs`, `{repo}/.dopflow/runs`, with `{repo}` the repository's main checkout, in place of `.dopflow/runs` of the directory `dop` runs from; the default lane directory moves the same way.
+  A run started in a linked worktree now writes its journal under the main checkout, so removing the worktree no longer removes the journal and `dop audit` keeps answering.
+  Journals under an earlier directory stay readable with `--runs-dir <old>`; an unfinished run that started in a linked worktree keeps its lane under that worktree, so set `paths.worktrees` to it until the run ends.
+  `dop validate` and `dopflow-pm` read the same setting (`pm.runs_dir` still wins for `dopflow-pm`).
+  Adapters built against `3.7` keep loading.
+
+### Removed
+
+- `dop pdca`, `pdca.py` and the `--ledger` options. The decision ledger was never written in this repository; a project that has a ledger file keeps it as a record and moves what still matters into expectation files, a rejected proposal being a file with `status: rejected` and a `reason`. The evaluate-wave collector no longer prints `pdca` nor takes `--ledger`.
+
+### Added
+
+- `dop compare --html <file>` writes the experiment arms side by side and the trends per wave as one self-contained page, with the expectation files' start, status and verdict marks on the wave axis (`--repo`).
+  `--runs-dir` can be given more than once and a run found in two directories counts once.
+  `dop compare --json` adds `findings` (`fixed`, `rejected`) and, with a feedback file, `feedback.defect_tasks` to each arm; nothing needs migrating.
+- `dop init` sets dopflow up in a repository: a starter workflow, its prompts and a pult manifest under `.dopflow/` (`--dir`, `--workflow`, `--prompts-dir`, `--pult`, `--no-pult`), the narrow `.gitignore` entries `.dopflow/runs/` and `.dopflow/worktrees/`, and `paths.runs` and `paths.worktrees` in the policy, asked for with their defaults (`--runs-dir`, `--worktrees-dir`, `--yes`).
+  It refuses to overwrite existing files without `--force` and prints its plan with `--dry-run`; the policy edit keeps the rest of the file, comments included.
+- `paths.runs` and `paths.worktrees` in `policy.yaml` set the runs directory and the directory of the lanes (default `{repo}/.dopflow/runs` and `{repo}/.dopflow/worktrees`).
+  `{repo}` is the main checkout the workspace provider names; `--runs-dir` on a command still wins.
+  `CONTRACT_VERSION` is `3.8` (backwards-compatible minor bump): `WorkspaceProvider` gains optional `main_checkout()`, and a provider whose `from_repo` takes `worktrees_root` is given the `paths.worktrees` directory.
+  `dopflow.plugin` exports `resolve_runs_dir(repo, policy_path)` for companions that read run journals, as `dopflow-pm` does.
+  A policy that declares no accounts, routes or experiments is valid and routes as no policy does.
+- Expectation files under `{repo}/.dopflow/expectations/` state what a change to a workflow, its prompts or its gate tools should improve (`touches`, `expects` with a metric name, `questions`, `review_after`, `status`).
+  `dop validate` checks them (`--repo`), naming the file and the field of an error, and `dop expectations [<run-id>] [--json]` lists, for a wave run, the expectations added since the previous wave and every one still open with their start commit from git, the nodes whose fingerprint changed, and the changed nodes and paths no expectation touches.
+  A metric is a name from the collector or a plugin's `dopflow.metrics` entry point. Repositories without the directory need no migration.
+- dopflow's own `.gitignore` ignores `.dopflow/runs/`, `.dopflow/worktrees/` and `.dopflow/skill-evals/` instead of `.dopflow/`, so expectation files can be committed; a repository that ignores `.dopflow/` whole narrows the line the same way.
+- `dop validate` reports an error for an `exec` module with `access: read-only` or `worktree-write` (the default) whose `cmd` contains `../`, `/..` or `..` as a word of its own (`cd ..`), or names `.dopflow/runs` or `.dopflow/worktrees` by a relative path.
+  A workflow with such a command keeps the path inside the worktree, or declares `access: base-write` when it works on the base checkout.
+- An account's model entry in `policy.yaml` may be `{model, effort}` instead of a name: sessions of that kind and tier run at that effort, and `dop plan` shows the effort of each node.
+  `model` and `effort` are no tier names. Existing policies need no migration.
+- `run_started` journals the task's `meta` as the task provider returned it, and `dop audit` shows it; a provider's `meta` values must therefore be JSON-serialisable.
+  The backlog-md provider adds a task's references as `meta['references']`. Existing journals need no migration.
+- The engine gives each finding delivered without an `id` one, `F<n>`, unique in its run and kept on resume; a later round delivers a finding under its earlier id.
+  The node an `on_findings` edge goes back to may deliver `<module>.verdicts`, a list of `{id, verdict: fixed|rejected, reason}`: always optional, it never steers, and an unknown id fails the node.
+  `dop report` lists per review node its distinct findings by severity with `fixed` (and how many `came_back`), `rejected`, `unanswered` and `left_open`, beside the node's measured and estimated cost, under `reviews`.
+  Journals without ids or verdicts read as before; each of their findings counts on its own.
+- An output entry takes `record: true`, and `dop report --json` lists each task's latest value of every recorded output under `records` (`null` when undelivered); `run_started` journals them as `recorded_outputs`.
+  A declared output `experiment.<name>` is the task's arm in experiment `<name>`, and the report lists the arms of each task, from the policy and from those outputs, under `experiments`; the same name in both fails `dop validate --policy`.
+  `CONTRACT_VERSION` is `3.7` (backwards-compatible minor bump): `WorkspaceProvider` gains optional `commit_stats(ws, since, head)`, and a `node_completed` that added commits journals their `commit_size` (`files`, `added`, `deleted`), which the report shows as the task commit's `size`.
+  Existing journals, workflows and module fingerprints need no migration.
+- `dop feedback <run-id|task-id> --outcome ok|defect|rework|reverted` appends a human verdict to a feedback file (`--feedback`, else `$DOP_FEEDBACK`, else `docs/evaluations/feedback.jsonl`), created on its first write: cause, defect id, who found it, the findings that had named it, the node that should have, human minutes, measured and estimated rework cost, rework tokens, fix commits and a follow-up task.
+  A later line for the same task and defect is the current one. `dop report` and `dop audit` show each task's current verdicts and aggregate Escaped Defect Rate, Human Rework Effort and True Cost per Clean Task when the file exists.
+  `--from-session <log>` reads a rework session's duration, tokens and cost once through the new optional `SessionStatsReader` of a `RunnerAdapter` (part of `CONTRACT_VERSION` `3.7`); `claude` implements it for stream-json logs and Claude Code transcripts.
+- `dop compare [<experiment>]` sets experiment arms side by side across runs, from policy.yaml or a workflow's `experiment.<name>` output: one sample per task, a wave and its unit runs counted once, outcomes, measured and estimated cost with the unknown nodes apart, tokens, time, review rounds, cost per recorded size (`--per`), human verdicts, `ready_to_decide` against `min_samples_per_arm`, and the hotspots (retries, failures, quota waits, verdict causes); `--after`, `--last`, `--json`.
+- In a wave workflow, a prompt file that only the land flow runs may read `{{task.*}}` and `{{unit.*}}`: a conflict or repair node of a landing unit run sees its task, and the placeholders are empty when the wave itself lands.
+  `cmd`, `requires`, conditions and the prompt files of the other wave steps still refuse them.
+- A wave step reads `{{wave.landed_tasks}}`, the ID, title and criteria of every task that landed on the wave lane so far.
+- An agent module may name a second template, `resume_prompt`, that the engine sends in place of `prompt` when the node's session continues after a `goto` with `session: resume`; every other start, including the fresh retry after `resume_failed`, sends the full `prompt`.
+  Templates read the newest round of an output through `{{<key>}}` and the path of the node's last full prompt file through `{{attempt.full_prompt}}`; `node_started` journals `prompt_kind: resume` for a follow-up, and `dop validate` and the resume configuration check cover the new key.
+  A module without `resume_prompt` behaves as before, and existing journals and fingerprints need no migration.
+- `backlog-md` takes the option `commit` (default false): a run commits the task files it wrote, once when it ends.
+  `CONTRACT_VERSION` is `3.6` (backwards-compatible minor bump): `TaskProvider` gains optional `commit_writes(reason)`, which the engine calls when a run or a wave run ends.
+- `CONTRACT_VERSION` is `3.5` (backwards-compatible minor bump): a `RunnerAdapter` may offer `LogReader`, whose `read_log(lines)` returns a session log as `LogStep`s, and `dop session log` shows the log through it.
+- `TaskProvider.sync()` is documented as reading the board again, and a running pool calls it on a provider with `can_sync` before it looks for new units: an adapter whose `sync` writes its board instead drops what others changed on it.
+- `CONTRACT_VERSION` is `3.4` (backwards-compatible minor bump): `WorkspaceProvider` gains optional `dirty(ws)` returning whether the worktree holds uncommitted changes.
+  Every `node_started` journals the workspace `head` and `dirty` flag, every `exec` end event (`node_completed`, `node_failed`, `node_waiting`) journals the rendered `cmd` and `exit_code`, and `dop report` and `dop audit` show them per attempt.
+- `CONTRACT_VERSION` is `3.3` (backwards-compatible minor bump): `Task` gains optional `runs: list[str]`, `TaskProvider` gains optional `record_run(task_id, run_id)` and `WorkspaceProvider` gains optional `contains(ws, commit)`.
+- Edge round counts carry across runs of a task by default (`rounds.across_runs: keep`), `dop reset <task>` starts a task's rounds from 1 again, and missing earlier commits are journaled as `work_discarded` with a warning.
+
+### Breaking
+
+- The `yaml`, `backlog-md`, `git-worktree` and `dir` task and workspace providers are distributions of their own (`dopflow-yaml`, `dopflow-backlog-md`, `dopflow-git-worktree`, `dopflow-dir`), and `dopflow` offers one extra per package (`claude`, `agy`, `yaml`, `backlog-md`, `git-worktree`, `dir`) plus `all`.
+  `dopflow` holds no `providers` or `workspaces` package itself; `dopflow-yaml` and `dopflow-dir` are dependencies of `dopflow`, so a plain install can still run a `yaml` workflow outside a git repository.
+  `dop run` for a workflow whose provider is not installed — including inside a git repository without `git-worktree`, which never falls back to `dir` — stops before its first node and names the extra to install.
+  Migration: install `uv tool install "dopflow[all]"` (or the extras your workflows need, such as `dopflow[claude,backlog-md,git-worktree]`) in place of `dopflow[claude,agy]`; `dopflow.providers.*` and `dopflow.workspaces.*` become `dopflow_yaml.provider`, `dopflow_backlog_md.provider`, `dopflow_git_worktree.workspace` and `dopflow_dir.workspace`.
+- `dopflow.protocols` declares `StatusRule` (a protocol with `canonical_status` alone), `dopflow.rules.Rules` extends it, and `dopflow.plugin` exports `StatusRule` and no longer exports `Rules`, `BuiltinRules` or `Unit`.
+  `CONTRACT_VERSION` is `3.0`, so the registries refuse adapters built against `2.x`.
+  The core always passes its `StatusRule` to a task provider through `wf.rules()`; a task provider imports nothing from `dopflow.rules` and builds no status rule of its own.
+  Migration: import `StatusRule` from `dopflow.plugin` instead of `Rules` or `BuiltinRules`, require `rules: StatusRule` from the caller instead of constructing a default rule, and declare `contract_version = "3.0"` on every adapter.
+
+- An account's `models` is keyed by route kind, then tier, as a node requests them (`llm(task:standard)`, `llm(review:{{task.tier}})`), and the router reads `models[kind][tier]` with no fallback between keys: the flat keys (`mechanical`, `standard`, `review`, `session`, …) and the cascade of fallbacks are gone, and so are the unused `seats` and `agent_models` of an account.
+  A kind may name one model instead of a tier map, which runs for every tier and for a node without tier; an account with no model for a kind and tier runs the harness's default model.
+  A tier is an opaque string: the tiers of a policy are its route keys' and `models` maps' tiers, and neither routing nor model lookup falls back to `standard` any more.
+  A task whose tier no route covers (a policy that routes the kind but has no `<kind>:<tier>` nor `<kind>` route for it), or a task without tier when the policy declares no `<kind>` route, is named by `dop plan` under `Unroutable` and fails its node.
+  `dop validate --policy` fails when an account in a route lacks a model for a kind and tier the workflow can request there, or when no route covers one.
+  Migration: write `models: {task: {mechanical: …, standard: …, reasoning: …}, review: {…}}` per account, give every review node `requires: "llm(review:{{task.tier}})"` (a wave step names a tier, `llm(review:reasoning)`), and add a `<kind>` route for tasks without a tier.
+- The `claude` and `agy` runner adapters are distributions of their own, `dopflow-claude` and `dopflow-agy`, and `dopflow` offers them as the extras `claude` and `agy`; `dopflow` alone installs no harness.
+  The modules `dopflow.harnesses.claude`, `dopflow.harnesses.claude_usage`, `dopflow.harnesses.agy` and `dopflow.harnesses.agy_usage` are `dopflow_claude.harness`, `dopflow_claude.usage`, `dopflow_agy.harness` and `dopflow_agy.usage`; the entry points `claude` and `agy` in `dopflow.harnesses` are unchanged.
+  Migration: install `uv tool install "dopflow[claude,agy]"` (or only the extras you use) in place of `dopflow`.
+- `TaskProvider.create_task` takes a `TaskSpec` (title, description, criteria, status `ready` or `todo`, labels, parent, dependencies, kind, tier) instead of an untyped dict and returns a `CreatedTask` (the task and the labels its board dropped); the provider picks the new task's ID. `CONTRACT_VERSION` is `2.0`, so the registries refuse an adapter built against `1.x`.
+  The workflow step `type: file-tasks` is its caller: it creates a task per draft of a node's output and delivers the created IDs.
+  Migration: a task provider implements `create_task(spec: TaskSpec) -> CreatedTask`, imports both from `dopflow.plugin` and declares `contract_version = "2.0"`; every other adapter only declares `contract_version = "2.0"`.
+- The journal gains the event `task_created`, one per task a `file-tasks` step creates; a reader of `events.jsonl` that refuses unknown events must accept it.
+- A workflow whose entry flow reaches a `pool` step runs as one wave run (ADR-0005): `dop run` cuts a wave lane, each pool with `items: wave.units` starts one unit run per unit on a unit lane that lands on the wave lane, and the wave lands once.
+  A pool no longer runs its flow inline in a task's run, and its `concurrency` no longer sets the scheduler's lane count; `WorkflowSpec.lane_concurrency` is gone.
+  `dop validate` refuses, in such a workflow, `task.*`, `unit.*` and `leaf.*` outside a pool's flow, `scheduler.concurrency`, a missing `scheduler.land`, nested pools and a pool flow reading an output of a later wave step; `wave` is a reserved output name.
+  A pool's `items` is `wave.units` or a declared output of an earlier wave step that lists task IDs, which `dop validate` checks; at the pool's start each task is read again and must pass the intake, and `pool_started` records the tasks kept out with the reason.
+  A unit run that parks on an account limit makes its pool wait for the reset within `policy.wait_for_reset_up_to_min` and continue it, or else start no further unit and park the wave run; the wave journal gains the event `unit_run_parked` for it.
+  Migration: a workflow that used a pool only to set the lane count drops the pool and sets `scheduler.concurrency`; a wave step that rendered `{{task.id}}` renders `{{wave.id}}`, as `fixme-commit` in `examples/build.yaml` does.
+- `dop audit` reads a commit's task and run from one `Dopflow: <task id> | <run id> | …` trailer; it no longer reads `Task:` and `Dopflow-Run:` trailers, so an older commit is found through the journals only.
+  `examples/build.yaml` commits with this trailer and an emoji before each joke.
+  Migration: change a commit module's `--trailer Task:… --trailer Dopflow-Run:…` to `--trailer "Dopflow: $task | $run"`.
+- Every declared output is readable directly as `{{<key>}}` and as `<key>` in `when:` and edge conditions, and the fixed list of directly readable outputs (`CONTEXT_OUTPUTS`, exported by `dopflow.engine`) is gone.
+  A declared output whose first name is one of the engine's context names (`task`, `unit`, `leaf`, `run`, `runs`, `base`, `lane`, `attempt`, `diff`, `failure`, `history`, `snapshots`, `milestone`, `output`, `outputs`, `transition`) now fails `load_workflow`, except `task.park` and `diff.files`, `diff.lines`, `diff.touches_tests`, and so do two declared outputs where one sits inside the other (`foo` and `foo.bar`).
+  Migration: rename such outputs under the module's own name (`task.manifest` becomes `implementer.manifest`).
+- A `when:` or edge condition that evaluates a declared output no node has produced yet fails the flow instead of reading `None`; guard a conditional producer's output with `and`.
+  In a template such an output renders as the empty string: `{{review.findings}}` before the first review renders empty, not `[]`.
+- `policy.spread_across_subscriptions` is `policy.prefer`, and a route chooses among its free accounts by a preference: `order`, `least-busy` (the default), `least-headroom` or `most-headroom`.
+  A route in `routes:` is a list of accounts, as before, or a mapping `{accounts: [...], prefer: ...}`; `RouteSpec` is the model of the mapping, and `PolicySpec.routes` holds one per route key.
+  Migration: a policy with `spread_across_subscriptions: true` reads as `prefer: least-busy` and one with `false` as `prefer: order`, with a deprecation warning; rename the key in `policy.yaml` to silence it.
+  A policy holding both keys is rejected.
+  A `node_started` event gains `prefer`, the preference that chose the account.
+- `RunnerAdapter` has no `manual_only` any more, and `dopflow.harnesses.harness_is_manual_only` is gone: the policy decides whether an account runs in automatic routes.
+  An account with `opt_in: true` runs in an automatic route only in a run that allows its harness with `dop run --allow-harness <harness>`, never in an experiment arm, and always with `--harness`; a route and `--route` may list it, and `dop validate` warns about one no route lists.
+  `CONTRACT_VERSION` is `2.2`; an adapter built against `2.0` or `2.1` still loads, and its `manual_only` is ignored.
+  Migration: give each account billed per token `opt_in: true` in policy.yaml; without it, such an account runs in every route that lists it and wherever a kind has no route.
+
+### Added
+
+- `TaskProvider` gains an optional `append_note(task_id, body)` method that appends a note to a task without changing its status or labels (`dopflow-backlog-md` runs `backlog task edit --append-notes`, `dopflow-yaml` appends to `meta.notes`); `dop board note` calls it and fails on a provider without it.
+  `CONTRACT_VERSION` is `3.2`; adapters built against `3.0` or `3.1` keep loading without change.
+- `Workspace` gains an optional `env` mapping (`dict[str, str]`, default `{}`) that the engine merges into exec and agent node environments; `dopflow-git-worktree` sets `GIT_CEILING_DIRECTORIES` there to stop git from walking out of a worktree or `.dopflow/` into the base repository.
+  `CONTRACT_VERSION` is `3.1`; adapters built against `3.0` keep loading without change.
+- `SessionRequest` gains `settings_files` and `hooks`, which the engine fills from the routed account's `settings:` and `hooks:` in policy.yaml, and a runner adapter that merges them declares `merges_settings = True`.
+  `CONTRACT_VERSION` is `2.1`; an adapter built against `2.0` still loads, and a node whose account names extra settings fails on an adapter without `merges_settings`.

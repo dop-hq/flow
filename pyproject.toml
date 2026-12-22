@@ -1,0 +1,124 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dopflow"
+version = "0.1.0"
+description = "Deterministic Orchestration Pipeline for coding agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "dopflow-yaml>=0.1,<0.2",
+    "dopflow-dir>=0.1,<0.2",
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "typer>=0.15",
+    "rich>=13.9",
+]
+
+[project.optional-dependencies]
+claude = ["dopflow-claude"]
+agy = ["dopflow-agy"]
+yaml = ["dopflow-yaml"]
+backlog-md = ["dopflow-backlog-md"]
+git-worktree = ["dopflow-git-worktree"]
+dir = ["dopflow-dir"]
+pm = ["dopflow-pm"]
+pr-live = ["dopflow-pr-live"]
+all = [
+    "dopflow-claude",
+    "dopflow-agy",
+    "dopflow-yaml",
+    "dopflow-backlog-md",
+    "dopflow-git-worktree",
+    "dopflow-dir",
+]
+
+[dependency-groups]
+dev = [
+    "dopflow-claude",
+    "dopflow-agy",
+    "dopflow-backlog-md",
+    "dopflow-git-worktree",
+    "dopflow-pm",
+    "dopflow-pr-live",
+    "dopflow-example-plugin",
+    "cel-expr-python>=0.1.4",
+    "jsonschema>=4",
+    "mypy>=2.4.1",
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "types-pyyaml>=6.0.12.20261206",
+]
+docs = [
+    "mkdocstrings-python==2.0.11",
+    "zensical==0.1.6",
+]
+
+[project.scripts]
+dop = "dopflow.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dopflow"]
+
+[tool.uv.workspace]
+members = ["packages/*", "examples/plugin"]
+
+[tool.uv.sources]
+dopflow-claude = { workspace = true }
+dopflow-agy = { workspace = true }
+dopflow-yaml = { workspace = true }
+dopflow-backlog-md = { workspace = true }
+dopflow-git-worktree = { workspace = true }
+dopflow-dir = { workspace = true }
+dopflow-pm = { workspace = true }
+dopflow-pr-live = { workspace = true }
+dopflow-example-plugin = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = [
+    "tests",
+    "packages/dopflow-claude/tests",
+    "packages/dopflow-agy/tests",
+    "packages/dopflow-yaml/tests",
+    "packages/dopflow-backlog-md/tests",
+    "packages/dopflow-git-worktree/tests",
+    "packages/dopflow-dir/tests",
+    "packages/dopflow-pm/tests",
+    "packages/dopflow-pr-live/tests",
+    "examples/plugin/tests",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = [
+    "src",
+    "packages/dopflow-claude/src",
+    "packages/dopflow-agy/src",
+    "packages/dopflow-yaml/src",
+    "packages/dopflow-backlog-md/src",
+    "packages/dopflow-git-worktree/src",
+    "packages/dopflow-dir/src",
+    "packages/dopflow-pm/src",
+    "packages/dopflow-pr-live/src",
+    "examples/plugin/src",
+]
+
+[tool.mypy]
+strict = true
+files = [
+    "src",
+    "packages/dopflow-claude/src",
+    "packages/dopflow-agy/src",
+    "packages/dopflow-yaml/src",
+    "packages/dopflow-backlog-md/src",
+    "packages/dopflow-git-worktree/src",
+    "packages/dopflow-dir/src",
+    "packages/dopflow-pm/src",
+    "packages/dopflow-pr-live/src",
+    "examples/plugin/src",
+]

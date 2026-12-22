@@ -1,0 +1,2 @@
+{"kind": "run_landed", "round_id": "r1", "run_id": "run-1", "task_id": "TASK-1", "commit": "abc1234", "findings": [{"file": "src/a.py", "line": 12, "severity": "high", "body": "Unchecked input"}, {"file": "src/b.py", "severity": "low", "body": "Moved by the landing", "changed_during_landing": true}, {"file": "src/c.py", "line": 3, "severity": "low", "body": "Style", "actionable": false}]}
+{"kind": "verify_results", "unit_id": "TASK-1", "run_id": "run-2", "ok": false, "open_findings": [{"file": "src/d.py", "line": 7, "severity": "medium", "body": "Off by one"}]}

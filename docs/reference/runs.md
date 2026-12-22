@@ -1,0 +1,719 @@
+# Runs
+
+Every `dop run` and `dop resume` writes a run directory.
+The commands that read runs write nothing: `dop status`, `dop tail`, `dop report` and `dop audit`.
+
+## Run ids
+
+A run id names the UTC date, the UTC time to the minute and a short random suffix (`20261209-1429-9fda`).
+A run that starts in the same minute as another draws a new suffix.
+`dop run --run-id <id>` names the run explicitly.
+Run directories with the older id form (`20261209T142905Z-9fdadbad`) stay readable.
+
+Every place that orders runs orders by the UTC time either form names: `dop status`, `dop tail` and `dop report` picking a run without a run id, `dop report --since`, and the scheduler continuing interrupted runs oldest first.
+Runs of the same minute are ordered by the time their journal started, then by id.
+
+## Attempt references
+
+An attempt number is the index of a node's execution within one run, used by replay, per-attempt logs and prompts, and snapshot refs.
+A round count belongs to `(task, node, edge kind)` across runs: each `edge_taken` journals the cumulative count, so `max` holds across runs when `rounds.across_runs` is `keep` ([workflow.md](workflow.md#edges-and-loops)).
+Where a report, summary or comment reads attempts across runs, the run is named beside the attempt.
+One attempt of a node is referenced as `<run>/<task>/<node>#<attempt>` (`20261209-1429-9fda/TASK-0033/implement#2`), `<node>` being the step's name in the workflow.
+The runner (`claude:sonnet`, the harness and model the attempt actually ran on) is shown beside it, never inside, since a handover can change it between attempts.
+A display drops what its context already names:
+
+- `dop run --log` and `dop tail` show `<task>/<node>#<attempt>` on each `node_started` line;
+- `dop status` shows it per node under its run header, and the live scheduler table shows each lane's flow breadcrumb with step, attempt, runner and account.
+
+A prompt or command reads its own attempt through placeholders ([workflow.md](workflow.md#placeholders)).
+
+## The run directory
+
+A run directory `<runs-dir>/<run-id>/` holds the journal `events.jsonl`, the logs under `logs/` and the files under `artifacts/`.
+`<runs-dir>` is `paths.runs` of the policy, `{repo}/.dopflow/runs` unless it sets another, unless `--runs-dir` names another ([policy.md](policy.md#paths)).
+`{repo}` is the repository's main checkout, so a run started in a linked worktree writes its journal under the main checkout and removing that worktree removes no journal.
+
+The logs are:
+
+- `<flow>_<node>-<attempt>.jsonl` per agent session;
+- `<flow>_<node>-<attempt>.<n>.jsonl` for the session continued after the `n`-th account-limit wait;
+- `<flow>_<node>-<attempt>.log` per exec node attempt.
+
+Each agent node start writes its rendered prompt to `artifacts/` without overwriting an earlier one:
+
+- `prompt-<flow>_<node>-<attempt>.md` for a first attempt;
+- `prompt-<flow>_<node>-<attempt>.r<n>.md` for a resume or a fresh-session retry of the same attempt;
+- `prompt-<flow>_<node>-<attempt>.<n>.md` after the `n`-th account-limit wait, with `.r<n>` added when that name is taken.
+
+The journal's `node_started` names the prompt file as `prompt_path`, and as `prompt_kind: resume` marks a start that sent the follow-up `resume_prompt` in place of the full prompt ([workflow.md](workflow.md#prompts)).
+A node's declared outputs reach the journal through `$DOP_OUTPUT_DIR` ([workflow.md](workflow.md#outputs)).
+
+## The journal
+
+The journal records what each run was given, as applied.
+Every `run_started` (the first start and each resume) carries:
+
+- the task as the task provider returned it at that moment (`task`: id, title, description, criteria, definition of done, notes, and `meta`, everything the provider adds about the task, such as the backlog-md provider's `references`; a null task field such as `notes` is left out, while `meta` keeps its null values);
+- the workflow and the policy the engine parsed (`workflow_file`, `policy_file`: path, sha256 and `copy_path`), with a copy kept as `artifacts/workflow-<sha12>.yaml` and `artifacts/policy-<sha12>.yaml`, so an edit between resumes keeps both versions; both hash and copy the text the scheduler parsed when it started, not the file as it reads at run start; `policy_file` is absent without a policy;
+- the `dopflow_version`, and the commit of the git checkout the running dopflow code was imported from (`dopflow_commit`) with whether that checkout had uncommitted or untracked changes (`dopflow_dirty`), both absent for a dopflow that git does not track;
+- the `--prefer`, `--route` and `--allow-harness` the run was started with (`route_override`: `prefer`, `routes`, a mapping of route key to its `accounts` and `prefer`, and `allow_harnesses`, a list of harness names), absent without them ([policy.md](policy.md#overriding-routes-for-one-run));
+- the commit the lane was cut from (`base_commit`, as the workspace provider resolved it, never a ref name), absent when it resolves none, as with the local-dir workspace;
+- the name that follows the base (`base_name`, such as `main`);
+- the workflow's outputs declared with `record: true` (`recorded_outputs`), absent when it declares none ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
+
+A wave run's `run_started` carries `wave_units`, the units of the wave as the intake admitted them, `wave_unit_tasks`, the task IDs of each unit that is not its own one task, and no task.
+A unit run's `run_started` carries its task (the first of a unit of several), `unit_tasks`, the task IDs of a unit of several tasks in the order of their passes, `wave_run`, the id of the wave run that started it, and `wave_outputs`, the outputs of the wave steps that ended before its pool, which it reads as its own.
+The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run) or `not_started`, and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
+When a unit run parks on an account limit or through an `exec` module's `park_on_exit`, the wave run journals `unit_run_parked`: `node_id`, `unit`, `run_id`, `account`, `until` (when the account frees up, epoch seconds), `wait_seconds`, `reason` (for a non-quota park) and `waits`.
+`waits: true` means the pool waits for that reset and then continues the unit run, which journals another `unit_run_started` with the same `run_id`; `waits: false` means the reset lies beyond `policy.wait_for_reset_up_to_min`, so the pool holds the unit and starts no further one ([scheduler.md](scheduler.md#waves)).
+A held unit whose reset comes within the wait later journals `unit_run_parked` again, with `waits: true`.
+A unit run parked on an account limit has not ended: it journals `unit_run_parked` instead of `unit_run_ended`, and `unit_run_ended` once the continued run ends.
+A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`, `met_dod`) for each task of a pass that ended ok, and its `run_completed` lists `landed_tasks`, the tasks the land flow landed.
+A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
+A unit run of several tasks whose pool names a `split` module journals `unit_planned` before its first pass: `source` (`split`), `node_id` (the split node, `<pool flow>/split`), `packages` (each `tasks` in pass order, lead first, and `reason`) and `left_out` (each `task`, `reason`, `kind`).
+A resumed unit run reads its packages from that event and runs no split again; a unit run without a `split` journals none and runs one package per task ([workflow.md](workflow.md#packages)).
+The nodes of a package carry the lead's `task_id`, and each task of the package has its own `board_transition` and `pass_ended` events.
+It records which units a pool holds, never the text of their tasks.
+`dop report`, `dop audit` and the `Dopflow:` trailer work per unit run as per any run; a wave step's commit names the wave id where a unit's names its task ([dop audit](#dop-audit)).
+
+When the workflow file at run start differs from the workflow the engine parsed, the run journals a `workflow_changed` event right after `run_started` (`path`, `parsed_sha256`, `file_sha256`, absent when the file is gone) and goes on with the parsed workflow.
+When the policy file at run start differs from the policy the scheduler parsed, the run journals a `policy_changed` event with the same fields and goes on with the parsed policy: a scheduler reads its policy once, when it starts.
+`dop run` prints either as a warning, and `dop status` and `dop report` show it with the hint to restart the scheduler to run the file as it is now.
+
+Every `node_started` carries the enforcement the node runs under: its `access` level, the `sandbox` provider that confines it (or `none`) and whether its credentials are withheld (`credentials_withheld`).
+Every `node_started` also carries the workspace `head` the attempt starts on (absent when the workspace provider resolves none) and `dirty`, whether the worktree held uncommitted changes (staged, unstaged or untracked; absent when the workspace provider cannot tell).
+Every module `node_started` also carries `fingerprint`, a sha256 digest of the module's definition and its prompt file's content.
+A `node_started` of an agent node that the router chose an account for also records the key of the route that chose it as `route` (or `<key> (after <account>)` when an `after` branch matched; absent when no route matched and every account was a candidate) and the route's preference as `prefer` (`order`, `least-busy`, `least-headroom` or `most-headroom`), as `--route` and `--prefer` replaced them; a node that resumes its account repeats the route and preference that first chose it, and an experiment arm records none.
+An interactive `exec` node's `node_started` also records its `stdin`: `terminal` when it ran on `dop run`'s terminal, `closed` when it ran without one.
+The event that ends an `exec` attempt (`node_completed`, `node_failed`, or `node_waiting` for `park_on_exit`) records the rendered command as `cmd` and its exit code as `exit_code`.
+A `node_completed` of a node that moved the workspace's HEAD records the new HEAD as `head`.
+When the node added commits on top of the HEAD it started on, it also records their size as `commit_size`: `files`, `added` and `deleted` lines, a binary file counting 0 lines.
+The size is taken when the node ends, because a later rebase replaces those commits and git may drop the replaced ones.
+A node that replaced its start HEAD, such as a rebase, records no `commit_size`, and neither does a workspace provider without `commit_stats` ([api.md](api.md)).
+An `exec` module with `park_on_exit` that exits with that code journals `node_waiting` with the command's stderr or stdout as `reason` and ends the run interrupted with no `run_completed` and no task transition, posting the reason as a board comment when the task provider declares `can_comment`.
+An `exec` module with `retry_on_exit` runs its command again within the same attempt while it exits with a listed code, and parks the run the same way once the reruns are spent ([workflow.md](workflow.md)).
+An `on_fail` edge with `park: true` parks the same way, with `parks_step: true` on the `node_waiting` of the failed step ([workflow.md](workflow.md#parking-on-a-failed-step)).
+An `interactive: true` module with `on_detached: skip` that runs without an attached terminal journals `node_skipped` (`node_id`, `flow`, `step_id`, `module`, `task_id`, `reason`) instead of `node_started`, and the run goes on as if the node had completed ([workflow.md](workflow.md#modules)).
+`dop resume` or the next `dop run` continues the run at that node without repeating finished nodes.
+
+A `file-tasks` step journals as a node of type `file-tasks`: `node_started`, then one `task_created` per task it creates (`node_id`, `attempt`, the draft's `index`, the `created` task ID and the `labels_dropped` by the board), then `node_completed` with its `into` output.
+A resumed run continues an interrupted step and creates only the drafts no `task_created` names.
+
+A `switch` step journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before its target flow's first node.
+A resumed run continues in the journaled target flow without repeating finished nodes.
+
+Each live board write from an agent session through `dop board` ([tasks.md](tasks.md#agent-board-channel)) journals a `board_write` event (`node_id`, `task_id`, `attempt`, `op`, `target_task_id`, `request_key`, `result`, `labels_dropped`, `ok` and `error` when failed).
+When an interrupted execution resumes, the broker matches incoming requests by `op` and `request_key` against the execution's successful `board_write` events and returns the recorded `result` without repeating the write on the board.
+
+When a new run starts a task under `rounds.across_runs: keep` (the default), it reads only the latest run recorded in the task's `runs` list (`Task.runs`) and never scans every journal.
+It journals `rounds_carried` (`task_id`, `from_run`, `edge_counts`, `commit`) when it carries counts forward, so the latest run's journal always holds the cumulative counts.
+When the earlier run's commit is no longer reachable in the lane (`WorkspaceProvider.contains`), or its journal is missing under `--runs-dir`, the run prints a warning, journals `work_discarded` (`task_id`, `discarded_run`, `commit`, `reason`, `prior_edge_counts`) and counts from 1 again.
+When `dop reset <task>` reset the task's rounds, the next run consumes it and journals `rounds_reset` (`task_id`, `from_run`, `reason`, `actor`).
+
+## dop run --log
+
+`dop run --log` prints each journal event live, one line each.
+A node start shows runner, model and session log path; a completion shows duration, tokens, cost and outputs; failures, denials and edges taken get a line too.
+The runner's own stream stays in the session log file named on the node's start line.
+Outputs print as summaries, paths relative to the run directory, and lines are cut to the terminal width.
+`--log-full` prints declared outputs whole as JSON and never cuts a line.
+
+## dop run --detach
+
+`dop run --detach` and `dop resume --detach` start the scheduler, or for a wave workflow the wave run, as `dop run --log` (or `dop resume --log`) in a new session, print its pid and log file, and return.
+The scheduler has no controlling terminal and its stdin is closed, so it keeps running when the calling shell ends.
+Its stdout and stderr go to `<runs-dir>/scheduler-<utc-time>-<caller-pid>.log`; `--log-full` is passed on.
+`<runs-dir>/scheduler.json` names its pid, so `dop status` and `dop tail` follow it as they follow an attached scheduler; [`dop stop`](#dop-stop) stops it.
+`--detach` refuses `--only`, which runs one task without the scheduler.
+It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task`, or another scheduler alive on the runs directory exits 1 without starting one.
+Without `--detach`, the scheduler runs in the calling process.
+
+## dop status
+
+While the scheduler runs it keeps `<runs-dir>/scheduler.json` current.
+A wave run keeps it the same way, with `wave` naming the wave run and `units` its unit runs, so `dop status`, `dop tail` and `dop close` see the wave as they see the scheduler.
+The wave writes it at each journal event of the wave run and its unit runs and every ten seconds, so the accounts show their running sessions and their current quota.
+The quota probes of the ten-second write run off the scheduler's event loop, and an adapter's cache decides when a probe starts.
+`dop status` shows a compact header (status, progress bar, unit counts, total cost and tokens, and any parked alerts with reset countdowns), a compact table of active lanes (lane, run id, unit, flow breadcrumb, last decoded session line when enabled, runner and account, run and step elapsed time, agent session activity or quiet duration, cost and token breakdown), accounts with utilization bars against their stop thresholds and, in the state column, the time left until each quota window resets with its local clock time (for a blocked account, until it frees up), waiting tasks, recent journal events and unfinished runs.
+It redraws every two seconds on a terminal and prints once otherwise.
+On a terminal, a footer lists the active toggles and scroll controls: arrows, PgUp/PgDn, Home/End or `j`/`k` scroll a tall frame, `d` toggles completed wave units, `u` toggles unfinished runs outside the scheduler, `t` toggles the last decoded session line per lane, `e` toggles recent events, `s` requests a soft stop as [`dop stop`](#dop-stop) does and pressed again undoes it, and `q` or Ctrl-C leaves the view and prints the last frame once.
+A window whose reset time is unknown or has passed shows none.
+It also shows a node that waits for an account's reset ([scheduler.md](scheduler.md)), and every run parked on quota or through an `exec` module's `park_on_exit` with its reason.
+The header counts done units with the failed and the parked ones apart.
+`dop status` also shows the running wave, or else the wave of the latest run (that run, or the wave run that started it): the wave run, whether it runs, and a chain of the wave's pools and its own steps in journal order, such as `build-lanes ✓ 11/13 → verify-after-lanes● 12m`.
+A pool shows its landed units over all its units, a step the marks of the lane breadcrumb (`✓` done, `✗` failed, `⏸` waiting, `●` running) and, from the second attempt, its attempt number, so a repair call such as `wave-repair#1` appears in the chain.
+The chain lists the steps that ran or run, not the steps still to come, and a long chain is trimmed at its start.
+While a wave step outside a pool runs or waits, `Active Lanes` has a `wave` row for it, also when no unit runs: the step, its module, the runner, model and account of an agent step, the run and step age, active or quiet, the waiting reason, the last log line (toggle `t`), and at most the latest configuration change of a resume, on one line.
+The header's cost and token totals and `Recent events` include the wave run's own steps.
+Each pool of the wave then has a table of its units in start order, with the order, the unit run, the unit's status and its lane, and, once a unit run split its tasks into packages, a `Packages` column (`T-1 + T-2, T-3`: the tasks of a package joined by `+`), and a line `waiting by start order` that lists the units whose unit run has not started.
+A unit's status is `waiting` (not started, or its unit run waits for its account's reset), `running`, `interrupted` (held beyond the wait) or the end of its unit run: `ok`, `failed`, `parked`, `closed` or `not_started`.
+A pool the flow runs more than once shows its latest run.
+Without a running scheduler, `dop status` shows the latest run, with status `parked` and the park's kind and reason when a node parked its task, or status `interrupted` and the parked reason when a node parked the run (on quota or through `park_on_exit`).
+When unfinished runs exist (runs without `run_completed`), `dop status` lists them and whether each is interrupted (with its parked reason when one is journaled) or closed.
+`dop status` writes nothing.
+
+### dop status --json
+
+`dop status --json` prints one JSON object once and never redraws, also on a terminal.
+It is the contract for consoles; `scheduler.json` itself has none.
+Its keys:
+
+- `workflow`: the workflow's name;
+- `live`: `true` while a scheduler runs, `false` otherwise;
+- `started_at`, `updated_at`, `stopped_at`: UTC times, `null` when unknown;
+- `stop_reason`: why it stopped, `null` while it runs;
+- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started) and `error`;
+- `waiting`: the tasks that wait to start, each with `id`, `title` and `reason`;
+- `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, utilization and reset time of each window, `blocked`, `reason`, …); `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown.
+
+While a scheduler runs, `units` are its units with its unit status (`running`, `ok`, `failed`, `parked`, `interrupted`).
+A wave's unit also reads `waiting` while its pool waits for its account's reset, and `interrupted` while the pool holds it beyond the wait.
+Without a live scheduler the object describes the latest run with `live: false`: one unit, the run's task, with the run's status (`completed`, `failed`, `parked`, `interrupted`, `running`, `closed`), `stopped_at` its end, `stop_reason` its close reason, task park or waiting reason, and empty `waiting` and `accounts`.
+For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
+With no runs it prints the same keys with `null` values and empty lists, and exits 0.
+
+[examples/pult.toml](https://github.com/dop-hq/flow/blob/main/examples/pult.toml) is a manifest for pult, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
+Its `[context]` header reads `dop status --json --context` for pipeline stages, scheduler counts, optional burst profile and spend, and host load.
+`dop init` writes this manifest to `.dopflow/pult.toml` of a project ([policy.md](policy.md#dop-init)); start `pult --manifest .dopflow/pult.toml`.
+Its `cwd = ".."` is relative to the manifest and names the project root, where the commands run and find the runs directory.
+
+## Actor
+
+With `journal.actor: true` in the workflow ([workflow.md](workflow.md)), the events of an operator action carry `actor`, an object with `name` and `email`: `user.name` and `user.email` of git config in the repo the run works on.
+The operator actions are the start of a run and its resume (`run_started`, also when a parked task is run again after its answer), accepting configuration changes on resume (`resume_changes_accepted`), and `dop close` (`run_closed`).
+`dop close` reads git config in the working directory, and records the actor only for a run whose `run_started` carries one.
+With the setting off no event carries `actor`.
+A session is never an actor.
+A run with the setting on whose git config lacks `user.name` or `user.email` stops before its first node, and `dop close` of such a run closes nothing; both name the missing key.
+
+## Configuration changes on resume
+
+A resume compares the configuration at this start with the interrupted run's first `run_started` and its journaled `node_started` events:
+
+- `workflow`: the parsed workflow file's sha256;
+- `policy`: the parsed policy file's sha256;
+- `dopflow_version` and `dopflow_commit`: the running dopflow version and checkout commit;
+- `node:<key>`: each journaled node's `fingerprint` compared against the current module definition and prompt file, and any journaled node key the current workflow no longer has.
+
+`resume.on_change` in `workflow.yaml` decides what a difference does ([workflow.md](workflow.md#top-level-keys)).
+With `warn` (the default), the resume journals one `resume_config_changed` event (`run_id`, `changes` of `{item, old, new}`), shows each change in the resume plan (`dop plan`, `dop run`, `dop resume`), warns on stderr and goes on.
+`dop status` sums the event up in one line, such as `resumed with changes: workflow, policy, dopflow 58049a4 → 7680956, 21 steps in 4 tasks (1 removed)`; `dop report`, `dop run --log` and `dop audit` print every change.
+With `stop`, the resume stops before its first node without writing to the journal, names every unaccepted change and names the `--accept-changes` command that accepts them.
+Running `dop resume --accept-changes` or `dop run --only <task> --accept-changes` journals `resume_config_changed` and `resume_changes_accepted` (`run_id`, `changes`, and `actor` when `journal.actor` is on) and goes on.
+A later resume under the same already-accepted changes goes on without asking again; any further change stops again.
+
+## dop stop
+
+`dop stop` ends the running wave or scheduler, attached or detached, in one of two ways:
+
+| Way | Command | Attached run | Running units | Waiting units |
+|---|---|---|---|---|
+| soft | `dop stop` | first Ctrl-C | finish and land | do not start and keep their board status |
+| at once | `dop stop --now` | second Ctrl-C | their sessions are cancelled; the run ends interrupted and `dop resume` continues it | start after `dop resume` |
+
+```mermaid
+stateDiagram-v2
+    running --> stopping: dop stop, first Ctrl-C, s in dop status
+    stopping --> running: dop stop --undo, s in dop status
+    stopping --> ended: running units landed, the wave landed
+    running --> interrupted: dop stop --now, SIGTERM
+    stopping --> interrupted: dop stop --now, second Ctrl-C
+    interrupted --> running: dop resume
+```
+
+- After a soft stop a wave runs the steps after its pool and lands, as any wave does.
+  Its waiting units end `not_started`, so `<pool id>.not_landed` names them.
+  A pool over a declared output, such as the fix tasks of the wave's review, still runs: its work belongs to finishing the wave.
+- A unit run that waits for an account's reset counts as running, so a soft stop waits for it too.
+- `dop stop --undo` takes a soft stop back while units still run; with none to undo it exits with code 1.
+- A soft stop appends `stop_requested`, and `--undo` appends `stop_undone`, to `<runs-dir>/stops.jsonl`, each with the `pid` and `started_at` of the running process, so it never reaches a later run.
+  The wave journals `pool_stopping` (`node_id`, `stopping`), and `scheduler.json` shows `stopping`.
+- `dop stop` refuses with exit code 1 when nothing runs, and when the running process is older than the command; `--now` works there too.
+- `--now` signals the recorded process only: a pid that belongs to another process since a crash exits with code 1.
+- SIGTERM and a closed terminal cancel at once, and so does the first Ctrl-C of `dop run --only` on a workflow without a pool.
+
+Runners and `exec` commands run in a session of their own, so a Ctrl-C reaches dopflow only.
+When dopflow cancels one, it ends its child processes too.
+An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-C as well.
+
+## dop close
+
+`dop close <run-id>` marks an unfinished run closed by appending a `run_closed` event to its journal, with an optional `--reason`.
+`dop run` and `dop resume` skip closed runs, and `dop run --run-id <run-id>` refuses to continue one.
+Its lane, keep refs and journal stay in place.
+Closing an already-closed run does nothing; closing a completed, parked or currently running run, or a failed run that is no wave run, exits with code 1.
+
+Closing a failed wave run is the one case where `dop close` takes a run that ended: a failed wave run stays open to `dop resume` until it lands or you close it ([Wave resume](#wave-resume)).
+
+A wave run ends interrupted when a signal stops it, or when it parks on an account limit: a wave step parks on one, or a pool holds a unit run whose account resets beyond `policy.wait_for_reset_up_to_min` and no other unit run runs ([scheduler.md](scheduler.md#waves)).
+A parked wave run journals no `run_completed` and applies no task transition; its held unit runs stay interrupted at their waiting node with their sessions, as any parked run does.
+A wave that another process still runs, as `scheduler.json` names it, counts as running, not interrupted, and `dop run` refuses with the scheduler's pid instead.
+Closing a wave run closes its open unit runs as well, with the reason that names the wave run, and `dop close` prints each of them.
+Their tasks keep the board status their `start` transition gave them (`in_progress` by default), so the intake takes them into a later wave only once you set them back to a status it takes.
+
+## Harness-switch mode
+
+`--on-harness-switch` (`park`, `takeover`, `restart`) applies whenever a node's account is out of quota beyond `policy.wait_for_reset_up_to_min`: after a session that ended on an account limit, and before a resumed node's session starts because its sticky account is blocked that long.
+`park` ends the run interrupted.
+`takeover` and `restart` start the node on another free account of its route, with a fresh session, and journal `switch_mode` and `takeover_from` on `node_started`; `restart` resets the workspace first.
+The run parks instead when no other account frees within the wait ([scheduler.md](scheduler.md#accounts-quotas-and-limits)).
+
+## Wave resume
+
+A wave run resumes from its journal, in the same run directory and on the same wave lane.
+`dop run` and `dop resume` continue the interrupted wave run of the runs directory before they start a new wave.
+`dop resume` also continues a failed wave run of the workflow, once you repaired its wave lane, and starts no new wave; with nothing to continue it prints that and exits 0.
+`dop run` starts no new wave while a failed wave run is neither landed nor closed: it names the run and offers `dop resume` and `dop close <run-id>`.
+`dop run --only` starts a new wave, so it refuses while a wave run waits to be continued.
+A wave run of another workflow, interrupted or failed, is not continued: it blocks `dop run` and `dop resume` until you close it.
+
+A resume appends a `run_started` with `resumed: true` and the wave's units to the wave journal.
+The wave's steps replay from the journal as any run's do: a step that ended returns its journaled outputs and runs nothing, and an interrupted one continues with its session.
+A failed wave run also runs again the node whose failure ended it, continuing its session, where any other failed node replays as failed.
+
+```mermaid
+flowchart TB
+    S["pool_started: units fixed"] --> E{"unit has a unit_run_ended?"}
+    E -->|yes| K["skipped, result from the wave journal"]
+    E -->|no| R{"its unit run's own journal"}
+    R -->|"completed, failed, parked"| K2["skipped, result from that journal"]
+    R -->|closed| C["not landed, task gets failure"]
+    R -->|interrupted| I["continues with its sessions"]
+    R -->|"no unit run started"| N["starts, the start rule applies"]
+```
+
+A pool step that had started reads its units and any operator changes (`pool_started`, `pool_unit_added`, `pool_unit_dropped`, `pool_unit_moved`) from the wave journal and never evaluates `items:` again, so the wave stays reproducible from its journal; an intake that admits more tasks now changes nothing.
+A pool that had not started evaluates `items:` when the walk reaches it, as a new wave's pool does: it reads each task from the board again and applies the intake.
+A pool that ended (`pool_ended`) replays its `<pool id>.landed` and `<pool id>.not_landed` and starts no unit run.
+Per unit of a pool that had started:
+
+- A unit with a `unit_run_ended` in the wave journal is skipped with that result.
+- A unit run that ended without it, because the wave stopped first, is read from its own journal: `completed` lands on the wave lane, `failed` and `parked` (its task parked) do not.
+- A unit run you closed with `dop close <unit run id>` counts as not landed, its unit ends with status `closed`, and its task gets the `failure` transition.
+- An interrupted unit run continues with its sessions (P6), as `dop resume` continues any interrupted run, and counts in the pool's `concurrency`; its unit starts before the units that had not started.
+  It keeps the packages its journal recorded (`unit_planned`), whatever the board says now, and runs no split again; a unit run that began its passes before it had a plan runs one package per task ([workflow.md](workflow.md#packages)).
+- A unit that had not started starts under the start rule, and a unit whose dependency did not land does not start.
+
+A wave that you resume and that lands applies `landed` to the tasks of its landed units then, also to those a failed wave gave `failure`.
+A wave that fails again applies `failure` as before.
+
+## dop move
+
+`dop move <task>` lifts the path rule for one waiting unit, in scheduler mode or in a running pool: the next free lane starts it once its dependencies are met, beside running units whose paths it overlaps, so its landing may conflict and run the resolve flow.
+It names the running units (board `in_progress` and a live scheduler's or wave's lanes) and the path pairs the unit overlaps, and appends a `unit_moved` event with them and the task's status to `<runs-dir>/moves.jsonl`.
+`--dry-run` names the overlaps and records nothing.
+A running scheduler or pool picks the move up within two seconds; a moved unit takes the next free lane before units that were not moved.
+A move applies once: any run of the task that starts (a scheduler's lane, a pool's unit run or `dop run --only`) appends `move_used` with its run id, which ends the move.
+The move also holds only while the board shows the task in the status it was moved in; once the task is finished by hand, blocked or started elsewhere, the move no longer applies and the next scheduler or pool appends `move_used` with the reason, so reopening the task does not revive it.
+`dop plan` applies moves to its start order, and `dop status` marks a waiting moved unit `(moved)`.
+A task the intake skips, a task that runs already and a task the board does not list exit with code 1.
+
+## dop reset
+
+`dop reset <task>` starts a task's edge round counts from 1 again on its next run, for example after the task text changed.
+It appends a `rounds_reset` event (with an optional `--reason`) to `<runs-dir>/resets.jsonl`.
+The next `dop run` of `<task>` consumes the reset by appending `reset_used` to `<runs-dir>/resets.jsonl`, journals `rounds_reset` in its own `events.jsonl` and starts every edge's round count from 1 instead of carrying over the earlier run's counts.
+A package of several tasks holds its round counts under its lead task, and a reset of any of its tasks starts them again; the run journals `rounds_reset` for the lead and spends the resets of the other tasks too.
+
+## dop wave
+
+A running pool changes through [`intake: live`](workflow.md#live-intake) and through `dop wave`, which writes commands to `<runs-dir>/<wave-run-id>/wave_commands.jsonl` for the running pool to poll and apply.
+The pool reads the board again for `add` and `refresh`, so a task you changed on the board during the wave counts as it is now.
+Every command refuses with exit code 1 when no wave runs, before a pool starts, or after the pool has ended.
+
+- `dop wave add <task>` adds the unit holding `<task>` to the running pool; the intake must admit `<task>`, and `--workflow` defaults to the running wave's workflow file.
+  The pool re-checks the intake and journals `pool_unit_added` (`node_id`, `unit`, `unit_tasks`, and `source` as `add`, `refresh` or `intake`) in the wave journal.
+- `dop wave refresh` loads once, now, what [`intake: live`](workflow.md#live-intake) loads by itself, also into a pool with `intake: fixed`, and journals `pool_unit_added` for each unit.
+  It takes in units the pool does not hold, new tasks of landed units, and units that ended without landing (parked, not started, failed).
+  An ended unit stays ended when the intake does not admit the task it stopped at, or when it depends on a task that stays ended.
+  It exits with code 1 when there is nothing to take in, and when the scheduler process is older than the command.
+- `dop wave drop <task>` removes a waiting unit from the running pool (matching `<task>` as a unit id or a task of the unit) and journals `pool_unit_dropped` (`node_id`, `unit`).
+  The unit stays out of this pool until `dop wave add` names it.
+  For a unit that already started, it refuses with exit code 1 and names the unit run.
+- `dop wave move <task> --up|--down` moves a waiting unit one place earlier (`--up`) or later (`--down`) in the running pool's start order and journals `pool_unit_moved` (`node_id`, `unit`, `direction`, `order`).
+  Dependencies and `conflict_rule: hard-paths` still apply; to lift the path rule for a waiting unit, use `dop move <task>`.
+  Passing neither or both of `--up` and `--down`, or naming a unit that already started or ended, exits with code 1.
+
+`dop status` reflects added, dropped and moved units from the wave journal, and `dop resume` replays them so a resumed pool keeps the same units and start order.
+
+## dop tail
+
+`dop tail [run-id]` follows a run.
+Without a run id it follows the one open run, a run without `run_completed` or `run_closed`.
+While a scheduler runs, only that scheduler's runs count, as named in `<runs-dir>/scheduler.json`.
+With two or more open runs it follows none, lists each (run id, task, current node) and exits with code 2, so you pass a run id.
+With none open it takes the run that started last.
+A wave run counts as one open run with its unit runs: `dop tail` follows the wave, not each unit run; when the latest run is a unit run, it takes its wave run.
+
+It prints one line per journal event, as `dop run --log` prints it, and one line per step of each agent node's session (tool call, first line of assistant text).
+The lines are interleaved as they arrive and cut to the terminal width on a terminal.
+A node's session log is read through the `decode_log_line` of the harness the node ran on, the optional `LogDecoder` capability of a `RunnerAdapter`; claude has one.
+For a harness without it, `dop tail` shows raw lines.
+Only a node that ran on a harness has a session; an exec node's log is not followed.
+
+It exits after `run_completed` or `run_closed`; for a run that already completed or closed, it exits at once after printing it whole.
+A run without `run_completed` or `run_closed` is followed until Ctrl-C, so a `dop resume` of it shows.
+After two minutes without a new line, stderr says the run may be interrupted.
+A session started again into the same log (a failed resume) prints only its new lines.
+
+`dop tail` on a wave run follows the wave's events and the events and session lines of its unit runs, from each unit run's start, in arrival order.
+A line of a unit run starts with `[<unit>]`; the wave's own lines have no such prefix.
+It exits with the wave run's `run_completed` or `run_closed`, after the lines the unit runs wrote before.
+
+## dop session
+
+`dop session` reads back what each agent node of a wave or run was given and what its session did with it.
+It reads the run directory and writes nothing.
+
+| Command | Prints |
+|---|---|
+| `dop session list [run-id]` | one row per session start: its reference, runner, context, result and time |
+| `dop session prompt <session>` | the prompt dopflow handed to the session |
+| `dop session diff <session>` | what changed in the prompt since the node's previous session in the same run, such as the findings of a review |
+| `dop session log <session>` | what the session did: assistant text, tool calls and their output |
+
+`<session>` is the [attempt reference](#attempt-references) `dop session list` prints, such as `20261209-1429-9fda/TASK-0033/implement#2`.
+A later start of the same attempt (a resume, or the start after an account-limit wait) adds its number: `implement#2.2`.
+When two flows of the run have a step of the same name, the reference names the flow too: `land/review#1`.
+
+`dop session list` goes back over the last five waves and runs of their own (`--last <n>`), the newest first; a run id lists that run, and a wave's id the wave with its unit runs.
+An `exec` node has no session and no row.
+`--json` prints `{sessions: [...]}` with `ref`, `wave`, `run_id`, `task`, `node`, `attempt`, `start`, `runner`, `harness`, `account`, `effort`, `context`, `result`, `error`, `duration`, `duration_ms`, `tokens`, `cost_usd`, `cost_usd_estimated`, `started_at`, `prompt`, `prompt_path`, `log_path` and `previous` (the reference `dop session diff` compares with).
+
+`context` says what the session knew besides its prompt:
+
+- `fresh`: a new session, so the prompt is all dopflow gave it;
+- `resumed`: the runner went on with a session the node had before, whose earlier turns the prompt does not repeat;
+- `takeover` and `restart`: a new session after a [harness switch](#harness-switch-mode).
+
+`result` is one of:
+
+- `ok`, or `clean` and `<n> findings` for a node with a findings output;
+- `failed`, with the reason in `error`;
+- `limit`: the session ended on an account limit;
+- `running`: the live scheduler runs it;
+- `interrupted`: the session ended without a result;
+- `open`: the session has no result and no scheduler runs, so it was interrupted or belongs to a `dop run --only` that still runs.
+
+The prompt is dopflow's part alone: what the harness adds by itself, such as its system prompt, `CLAUDE.md`, skills and hooks, is not in it.
+`dop session prompt` prints it as Markdown that keeps every line break and indents a line of JSON over several lines; `--raw` prints the file unchanged.
+A prompt that is no longer in the run directory lists as `prompt: gone`, and printing it exits with code 1.
+
+`dop session log` reads the log through the `read_log` of the harness the node ran on, the optional `LogReader` capability of a `RunnerAdapter`; claude and agy have one, and the log of a harness without it prints as raw lines.
+Each step prints as a Markdown block of its own, and a long tool output shows its first 6 and last 12 lines unless `--full` is given.
+Starts of one attempt that wrote to the same log print together.
+The command prints what the log holds now; `dop tail` follows a running session.
+
+## dop report
+
+`dop report [run-id …]` (default: the latest run) summarizes runs from their journals: outcome, cost, tokens, time, review rounds, loop state per node, checked criteria and commit.
+Every cost comes from the journal: a session's cost is the sum of the per-attempt costs its node events recorded from the adapter's `SessionResult.cost_usd`.
+An `exec` node whose command wrote `{"cost_usd": <number>}` to `$DOP_EXEC_META_FILE` records that measured cost on its node event, and the report adds it to the node and run totals while leaving ordinary local `exec` nodes at zero rather than `unknown`.
+The report reads no session log, so it depends on no runner's log format ([ADR-0001](../adr/0001-architecture.md) P5) and a harness reports its cost through its adapter alone.
+A session whose runner reports no dollar cost (agy), or whose account sets `billing: subscription`, carries its dollar figure as `cost_usd_estimated` on its node events and never in `cost_usd` ([policy.md](policy.md#billing-and-prices)).
+While an agent attempt is still running, `dop status` and `read_run` read its live tokens and token split through the harness's `SessionStatsReader` (cached by file size and modification time) and compute a live cost estimate from the journaled policy's `prices`.
+Once the session ends, the journaled values — for Claude, the final tokens and dollar figure from its `result` event — replace the live reading.
+The report, `dop status` and `dop run --log` show an estimate as `~$0.0400 est.` and keep the estimated total (`cost_usd_estimated`, per task `cost_usd.estimated` and `cost_usd.estimated_total`) apart from the measured total.
+A session cut off before any attempt of it ended (no result, so no cost reported) shows as `unknown`, like a session whose runner reports no dollar cost and whose model has no price; one cut off in a later attempt shows the cost of its ended attempts.
+A session log would not know more: the cut-off attempt wrote no result event there either.
+A run recorded before 2026-12-09 13:14 UTC journaled the cumulative cost of a resumed session in each attempt, so the report counts such a session's earlier attempts again.
+The outcome is `completed`, `failed`, `parked` or `interrupted`; a parked task carries its park (`kind`, `reason`), and the total row counts failed and parked runs apart.
+A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
+Each task's `attempts`, `review_rounds`, `loop_decisions` and `agents` carry `run_id` beside the attempt, and the plain-text report names `(run <run-id>)` beside each attempt and review round.
+Each attempt in `duration_ms.attempts` carries `head`, `dirty`, `cmd` and `exit_code` when journaled, and the plain-text report prints `head <sha12> (clean|dirty)` and, for `exec` attempts, `exit <code>` and `cmd <command>` on the attempt's line.
+Each task's `commit` carries `size`, the `commit_size` its commit node journaled (`files`, `added`, `deleted`), or `null` when the journal holds none; the plain-text report appends `· <files> files +<added> -<deleted>` to the commit line.
+Each task's `records` maps every output the run's `recorded_outputs` names to the task's latest delivered value, `null` when the task never delivered it.
+Each task's `experiments` maps each experiment the task runs in to its arm: the arm the policy assigned (`experiment` and `arm` of its `node_started`) and the latest value of each declared `experiment.<name>` output ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
+The plain-text report prints `experiments:` and `records:` lines under the commit when a task has any.
+Each task's `reviews` lists, per node and findings key, what became of the node's findings ([workflow.md](workflow.md#finding-ids-and-verdicts)):
+
+- `node`, `key` and `rounds`, the number of rounds the node delivered the key in;
+- `findings`, the distinct findings: findings of different rounds with the same `id` count once, a finding without `id` (a journal from before ids) on its own;
+- `by_severity`, the distinct findings by their latest severity;
+- `fixed` and `rejected`, the distinct findings whose latest verdict says so, and `came_back`, the fixed ones a later round delivered again;
+- `unanswered`, the distinct findings no verdict answers, and `left_open`, the findings of the node's last round;
+- `cost_usd`, the node's measured cost, `cost_usd_estimated`, its estimate, each `null` when it has none, and `cost_unknown`, whether a session of it has an unknown cost.
+
+Each task's `verdicts` maps each finding id to its latest verdict, `{id, verdict, reason, node}`, with `node` the node that gave it.
+The plain-text report prints the `reviews` under `findings per review node`, one line per node, such as `build/review review.findings: 5 distinct (high=1 medium=2 low=2) · fixed 3 (1 came back) · rejected 1 · unanswered 1 · left open 0 · $0.4000`.
+A journal written before these fields existed reports `records` and `experiments` empty, unless it holds `experiment.<name>` outputs, and `commit.size` as `null`; its findings carry no `id`, so each counts as its own finding and none has a verdict.
+Each task's `agents` lists every agent node once per range of consecutive attempts that ran with the same harness, model, effort and account, from `node_started`: `{run_id, node, attempts: [first, last], harness, model, effort, account}`.
+With a feedback file ([dop feedback](#dop-feedback)), `--feedback <path>` naming it as `dop feedback` does, each task carries `feedback`, its current verdicts that name the run or no run, and the plain-text report lists them under `feedback:`.
+A run's report then carries `feedback`, the aggregates over its tasks, a wave run's `sum` the aggregates over the wave and its unit runs, and the total row of several runs the aggregates over all of them; the plain-text report prints them on a `Feedback` line.
+A task that ran in several of the runs counts once, with the cost of all its runs:
+
+- `tasks`, `judged` (a current verdict names the task and one of its runs, or no run), `unjudged`, `defect_tasks` (a current verdict is `defect` or `reverted`) and `clean_tasks` (every current verdict is `ok`); a task without verdict is unjudged, never clean.
+- `escaped_defect_rate`: `defect_tasks` over `judged`, `null` without a judged task.
+- `human_rework_minutes`: the sum of the known `human_minutes` of the verdicts other than `ok`, `null` when none is known, beside `human_minutes_unknown`, how many are unknown.
+- `rework_cost_usd` and `rework_cost_usd_estimated`: the sums of the known rework costs, each `null` when none is known, beside `rework_cost_unknown`, the verdicts with neither.
+- `true_cost_per_clean_task`: the run cost of every judged task plus its rework, over `clean_tasks`, as `cost_usd` (measured) and `cost_usd_estimated` beside `cost_unknown_nodes` and `rework_cost_unknown`; each cost is `null` when no node and no rework had such a value, and the whole is `null` without a clean task.
+
+Without the file the report holds no `feedback` at all.
+A wave run's report lists the wave's own steps, journaled under the wave's run id, as an entry with `wave: true` (`Wave steps <run-id>` in plain text): its cost, time and review rounds count, but it is no task.
+The task counts of a wave's `sum`, of the total row and of the feedback aggregates hold unit tasks only; a task that both the wave's journal and one of its unit runs name counts in the unit run.
+The run summary comment on the board ([tasks.md](tasks.md#comments)) is built from this report.
+Its `agents:` section has one line per such range, such as `- build/implement attempts 1-2 (run 20261211-1355-ed2d): claude/sonnet-medium via claude-sub` (harness/model, `-<effort>` when set, ` via <account>` when the policy routed the attempt), or reads `agents: none`.
+Each step comment names the same route in its header line: `dopflow run <run-id> · implement attempt 2 · claude/sonnet-medium via claude-sub · step comment:`.
+It writes nothing.
+
+With one run id, `--json` prints that run's report as a flat object `{run_id, workflow, outcome, …, tasks}`.
+Several run ids, or `--since <run-id>`, print one block per run and a total row, and `--json` prints `{runs: [<flat report>, …], total}`, also when `--since` matches one run.
+`--since` takes every run that started at or after it, in the order runs are listed ([Run ids](#run-ids)).
+An id whose run directory is absent names only its minute, so the suffix may be left out (`--since 20261209-1429`).
+A run id given twice counts once.
+
+A unit run that split its tasks reports `packages` (the lists of task IDs in pass order) and `left_out` (each `task`, `reason`, `kind`), and the plain-text report prints a `Packages:` line.
+Each task of a package of several tasks carries `package: {lead, tasks}`.
+The package's nodes, cost, attempts and review rounds belong to its lead; the other tasks of the package report the same `commit`, `outcome`, `error` and `park`, their own `last_transition`, and in `criteria_checked` the criteria their own `review.criteria` items met.
+A wave run's report adds `unit_runs`, the flat report of each unit run it started, and `sum`, the totals of the wave run and its unit runs (`runs`, `tasks`, `cost_usd`, `cost_usd_estimated`, `cost_unknown_nodes`, `duration_ms`, `review_rounds`, `open_findings`, `tokens`).
+The text report prints a `Wave sum` line, then each unit run's block indented under the wave run.
+With several run ids or `--since`, a unit run listed with its wave run is reported under it and not again, and the total row counts the wave run and its unit runs once each.
+
+## dop audit
+
+`dop audit <rev>` shows the run that made a commit: that run's `dop report` block narrowed to the commit's task, then the task's journal events as `dop run --log` prints them, including every configuration change event (`workflow_changed`, `policy_changed`, `resume_config_changed`) and acceptance (`resume_changes_accepted`) of the run.
+Both the report block and the journal lines show each attempt's starting `head` and uncommitted-changes flag (`clean` or `dirty`) and, for `exec` attempts, the rendered `cmd` and `exit_code`.
+Under each `run_started` line that carries a task, a `meta of <task id>:` line shows that task's `meta` as JSON.
+`<rev>` is a sha or any git revision (`HEAD`, a branch); `--repo` names the repo it is in.
+It writes nothing.
+A commit of a unit run also names the wave run it belongs to: the head line reads `unit run of wave run <id>`, and `--json` holds it as `wave_run` (`null` for any other run).
+
+The task and the run come from the commit's `Dopflow:` trailer, one line `Dopflow: <task id> | <run id> | <anything>`.
+`dop audit` reads the first two fields and ignores the rest; an empty first field means no task.
+The first field of a commit of a package of several tasks names them all, comma-separated, lead first (`Dopflow: T-1,T-2 | <run id>`, from `{{package.ids}}` or `$DOP_TASK_IDS`).
+The audit then narrows the report and the events to those tasks, and `--json` adds `tasks`, their list.
+A commit found through the journals, or whose trailer names a task of a package, resolves to the whole package.
+A workflow's commit module adds the trailer, for example with `git commit … --trailer "Dopflow: $task | $run"`; dopflow adds no trailer on its own.
+The trailer survives the rebase that landing does, so the landed commit names its run as well.
+A commit without a `Dopflow:` trailer is looked up in the journals: the oldest run with a node that moved the lane's HEAD (commit, rebase) or the base HEAD (merge) to it.
+
+Run journals stay on the machine that ran them.
+A commit whose run is not under `--runs-dir`, or that no run made, exits with code 1 and says which.
+`--json` prints `{commit, run_id, task, found_by, report, events}`, with `found_by` `trailer` or `journal`.
+With a feedback file ([dop feedback](#dop-feedback)), the report block shows the task's current human verdicts; `--feedback` names the file as for `dop report`.
+
+`dop audit` also accepts an [attempt reference](#attempt-references) in place of a git revision: `<run>/<task>/<node>#<attempt>`, or `<run>/<node>#<attempt>` for a task-less run.
+Any argument that does not match that form with a valid run id and numeric attempt is resolved as a git revision.
+This form prints the declared outputs that the finished node attempt delivered, read from its terminal journal event (`node_completed` or `node_failed`), including for a parked, failed or uncommitted run without a commit.
+It matches the last segment of `node_id` against `<node>` and reads only `--runs-dir`, not git or the worktree the run started from, so it answers after the worktree is removed as long as the runs directory is still present.
+In plain text it prints a header (`Attempt <ref> · <outcome>`, with `: <error>` when failed) followed by each declared output in full under `## <key>` (strings as they are, other values as JSON), or `(no declared outputs)` when none were delivered.
+With `--json`, it prints `{ref, run_id, task, node, attempt, outcome, error, outputs}`, where `outcome` is `completed` or `failed`, `error` is `null` when completed, and `task` is `null` for a task-less run.
+A run missing from `--runs-dir` or without a matching finished attempt exits with code 1.
+
+## dop feedback
+
+A run's journal ends with the run, but whether its work held shows later: a person finds a defect, reworks the change or reverts it.
+`dop feedback` records that verdict in a feedback file, apart from the run directory, which is gitignored and pruned.
+
+`dop feedback <run-id|task-id> --outcome <ok|defect|rework|reverted>` appends one line to the feedback file:
+
+- A run id names that run, and `--task <id>` its task when it ran several; on a wave run `--task` names the unit run of the wave that ran the task.
+- A task id names the latest run that ran it, a wave run's unit run included.
+- An unknown run, a task no run ran and an unknown finding exit with code 1 and write nothing.
+
+The feedback file is `--feedback <path>`, else `$DOP_FEEDBACK`, else `paths.feedback` of the policy ([policy.md](policy.md#paths); default `{repo}/docs/evaluations/feedback.jsonl`); a relative path counts from the current directory.
+A project may keep it in another repository than its code.
+The first write creates the file and its directory; nothing else does.
+
+Each line is one JSON object:
+
+- `v`: the format version, `1`; a line without `v` is version 1.
+- `ts`: when the verdict was given, an ISO time; a hand-written line may hold a bare date.
+- `run_id`, `task_id` and `wave`, the wave run the run belongs to (absent for any other run).
+- `outcome`: `ok`, `defect`, `rework` or `reverted`, and `cause` (`--cause`), a free tag such as `spec`, `wiring`, `agent`, `review`, `engine` or `operator`.
+- `defect` (`--defect`, required with `--outcome defect`): the defect's own short id, so a task can have several.
+- `found_by` (`--found-by`): who found it first, free text such as `machine walk` or a node.
+- `seen_by` (`--seen-by <finding id>` or `<run id>:<finding id>`, repeatable): the findings that had named it, each `{run_id, node, attempt, finding, severity, file, line, left_open}`, looked up in the run's journal; `left_open` is whether the node's last round still held the finding.
+- `should_have_seen` (`--should-have-seen`): the node that should have caught it, absent while not judged.
+- `human_minutes` (`--human-minutes`), `rework_cost_usd` (`--rework-cost`, measured), `rework_cost_usd_estimated` (`--rework-cost-estimated`) and `rework_tokens` (`--rework-tokens`).
+- `session`: what `--from-session` read, `{path, harness, duration_ms, tokens, cost_usd}`.
+- `fix_commits` (`--fix-commit`, repeatable), `follow_up_task` (`--follow-up-task`) and `note` (`--note`).
+- `actor`: the person, from git config, only when the run journaled an actor ([Actor](#actor)).
+
+A value not given is left out of the line and reads as `null`, never as `0`, and a measured cost stays apart from an estimated one.
+A reader keeps fields it does not know, so a hand-written line may carry more.
+`seen_by.finding` is the finding's id in its run ([workflow.md](workflow.md#finding-ids-and-verdicts)); a line written before finding ids names the finding by `file` and `line` alone.
+The file is append-only: a later line for the same `task_id` and `defect` (an `ok` line has none) is the current one, and the reports read only current lines.
+A line that is no JSON object or holds a field of the wrong type is named on stderr and left out.
+
+`--from-session <log>` reads the session log of the rework once, through the harness that wrote it (`--harness`, else the first installed harness that reads it), and fills `session`, and `rework_tokens` and `rework_cost_usd` unless given.
+The harness reads the log through its optional `SessionStatsReader` ([api.md](api.md)), so no report parses a runner's log ([ADR-0001](../adr/0001-architecture.md) P1).
+`claude` reads a `claude -p` stream-json log, whose result events carry the measured cost, and an interactive Claude Code transcript, which reports tokens and timestamps but no cost: from it `rework_cost_usd` stays absent.
+A log no harness reads exits with code 1.
+
+## dop compare
+
+`dop compare [<experiment>]` sets the arms of each experiment side by side across runs, or of the one experiment named, and names where runs lose time and money.
+It is plain code over the journals, the policy and the feedback file, costs no LLM call and writes nothing.
+
+The arms are the ones `dop report --json` lists under each task's `experiments`: the arms policy.yaml assigns and the ones a workflow picks itself through an `experiment.<name>` output ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
+One sample is one task, counted in the arm of the run that committed it, summing only the runs of that task that carried that arm.
+The committing run is chosen generically from the journal and report without workflow-specific node names: a run that landed the task (`base_head` on a completed node, `pass_ended` with `landed`, or `commit.landed_sha`) outranks a run that committed on its lane (`head` on a completed node not cleared by a later `work_discarded`, or `commit.sha`), which outranks a run that completed without a VCS commit (`pass_ended` or `outcome` `completed`).
+Among runs of the same tier, the latest wins; a task with no committing run takes the arm of its latest run that carried one.
+The task's outcome is that of its latest included run.
+A unit run listed with its wave run counts once, and a wave run's own steps are no sample.
+An experiment known to neither the policy nor the runs exits with code 1.
+
+The runs are those under `--runs-dir`, the ones that started after `--after <run-id>`, and of these the last `--last <n>`.
+`--runs-dir` can be given more than once, and a run found in two directories counts once, from the first that holds it, so the saved runs of earlier waves sit beside the current ones without unpacking them into one folder.
+`--policy` names the policy.yaml as for `dop run`; `--feedback` names the feedback file as for `dop report`.
+
+Per experiment, `--json` prints `source` (`policy` or `workflow`), `min_samples_per_arm` from the policy (`null` for an experiment only a workflow picks), `ready_to_decide`, `left_out` and `arms`.
+`ready_to_decide` is true when `min_samples_per_arm` is known and every arm has that many samples.
+`left_out` names the runs left out of the task samples for this experiment: `total`, `by_reason` (`other_arm` for a run in a different arm, `no_arm` for a run of the same task that carried no arm for the experiment), and `runs` (each `{run_id, task, arm, chosen_arm, reason}`).
+The plain-text output prints a `left out:` line under the experiment's arms when `total` is non-zero.
+Each arm holds:
+
+- `samples`, `tasks` and `outcomes`, the count of each outcome.
+- `cost_usd`: `measured`, `estimated` and `unknown`, the count of nodes whose cost no source gave; an unknown cost adds to neither sum, and a sum no node had a value for is `null`, never `0`.
+- `tokens` (`total`, `cached`, `cache_share`), `duration_ms` (`median` and `total` of the samples) and `review_rounds` (`mean` and `max` per sample).
+- `per`, with `--per <recorded output>`: the arm's cost divided by the sum of the output's latest values over the tasks that recorded one, a list or mapping counting by its length; the tasks without a value are left out of both, and a cost with nothing to divide by is `null`.
+- `findings`: `fixed` and `rejected`, the findings of the review nodes by the latest verdict the fixing node gave.
+- `feedback`, with a feedback file: `judged`, `defect_tasks`, the `outcomes` and `causes` of the current verdicts, and `escaped_defect_rate` over the judged samples (`null` without one).
+
+`hotspots` holds the nodes with the most attempts beyond the first (`retries`), the most failed attempts (`failures`) and the most quota waits (`quota_waits`), and the most frequent `causes` of the current verdicts other than `ok`.
+The plain-text output prints one line per arm and the hotspots below.
+
+### `dop compare --html <file>`
+
+`--html <file>` writes the comparison and the trends over waves as one self-contained page instead of printing them: its style and charts are inline, it loads nothing and runs no script, so it reads offline.
+The page shows each experiment with its arms side by side (samples, outcomes, measured and estimated cost apart, cost per `--per` record, time, review rounds, findings fixed and rejected and, with a feedback file, later defects), then one chart per measure with one point per wave run, ordered by start.
+A series is `all` and, for an experiment with two or more arms, one line per arm (`<experiment>:<arm>`).
+
+Every charted value is normalised: cost and time per task, cost per size (with `--per`), the share of attempts that failed a gate, review rounds per task, the share of judged tasks with a defect, and rework cost and human minutes per judged task (the last three with a feedback file).
+A value no source gave is a gap, never `0`: a dash in a table and a break in a line.
+A wave whose judged tasks are all `ok` has no rework, `0`; a `defect` verdict with no recorded minutes or rework leaves that wave's point a gap.
+
+Marks on the wave axis come from the expectation files of `--repo` (default the current directory; the directory is `paths.expectations` of the `--policy` file), as `dop expectations` reads them: at the first wave whose base commit holds the expectation's start commit, at the first one that holds the commit that last changed a status other than `open`, and at every wave named by a `Verdict <run-id>:` line.
+An expectation no wave holds yet is listed under the charts.
+
+## dop expectations
+
+An expectation states what one change to a workflow, its prompts or the tools its gates run should improve and how to tell, so the evaluation after a wave judges the change against its own promise.
+It is one markdown file per change in the directory `paths.expectations` sets ([policy.md](policy.md#paths); default `{checkout}/.dopflow/expectations/`), committed in the same commit as the change.
+`{checkout}` is the root of the checkout `dop` runs in, so each worktree reads its own branch's files.
+The file's start and last-change commits are read with git from the checkout the file lies in and never written by hand.
+
+```markdown
+---
+id: shorter-review-prompt
+touches:
+  - prompts/review.md
+  - dopflow-dev#build/review
+expects:
+  - metric: cost_total_usd
+    direction: down
+    baseline: 12.59
+questions:
+  - Did the review still find the defects the longer prompt found?
+review_after: 3
+status: open
+---
+The review prompt drops the restated task text, so a review costs fewer tokens.
+
+Verdict 20261219-1004-3f2a: cost_total_usd 11.9 (m), the review found as much as before (c)
+```
+
+The frontmatter holds:
+
+- `id`: the file's name without `.md`.
+- `touches`: what the change moves, as path globs of the repository (`*` stays in one directory, `**` crosses them, a trailing `/` covers everything below) and `<workflow name>#<node id>` for a workflow node such as `dopflow-dev#build/review`.
+- `expects`: one entry per measure, each with a `metric`, the `direction`, and optionally the `bound` and the `baseline` it starts from.
+  `up` and `down` mark a target: the change should move the metric that way, to the `bound` if one is given.
+  `hold` marks a guard rail: the change is not meant to move the metric, and the metric must stay at or below the `bound`, which `hold` requires.
+  `per` names a second metric to divide by, and `arm: <experiment>=<arm>` counts only the tasks of one experiment arm (journal metrics only).
+  A `metric` is a name, never a command line, from one of three sources:
+  - **journal**, read from the wave run and its unit runs: `node.<node>.<figure>` sums `hours`, `attempts`, `failed`, `red` (rounds that delivered a finding), `findings`, `findings.<severity>` or `cost_usd` over the nodes whose id matches the glob `<node>` (`unit/review`, `unit/*-gate*`); `tasks.count` counts the unit tasks, a task the wave ran again once, and `tasks.hours` and `tasks.cost_usd` sum over all their runs; `record.<output>` sums an output declared with `record: true` (a list by its length), the last value of each task.
+  - **collector**: a scalar of the evaluation collector's `summary` (`cost_total_usd`, `tokens_cache_share`, `findings_left_open_at_end`, `lane_bound_hits.push_commands` and the like).
+  - **plugin**: a name a plugin registers under the `dopflow.metrics` entry-point group, a callable `(repo, wave)` that returns a number, or None or raises when the wave's records cannot give it. `wave` carries `run_id`, `run_dir`, `runs_dir`, `base_commit`, `previous_base_commit`, `started_at` and `ended_at`.
+- `questions`: what only reading can answer, for the evaluation to answer with (m) and (c) tags (default none).
+- `review_after`: the number of evaluated waves after which the change is judged.
+- `status`: `open` (default), `kept`, `reverted`, `adjusted` or `rejected`.
+  `rejected` records a proposal that was not built and needs a `reason`; no other status takes one.
+
+The text below the frontmatter is the hypothesis in prose.
+The evaluation appends one `Verdict <wave run id>: <text>` line per evaluated wave; `dop expectations` counts them against `review_after`.
+When several changes of one wave move the same metric, the verdict says they cannot be told apart unless an A/B run separates them.
+
+`dop validate` also checks the expectation files of `--repo` (default `.`): a file that does not start with a frontmatter block, has an unknown or missing field, or names a metric that does not exist exits with code 1 and names the file and the field (`exp-001.md: expects[0].metric: unknown metric 'vibes'`).
+
+`dop expectations [<run-id>]` resolves a wave run, by default the latest, to what it has to answer for.
+The range runs from the previous wave run's base commit to this run's base commit; the first wave has no previous run and no range to compare.
+It prints:
+
+- `added`: the expectations whose start commit lies in the range.
+- `open`: every expectation with `status: open` that started by this wave's base commit, so one is listed in each wave until it is judged.
+  A file git does not know yet is listed apart under `uncommitted`, and one added after the base commit belongs to a later wave.
+- `changed_nodes`: the nodes whose fingerprint differs from the previous wave's, as `{node, change}` with `change` `changed`, `added` or `removed`; the fingerprints are those of the wave's own steps and of its unit runs.
+- `changed_paths`: the files that differ between the two base commits, without the expectations directory.
+- `unannounced`: the changed nodes and paths that no listed expectation touches.
+  It never fails the command.
+- `invalid`: the expectation files that do not validate, by file and field.
+
+Each listed expectation carries `id`, `file`, `status`, `start_commit`, `touches`, `expects`, `questions`, `review_after`, `verdicts` (the wave runs with a verdict line), `due` (the verdicts reach `review_after`) and `reason`.
+Each `expects` entry carries its measurement for the wave:
+
+- `value`: the number, or `null` when no source can give it, never 0.
+- `source`: `journal`, `collector` or `plugin` (`journal/plugin` when `per` reads another source).
+- `reason`: why the value is `null`.
+- `reached`: whether the value is on the right side of the `bound` (`up` at or above it, `down` and `hold` at or below it); `null` without a bound or a value.
+- `trend`: `better`, `same` or `worse` against the `baseline` in the expected direction, `same` within 1 % of it; `null` for `hold`, without a baseline or without a value.
+
+`--summary <file>` hands over the evaluation collector's JSON, the source of the collector's metric names; without it they read `null`.
+`--json` prints the whole result for a skill to read; `--runs-dir` (else `paths.runs` of the policy in effect, `--policy`) and `--repo` are as for the other commands that read run journals.
+Answering the questions and proposing keep, revert or adjust is the evaluation skill's work: dopflow measures and leaves the judgement to it.
+
+## dop skill-audit
+
+`dop skill-audit` sums the audit rows that skills keep, per skill and category, since the last check.
+It is not `dop audit <rev>`, which reads the run that made a commit.
+
+A skill run leaves one audit CSV in the audit directory (`paths.audit`) with the columns `date,skill,skill_version,model,category,task,ktokens,minutes,fixed_in`.
+An empty cost cell reads as 0, a field holds no comma, and `skill_version` and `model` are carried along.
+A check file in `paths.audit_checks` names every CSV it has read in its `Read:` line, and the next check skips those files.
+Rows of earlier checks with an empty `fixed_in` stay as open clusters when their skill and category hold three or more such rows, counting the new rows.
+`audit:` of the policy renames skills and exempts categories from the clusters ([policy.md](policy.md#audit)).
+
+- `--record <label>` writes `<date>-<label>.md` in `paths.audit_checks` with the numbers and a `## Answers` heading for the skill's judgement; an existing file is an error.
+- `--metric NAME=ARG` prints a figure a plugin registers under the `dopflow.metrics` entry-point group, called as `(repo, arg) -> number` with the text after `=`; an unregistered name is an error. `dop expectations` calls a figure with the wave instead ([dop expectations](#dop-expectations)).
+- `--json` prints `{files, rows, ktokens, minutes, sums, clusters, metrics, check_file}`.
+- `--policy` and `--repo` are as for the other commands.
+
+Without `--record` the command writes nothing.
+Judging the numbers is the skill's work.
+
+## dop findings
+
+`dop findings` collects residual review findings from run journals into one JSONL file and lets you list, view and triage them without touching running lanes.
+
+The findings file is the explicit path (`-o`/`--output` on `collect`, `-f`/`--file` on `mark`, or the positional path argument on `list` and `view`), else `$DOP_FINDINGS`, else `paths.findings` of the policy ([policy.md](policy.md#paths); default `{repo}/.dopflow/findings.jsonl`).
+Nothing creates the file until `dop findings collect` writes it.
+
+### `dop findings collect`
+
+`dop findings collect [run-ids...]` scans run journals under `--runs-dir` (default `paths.runs` of the policy) and merges residual findings into the triage JSONL file atomically (same-directory temp file, `fsync`, rename).
+Passing no run IDs scans every run under `--runs-dir`, so interrupted runs whose `events.jsonl` lines are already flushed are picked up automatically.
+A wave run ID expands to include the unit runs it started.
+
+- `--since <run-id|timestamp>`: scan only runs started at or after that run ID or ISO-8601 timestamp (cannot be combined with explicit run IDs).
+- `--severity <list>`: comma-separated severities to collect, or `all` (default `low`).
+- `--node <name>`: filter to specific review node names (repeatable; matches either the full node ID or its last segment).
+- `--dry-run`: print what would be added or merged without writing.
+- `--json`: print `{added, merged, existing, total, runs_scanned, output, dry_run, warnings}`.
+
+Residual detection follows the journal semantics:
+
+- Review nodes with an `on_findings` loop supply their residual set through `loop_ended.open_findings`, cleared whenever the node starts again on resume.
+- Non-loop review nodes and aborted runs that never reached `loop_ended` fall back to the node's latest `*.findings` output across completed and failed attempts, excluding findings answered with `verdict: "fixed"` in a later `*.verdicts` output.
+- Deduplication hashes the normalized `(file, line, body)` into `dedup_key` (`sha256:...`) and derives a stable short `id` (`f_...`).
+  Re-occurrences record their `(run_id, found_at)` sighting and update `last_seen` (`run_id`, `found_at`, `count`) without altering existing `triage` fields.
+- Each record preserves `actionable`, attaches any matching fixing-agent `verdict` (with its `node` and `log_path` from `node_started`), and starts with `triage.status` set to `new`.
+
+### `dop findings list`, `mark` and `view`
+
+- `dop findings list [path]` prints matching findings as a table or JSON (`--json`), with `--filter` (`open`, `all`, `new`, `skipped`, `task`, `rejected`; default `open`, which shows `new` and `skipped`), `--search`, `--severity`, `--node` and `--limit`.
+- `dop findings mark <id> --status <new|skipped|task|rejected>` updates one finding's triage state atomically (reloading and merging from disk first so concurrent `collect` writes are kept); `--status task` requires `--task <id>`, and `--reason` records an optional note.
+- `dop findings view [path]` opens an interactive curses table viewer with `--filter`, `--search`, `--dump` (static table) and `--limit`.
+  When `--dump` is set, stdin or stdout is not a TTY, or curses is unavailable, it prints a static table and exits.
+  Inside the viewer, `j`/`k` and arrows move, `h`/`l` scroll horizontally, `Enter` opens the detail view, `/` searches, `f` cycles filters, `s`/`t`/`r`/`n` save triage updates atomically (also in the detail view), `R` reloads from disk, `?` opens the keybinding help and `q` quits.
+

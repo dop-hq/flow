@@ -1,0 +1,1 @@
+[{"file": "src/d.py", "line": 7, "severity": "medium", "body": "Off by one; it \"breaks\" $HOME"}, {"file": "src/e.py", "line": 1, "severity": "low", "body": "Nit", "actionable": false}]

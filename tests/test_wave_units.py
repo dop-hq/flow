@@ -1,0 +1,351 @@
+"""A unit of several tasks (`units.by: parent` or `label`) runs in a wave: the pool's flow once per
+task, in dependency order, on one unit lane; `land_per` decides whether it lands once or per task,
+and a task whose pass fails or parks stops the unit."""
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_wave import Execs, FakeHarness, _data, _engine, _events, _tasks, _unit_runs, _wave
+
+from dopflow.engine import ExecResult, StepEngine, WaveRefused
+from dopflow.journal import (
+    BoardTransitionEvent,
+    PassEndedEvent,
+    PoolStartedEvent,
+    RunCompletedEvent,
+    RunStartedEvent,
+    UnitRunEndedEvent,
+)
+from dopflow.schema import WorkflowSpec
+
+pytestmark = pytest.mark.usefixtures("pool_order")
+
+
+def _unit_data(*, land_per: str | None = None, by: str = "parent") -> dict[str, Any]:
+    data = _data()
+    data["units"] = {"by": by, **({"label_prefix": "unit:"} if by == "label" else {})}
+    data["modules"]["impl"]["prompt"] = "Implement {{task.id}} of {{unit.id}}"
+    data["modules"]["commit"]["cmd"] = "commit {{task.id}} unit={{unit.id}} tasks={{unit.tasks}}"
+    data["modules"]["merge"]["cmd"] = "merge {{lane.branch}}"
+    pool: dict[str, Any] = {"id": "lanes", "type": "pool", "concurrency": 2, "items": "wave.units", "run": "unit"}
+    if land_per is not None:
+        pool["land_per"] = land_per
+    data["flows"]["build"] = [pool]
+    return data
+
+
+def _board(tmp_path: Path) -> Any:
+    # P-1 is listed after P-2, which depends on it: the pass order follows the dependency
+    return _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-2", "parent_id": "P", "dependencies": ["T-1"]},
+        {"id": "T-1", "parent_id": "P"},
+        {"id": "T-3", "parent_id": "P", "dependencies": ["T-2"]},
+        {"id": "S-1"},
+    )
+
+
+def _lane(tmp_path: Path, unit: str) -> Path:
+    return tmp_path / "lanes" / f"lane-{unit}"
+
+
+def _status(tasks: Any) -> dict[str, str]:
+    return {t.id: t.status for t in tasks.list_tasks()}
+
+
+def test_a_unit_of_several_tasks_runs_the_pool_flow_once_per_task_in_order_on_one_lane(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    harness, execs = FakeHarness(), Execs()
+    wf = WorkflowSpec.model_validate(_unit_data())
+    outcome = _wave(_engine(wf, tmp_path, tasks, harness, execs))
+
+    assert outcome.ok and outcome.landed, outcome.error
+    started = next(e for e in _events(outcome.events_path) if isinstance(e, RunStartedEvent))
+    assert started.wave_units == ["P", "S-1"]
+    assert started.wave_unit_tasks == {"P": ["T-1", "T-2", "T-3"]}
+    pool = next(e for e in _events(outcome.events_path) if isinstance(e, PoolStartedEvent))
+    assert pool.units == ["P", "S-1"] and pool.unit_tasks == {"P": ["T-1", "T-2", "T-3"]}
+    # one session per task, in dependency order, all on the unit lane
+    assert [t for t in harness.tasks() if t != "S-1"] == ["T-1", "T-2", "T-3"]
+    assert {r.cwd for r in harness.calls if r.env["DOP_TASK_ID"] != "S-1"} == {_lane(tmp_path, "P")}
+    # task.* is the pass's task, unit.* the whole unit
+    commits = [c for c, p in execs.calls if c.startswith("commit T-")]
+    assert commits == [f"commit T-{n} unit=P tasks='[\"T-1\", \"T-2\", \"T-3\"]'" for n in (1, 2, 3)]
+    assert ("commit S-1 unit=S-1 tasks='[\"S-1\"]'", _lane(tmp_path, "S-1")) in execs.calls
+    # one unit run for the unit, whose journal holds all three passes
+    runs = _unit_runs(outcome)
+    assert sorted(runs) == ["P", "S-1"]
+    unit_started = next(e for e in runs["P"].read_events() if isinstance(e, RunStartedEvent))
+    assert unit_started.only_task == "P" and unit_started.unit_tasks == ["T-1", "T-2", "T-3"]
+    assert runs["P"].reconstruct().passed_tasks == ["T-1", "T-2", "T-3"]
+    assert {u.unit_id: u.landed for u in outcome.units} == {"P": True, "S-1": True}
+    # the wave lands every task of the unit
+    assert _status(tasks) == {"T-1": "done", "T-2": "done", "T-3": "done", "S-1": "done"}
+
+
+def _lane_steps(execs: Execs, lane: Path) -> list[str]:
+    """The commits (with their task) and merges that ran on `lane`, in order."""
+    return [
+        " ".join(c.split(" ")[:2]) if c.startswith("commit") else "merge"
+        for c, p in execs.calls
+        if p == lane and c.startswith(("commit", "merge"))
+    ]
+
+
+def _merges_of(execs: Execs, lane: Path) -> list[str]:
+    return [c for c, p in execs.calls if c.startswith("merge") and p == lane]
+
+
+def test_land_per_unit_lands_the_unit_once_after_its_last_task(tmp_path: Path) -> None:
+    execs = Execs()
+    outcome = _wave(_engine(WorkflowSpec.model_validate(_unit_data()), tmp_path, _board(tmp_path), FakeHarness(), execs))
+    assert outcome.ok, outcome.error
+    lane = _lane(tmp_path, "P")
+    assert _lane_steps(execs, lane) == ["commit T-1", "commit T-2", "commit T-3", "merge"]
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert unit.landed and unit.landed_tasks == ["T-1", "T-2", "T-3"]
+
+
+def test_land_per_task_lands_the_unit_after_each_pass(tmp_path: Path) -> None:
+    execs = Execs()
+    wf = WorkflowSpec.model_validate(_unit_data(land_per="task"))
+    outcome = _wave(_engine(wf, tmp_path, _board(tmp_path), FakeHarness(), execs))
+    assert outcome.ok and outcome.landed, outcome.error
+    lane = _lane(tmp_path, "P")
+    assert _lane_steps(execs, lane) == ["commit T-1", "merge", "commit T-2", "merge", "commit T-3", "merge"]
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert unit.landed and unit.landed_tasks == ["T-1", "T-2", "T-3"]
+
+
+def test_a_failing_task_stops_its_unit_no_later_task_starts_and_nothing_lands(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    harness, execs = FakeHarness(fail={"T-2"}), Execs()
+    outcome = _wave(_engine(WorkflowSpec.model_validate(_unit_data()), tmp_path, tasks, harness, execs))
+
+    assert sorted(t for t in harness.tasks() if t != "S-1") == ["T-1", "T-2"]  # T-3 never started
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert not unit.landed and unit.status == "failed" and "impl of T-2 failed" in (unit.error or "")
+    assert _merges_of(execs, _lane(tmp_path, "P")) == []
+    assert _lane(tmp_path, "P").exists()  # the lane stays
+    journal = _unit_runs(outcome)["P"]
+    state = journal.reconstruct()
+    assert state.status == "failed" and state.passed_tasks == ["T-1"]
+    transitions = [(e.task_id, e.task_event) for e in journal.read_events() if isinstance(e, BoardTransitionEvent)]
+    assert transitions == [("T-1", "start"), ("T-1", "success"), ("T-2", "start"), ("T-2", "failure")]
+    status = _status(tasks)
+    assert status["T-1"] == "in_review" and status["T-2"] == "blocked" and status["T-3"] == "ready"
+    # the unit that did not fail still landed
+    assert status["S-1"] == "done"
+    ended = {e.unit: e for e in _events(outcome.events_path) if isinstance(e, UnitRunEndedEvent)}
+    assert ended["P"].landed is False and ended["P"].landed_tasks == []
+
+
+def test_a_failing_task_with_land_per_task_keeps_the_tasks_that_landed_before_it(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    harness, execs = FakeHarness(fail={"T-2"}), Execs()
+    wf = WorkflowSpec.model_validate(_unit_data(land_per="task"))
+    outcome = _wave(_engine(wf, tmp_path, tasks, harness, execs))
+
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert not unit.landed and unit.landed_tasks == ["T-1"]
+    assert len(_merges_of(execs, _lane(tmp_path, "P"))) == 1  # only T-1 landed on the wave lane
+    # T-1 reached the wave lane, so the wave's landing makes it done; T-2 and T-3 did not land
+    status = _status(tasks)
+    assert status["T-1"] == "done" and status["T-2"] == "blocked" and status["T-3"] == "ready"
+    assert _lane(tmp_path, "P").exists()
+
+
+class ParkExecs(Execs):
+    """`commit` of the task in `park` delivers `task.park`."""
+
+    def __init__(self, park: str) -> None:
+        super().__init__()
+        self.park = park
+
+    async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+        if cmd.startswith(f"commit {self.park} "):
+            self.calls.append((cmd, cwd))
+            return ExecResult(0, stdout=json.dumps({"task.park": {"reason": "which API?", "kind": "question"}}))
+        return await super().__call__(cmd, cwd, env, **kw)
+
+
+def test_a_parked_task_stops_its_unit_and_the_unit_does_not_land(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    data = _unit_data()
+    data["modules"]["commit"]["outputs"] = ["task.park"]
+    data["tasks"]["transitions"]["parked"] = {"to": "blocked"}
+    harness, execs = FakeHarness(), ParkExecs("T-2")
+    outcome = _wave(_engine(WorkflowSpec.model_validate(data), tmp_path, tasks, harness, execs))
+
+    assert sorted(t for t in harness.tasks() if t != "S-1") == ["T-1", "T-2"]
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert not unit.landed and unit.status == "parked"
+    assert _merges_of(execs, _lane(tmp_path, "P")) == [] and _lane(tmp_path, "P").exists()
+    completed = next(e for e in _unit_runs(outcome)["P"].read_events() if isinstance(e, RunCompletedEvent))
+    assert completed.park is not None and completed.park.reason == "which API?"
+    assert _status(tasks)["T-3"] == "ready"
+
+
+def test_a_later_wave_continues_a_stopped_unit_on_its_kept_lane(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    wf = WorkflowSpec.model_validate(_unit_data())
+    first = _wave(_engine(wf, tmp_path, tasks, FakeHarness(fail={"T-2"}), Execs()))
+    assert not next(u for u in first.units if u.unit_id == "P").landed
+
+    # a person fixes T-2 and sets it ready again; T-1 waits in review on the kept lane
+    tasks.set_status("T-2", "ready")
+    tasks.set_status("S-1", "todo")
+    harness, execs = FakeHarness(), Execs()
+    second = _wave(_engine(wf, tmp_path, tasks, harness, execs))
+
+    assert second.ok and second.landed, second.error
+    assert harness.tasks() == ["T-2", "T-3"]  # T-1 is not run again; T-2 depends on it and still starts
+    assert {r.cwd for r in harness.calls} == {_lane(tmp_path, "P")}
+    unit = next(u for u in second.units if u.unit_id == "P")
+    # the kept lane carried T-1's change onto the wave lane, so T-1 is done with the rest
+    assert unit.landed and unit.landed_tasks == ["T-2", "T-3", "T-1"]
+    assert _status(tasks)["T-1"] == "done"
+
+
+def test_an_experiment_still_picks_its_arm_per_task(tmp_path: Path) -> None:
+    from dopflow.routing import PolicyRouter, assign_experiment_arm
+    from dopflow.schema import PolicySpec
+
+    arms = PolicySpec.model_validate(
+        {
+            "accounts": {"acct": {"harness": "claude", "models": {"session": "opus"}}},
+            "routes": {"task": ["acct"]},
+            "experiments": {
+                "flows": {
+                    "applies_to": "task",
+                    "arms": {"a": {"account": "acct", "flow": "unit"}, "b": {"account": "acct", "flow": "unit-b"}},
+                }
+            },
+        }
+    )
+    exp = arms.experiments["flows"].arms
+    ids = [f"T-{n}" for n in range(1, 40)]
+    on_a = next(i for i in ids if assign_experiment_arm(i, exp) == "a")
+    on_b = next(i for i in ids if assign_experiment_arm(i, exp) == "b")
+    data = _unit_data()
+    data["modules"]["commit-b"] = {"type": "exec", "cmd": "commit-b {{task.id}}"}
+    data["flows"]["unit-b"] = [{"use": "impl"}, {"use": "commit-b"}]
+    tasks = _tasks(
+        tmp_path / "tasks.yaml", {"id": on_a, "parent_id": "P"}, {"id": on_b, "parent_id": "P"}
+    )
+    harness, execs = FakeHarness(), Execs()
+    engine = _engine(WorkflowSpec.model_validate(data), tmp_path, tasks, harness, execs, router=PolicyRouter(arms))
+    outcome = _wave(engine)
+    assert outcome.ok, outcome.error
+    lane = _lane(tmp_path, "P")
+    steps = [c.split(" unit=")[0] for c, p in execs.calls if p == lane and c.startswith("commit")]
+    # the tasks of one unit walk the flows of their own arms
+    assert sorted(steps) == sorted([f"commit {on_a}", f"commit-b {on_b}"])
+
+
+def test_the_scheduler_mode_keeps_refusing_units_of_several_tasks(tmp_path: Path) -> None:
+    from dopflow.scheduler import Scheduler, SchedulerRefused
+
+    data = _unit_data()
+    data["flows"]["build"] = [{"use": "impl"}]
+    tasks = _board(tmp_path)
+    engine = _engine(WorkflowSpec.model_validate(data), tmp_path, tasks, FakeHarness(), Execs())
+    with pytest.raises(SchedulerRefused, match="units.by: parent"):
+        asyncio.run(Scheduler(engine, tasks=tasks).run())
+
+
+def test_land_per_belongs_to_a_pool_step() -> None:
+    data = _unit_data(land_per="task")
+    assert WorkflowSpec.model_validate(data).flows["build"][0].land_per == "task"
+    data["flows"]["unit"] = [{"use": "impl", "land_per": "task"}, {"use": "commit"}]
+    with pytest.raises(ValueError, match="land_per"):
+        WorkflowSpec.model_validate(data)
+    data = _unit_data()
+    data["flows"]["build"][0]["land_per"] = "branch"
+    with pytest.raises(ValueError, match="land_per"):
+        WorkflowSpec.model_validate(data)
+
+
+def test_units_by_label_group_the_tasks_of_a_label(tmp_path: Path) -> None:
+    tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "labels": ["unit:a"]},
+        {"id": "T-2", "labels": ["unit:a"]},
+        {"id": "T-3"},
+    )
+    harness, execs = FakeHarness(), Execs()
+    outcome = _wave(_engine(WorkflowSpec.model_validate(_unit_data(by="label")), tmp_path, tasks, harness, execs))
+    assert outcome.ok, outcome.error
+    started = next(e for e in _events(outcome.events_path) if isinstance(e, RunStartedEvent))
+    assert started.wave_units == ["unit:a", "T-3"] and started.wave_unit_tasks == {"unit:a": ["T-1", "T-2"]}
+    assert [t for t in harness.tasks() if t != "T-3"] == ["T-1", "T-2"]
+    assert {p for c, p in execs.calls if c.startswith("commit T-1")} == {_lane(tmp_path, "unit:a")}
+
+
+def test_a_wave_refuses_nothing_for_units_by_parent(tmp_path: Path) -> None:
+    engine = _engine(WorkflowSpec.model_validate(_unit_data()), tmp_path, _board(tmp_path), FakeHarness(), Execs())
+    engine.refuse_wave()  # raises WaveRefused for what a wave cannot run; units of several tasks it can
+    assert issubclass(WaveRefused, RuntimeError) and isinstance(engine, StepEngine)
+    assert PassEndedEvent(task_id="T-1").landed is False
+
+
+def test_an_interrupted_unit_run_continues_at_its_task_and_replays_the_passes_that_ended(tmp_path: Path) -> None:
+    from test_wave_resume import HangingHarness, _interrupt
+
+    tasks = _board(tmp_path)
+    wf = WorkflowSpec.model_validate(_unit_data())
+    _interrupt(_engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), Execs()))
+    assert _status(tasks)["T-1"] == "in_review" and _status(tasks)["T-2"] == "in_progress"
+
+    harness, execs = FakeHarness(), Execs()
+    outcome = _wave(_engine(wf, tmp_path, tasks, harness, execs))
+
+    assert outcome.ok and outcome.landed, outcome.error
+    # T-1's pass is not run again, T-2 continues its session, T-3 starts
+    assert [t for t in harness.tasks() if t != "S-1"] == ["T-2", "T-3"]
+    assert {r.env["DOP_TASK_ID"]: r.resume_session_id for r in harness.calls}["T-2"] == "s-T-2"
+    assert [c for c, p in execs.calls if c.startswith("commit T-1")] == []
+    assert len(_merges_of(execs, _lane(tmp_path, "P"))) == 1
+    status = _status(tasks)
+    assert status["T-1"] == status["T-2"] == status["T-3"] == "done"
+    journal = _unit_runs(outcome)["P"]
+    transitions = [(e.task_id, e.task_event) for e in journal.read_events() if isinstance(e, BoardTransitionEvent)]
+    assert transitions == [
+        ("T-1", "start"), ("T-1", "success"), ("T-2", "start"), ("T-2", "success"), ("T-3", "start"), ("T-3", "success"),
+    ]
+
+
+def test_unit_id_is_the_task_id_for_a_unit_of_one_task_and_warns_about_nothing(tmp_path: Path) -> None:
+    from dopflow.engine.context import _task_context
+    from dopflow.protocols import Task
+
+    ctx = _task_context(Task(id="T-1", title="One"), fresh=True, outputs={})
+    assert ctx["unit"]["id"] == "T-1" and ctx["unit"]["tasks"] == ["T-1"]
+    ctx = _task_context(Task(id="T-1", title="One"), fresh=True, outputs={}, unit=("P", ["T-1", "T-2"]))
+    assert ctx["unit"]["id"] == "P" and ctx["unit"]["tasks"] == ["T-1", "T-2"] and ctx["task"]["id"] == "T-1"
+
+
+def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_path: Path) -> None:
+    from dopflow.journal import EventJournal, kept_lane_tasks
+    from dopflow.journal import RunStartedEvent as Started
+
+    runs = tmp_path / "runs"
+    for name, passed, completed, closed in (
+        ("20261201-0001-aaaa", ["T-1", "T-2"], ["T-2"], False),
+        ("20261201-0002-bbbb", ["T-9"], [], True),
+    ):
+        journal = EventJournal(runs / name)
+        journal.append(Started(run_id=name, workflow="w", entry="build", only_task="P", wave_run="wave-1"))
+        for task_id in passed:
+            journal.append(PassEndedEvent(task_id=task_id))
+        if not closed:
+            journal.append(RunCompletedEvent(run_id=name, ok=False, landed_tasks=completed))
+        else:
+            from dopflow.journal import close_run
+
+            close_run(runs, name, reason="gone")
+    assert kept_lane_tasks(runs) == {"P": ["T-1"]}
+    assert kept_lane_tasks(runs, exclude_run="20261201-0001-aaaa") == {}
