@@ -6,7 +6,7 @@ import functools
 import json
 import logging
 import re
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -457,13 +457,16 @@ class ContextMixin(EngineHost):
         ws: Workspace | None = None,
         attempt: tuple[str, int] | None = None,
         node: tuple[str, ModuleSpec] | None = None,
+        reruns: Sequence[int] = (),
     ) -> dict[str, Any]:
         """The template context of `task`, with `wave` in a wave run and its unit runs (a wave
         step's `task` is empty); with `attempt` (the step's name and attempt number) it
         also offers `attempt.ref`, `attempt.node` and `attempt.number`, and with `node` (the node id
         and its module) `attempt.previous_findings`: the findings output the node's previous attempt
         in this run delivered, `[]` on its first attempt, and `attempt.full_prompt`: the absolute path
-        of the prompt file the node last sent in full for this task, empty before the first."""
+        of the prompt file the node last sent in full for this task, empty before the first.
+        `reruns` are the failed attempts this one runs again: the previous attempt is the one
+        before them."""
         extra = _lane_context(ws) if ws is not None else {}
         if attempt is not None:
             step_id, number = attempt
@@ -474,7 +477,9 @@ class ContextMixin(EngineHost):
             }
             if node is not None:
                 nid, mod = node
-                previous = _attempt_findings(journal.history(task.id), nid, number - 1, _findings_key(mod))
+                previous = _attempt_findings(
+                    journal.history(task.id), nid, number - 1 - len(reruns), _findings_key(mod)
+                )
                 extra["attempt"]["previous_findings"] = previous or []
                 full = journal.last_full_prompt(nid, task.id)
                 extra["attempt"]["full_prompt"] = str((journal.run_dir / full).resolve()) if full else ""

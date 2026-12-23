@@ -23,6 +23,7 @@ import shutil
 import socket
 import tempfile
 import threading
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -211,15 +212,17 @@ def _socket_dir() -> Path:
 
 
 def _prior_board_writes(
-    journal: EventJournal, *, node_id: str, task_id: str | None, attempt: int
+    journal: EventJournal, *, node_id: str, task_id: str | None, attempts: Collection[int]
 ) -> list[BoardWriteEvent]:
-    """Successful `board_write` events already journaled for `(node_id, task_id, attempt)`."""
+    """Successful `board_write` events already journaled for one of the `attempts` of
+    `(node_id, task_id)`."""
     return [
         ev
         for ev in journal.read_events()
         if isinstance(ev, BoardWriteEvent)
         and ev.ok
-        and (ev.node_id, ev.task_id, ev.attempt) == (node_id, task_id, attempt)
+        and (ev.node_id, ev.task_id) == (node_id, task_id)
+        and ev.attempt in attempts
     ]
 
 
@@ -249,6 +252,7 @@ class BoardBroker:
         attempt: int,
         lock: threading.Lock,
         resume: bool = False,
+        reruns: Sequence[int] = (),
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         self._tasks = tasks
@@ -257,10 +261,13 @@ class BoardBroker:
         self._task_id = task_id
         self._default_target_task = default_target_task
         self._attempt = attempt
+        self._attempts = (*reruns, attempt)  # the attempts whose writes this one does not repeat
         self._lock = lock
         self._loop = loop
         self._prior: list[BoardWriteEvent] = (
-            _prior_board_writes(journal, node_id=node_id, task_id=task_id, attempt=attempt) if resume else []
+            _prior_board_writes(journal, node_id=node_id, task_id=task_id, attempts=self._attempts)
+            if resume
+            else []
         )
         self._sock_dir: Path | None = None
         self.socket_path: Path | None = None
@@ -282,7 +289,7 @@ class BoardBroker:
         """Reload journaled successful writes for this execution (before a retry inside the same attempt)."""
         with self._lock:
             self._prior = _prior_board_writes(
-                self._journal, node_id=self._node_id, task_id=self._task_id, attempt=self._attempt
+                self._journal, node_id=self._node_id, task_id=self._task_id, attempts=self._attempts
             )
 
     def start(self) -> Path:

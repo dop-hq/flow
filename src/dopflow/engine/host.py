@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     import asyncio
     import threading
+    from collections.abc import Sequence
     from pathlib import Path
 
     from dopflow.actor import Actor
@@ -107,6 +108,7 @@ class EngineHost:
             ws: Workspace | None = None,
             attempt: tuple[str, int] | None = None,
             node: tuple[str, ModuleSpec] | None = None,
+            reruns: Sequence[int] = (),
         ) -> dict[str, Any]: ...
 
         def _pass_task_ids(self, journal: EventJournal, task: Task) -> str: ...

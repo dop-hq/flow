@@ -16,6 +16,7 @@ Runs of the same minute are ordered by the time their journal started, then by i
 ## Attempt references
 
 An attempt number is the index of a node's execution within one run, used by replay, per-attempt logs and prompts, and snapshot refs.
+An interrupted execution that a resume continues keeps its number; a failed one that a [wave resume](#wave-resume) runs again does not.
 A round count belongs to `(task, node, edge kind)` across runs: each `edge_taken` journals the cumulative count, so `max` holds across runs when `rounds.across_runs` is `keep` ([workflow.md](workflow.md#edges-and-loops)).
 Where a report, summary or comment reads attempts across runs, the run is named beside the attempt.
 One attempt of a node is referenced as `<run>/<task>/<node>#<attempt>` (`20261209-1429-9fda/TASK-0033/implement#2`), `<node>` being the step's name in the workflow.
@@ -270,6 +271,9 @@ A wave run of another workflow, interrupted or failed, is not continued: it bloc
 A resume appends a `run_started` with `resumed: true` and the wave's units to the wave journal.
 The wave's steps replay from the journal as any run's do: a step that ended returns its journaled outputs and runs nothing, and an interrupted one continues with its session.
 A failed wave run also runs again the node whose failure ended it, continuing its session, where any other failed node replays as failed.
+The rerun is the node's next [attempt](#attempt-references): after a failed `implement#1` it is `implement#2`, with its own prompt, log, output directory and snapshots, and `#1` stays in the journal as it ended.
+It does not repeat the board writes and drafts the failed attempt made, and the edge rounds taken stay spent.
+For `stop_on_stagnation` and `{{attempt.previous_findings}}` the attempt before it is the one before the failed attempt ([workflow.md](workflow.md#edges-and-loops)).
 
 ```mermaid
 flowchart TB

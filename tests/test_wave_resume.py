@@ -3,6 +3,7 @@ ended unit runs are skipped, interrupted ones continue with their sessions, and 
 continues after a person repaired its lane."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -26,16 +27,24 @@ from dopflow.cli import app
 from dopflow.engine import ExecResult, StepEngine, WaveRefused, interrupted_waves
 from dopflow.journal import (
     BoardTransitionEvent,
+    EdgeTakenEvent,
     EventJournal,
+    LoopEndedEvent,
+    NodeFailedEvent,
+    NodeStartedEvent,
     PoolEndedEvent,
     PoolStartedEvent,
     RunCompletedEvent,
     RunStartedEvent,
+    SessionBoundEvent,
+    TaskCreatedEvent,
     UnitRunEndedEvent,
     UnitRunStartedEvent,
+    build_replay_log,
     close_run,
 )
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult, Task
+from dopflow.run_read import read_attempt_log, read_attempt_prompt, read_run
 from dopflow.schema import WorkflowSpec
 from dopflow.testing import FakeTaskProvider
 
@@ -345,3 +354,204 @@ def test_a_resumed_failed_wave_run_reports_its_duration_once(tmp_path: Path) -> 
     completions = [e for e in events if isinstance(e, RunCompletedEvent)]
     assert len(completions) == 2
     assert EventJournal(tmp_path / "runs" / run_id).reconstruct().duration_ms == completions[-1].duration_ms
+
+
+# ------------------------------------------------------------------ attempts of a resumed wave step
+
+
+class WrapHarness(FakeHarness):
+    """The wave's own `Wrap` sessions take their results from `results`, in order, and succeed once
+    these are used up. Each logs its prompt as the text it says."""
+
+    def __init__(self, *results: str, on_wrap: Any = None) -> None:
+        super().__init__()
+        self.results = list(results)
+        self.on_wrap = on_wrap
+        self.wraps: list[SessionRequest] = []
+
+    async def run(self, req: SessionRequest, *, on_event: EventCallback | None = None) -> SessionResult:
+        if not req.prompt.startswith("Wrap"):
+            return await super().run(req, on_event=on_event)
+        self.wraps.append(req)
+        assert req.log_path is not None
+        req.log_path.parent.mkdir(parents=True, exist_ok=True)
+        said = {"type": "assistant", "message": {"content": [{"type": "text", "text": req.prompt}]}}
+        req.log_path.write_text(json.dumps(said) + "\n", encoding="utf-8")
+        if on_event is not None:
+            on_event({"type": "session", "session_id": "s-wrap"})
+        result = self.results.pop(0) if self.results else "ok"
+        if self.on_wrap is not None:
+            self.on_wrap(req, result)
+        if result == "hang":
+            await asyncio.sleep(3600)
+        if result == "fail":
+            return SessionResult(ok=False, session_id="s-wrap", end_kind="error", error="wrap failed")
+        return SessionResult(ok=True, session_id="s-wrap", text="done")
+
+
+def _wrap_data() -> dict[str, Any]:
+    data = _wave_data()
+    data["modules"]["wrap"] = {"type": "agent", "requires": "llm(task)", "prompt": "Wrap {{attempt.ref}}"}
+    data["flows"]["build"][2] = {"use": "wrap"}
+    return data
+
+
+def _run_wrap(tmp_path: Path, tasks: FakeTaskProvider, harness: WrapHarness, *, resume: bool) -> Any:
+    engine = _engine(WorkflowSpec.model_validate(_wrap_data()), tmp_path, tasks, harness, Execs())
+    return asyncio.run(engine.run_wave(resume=resume))
+
+
+def _attempts_of(tmp_path: Path, run_id: str, step: str) -> list[Any]:
+    read = read_run(tmp_path / "runs", run_id)
+    return [a for a in read.attempts if a.step_id == step]
+
+
+def test_a_resumed_failed_wave_step_runs_as_the_next_attempt_and_continues_its_session(tmp_path: Path) -> None:
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
+    harness = WrapHarness("fail", "fail", "ok")
+    first = _run_wrap(tmp_path, tasks, harness, resume=False)
+    second = _run_wrap(tmp_path, tasks, harness, resume=True)
+    third = _run_wrap(tmp_path, tasks, harness, resume=True)
+    assert not first.ok and not second.ok and third.ok, third.error
+    run_id = first.run_id
+
+    attempts = _attempts_of(tmp_path, run_id, "wrap")
+    assert [(a.attempt, a.status) for a in attempts] == [(1, "failed"), (2, "failed"), (3, "completed")]
+    assert [a.ref.split("#")[1] for a in attempts] == ["1", "2", "3"]
+    refs = [a.ref for a in read_run(tmp_path / "runs", run_id).attempts]
+    assert len(refs) == len(set(refs))
+    # each rerun continues the failed attempt's session
+    assert [r.resume_session_id for r in harness.wraps] == [None, "s-wrap", "s-wrap"]
+    # each attempt has a prompt and a log of its own
+    node_id, task_id = attempts[0].node_id, attempts[0].task_id
+    for a in attempts:
+        prompt = read_attempt_prompt(tmp_path / "runs", run_id, node_id, a.attempt, task_id)
+        assert prompt == f"Wrap {a.ref}"
+        log = read_attempt_log(tmp_path / "runs", run_id, node_id, a.attempt, task_id)
+        assert log is not None and a.ref in str(log.steps)
+
+
+def test_a_rerun_attempt_that_was_interrupted_continues_under_its_number(tmp_path: Path) -> None:
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
+    harness = WrapHarness("fail", "hang", "ok")
+    first = _run_wrap(tmp_path, tasks, harness, resume=False)
+
+    async def go() -> None:
+        engine = _engine(WorkflowSpec.model_validate(_wrap_data()), tmp_path, tasks, harness, Execs())
+        await asyncio.wait_for(engine.run_wave(resume=True), timeout=1.0)
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(go())
+    third = _run_wrap(tmp_path, tasks, harness, resume=True)
+    assert third.ok, third.error
+    attempts = _attempts_of(tmp_path, first.run_id, "wrap")
+    assert [(a.attempt, a.status) for a in attempts] == [(1, "failed"), (2, "completed")]
+    assert harness.wraps[-1].resume_session_id == "s-wrap"
+
+
+def test_a_rerun_attempt_does_not_repeat_the_board_writes_of_the_failed_one(tmp_path: Path) -> None:
+    created: list[str] = []
+
+    def write(req: SessionRequest, result: str) -> None:
+        res = CliRunner(env={"DOP_SOCKET": req.env["DOP_SOCKET"]}).invoke(app, ["board", "create", "--title", "Follow-up"])
+        assert res.exit_code == 0, res.output
+        created.append(res.stdout.strip())
+
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
+    harness = WrapHarness("fail", "fail", "ok", on_wrap=write)
+    for resume in (False, True, True):
+        _run_wrap(tmp_path, tasks, harness, resume=resume)
+    assert len(created) == 3 and len(set(created)) == 1
+    assert [t.title for t in tasks.list_tasks() if t.title == "Follow-up"] == ["Follow-up"]
+
+
+def test_a_resume_leaves_edge_rounds_and_their_max_as_they_were(tmp_path: Path) -> None:
+    data = _wave_data()
+    data["modules"]["repair"] = {"type": "exec", "cmd": "repair {{wave.id}}"}
+    data["flows"]["build"][2] = {"use": "finish", "on_fail": {"call": "repair", "max": 1}}
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
+    execs = FinishFails()
+
+    def run(resume: bool) -> Any:
+        engine = _engine(WorkflowSpec.model_validate(data), tmp_path, tasks, FakeHarness(), execs)
+        return asyncio.run(engine.run_wave(resume=resume))
+
+    first, second = run(False), run(True)
+    for outcome in (first, second):
+        assert not outcome.ok and "on_fail max=1 exhausted" in str(outcome.error)
+    assert [c.split()[0] for c in execs.cmds()].count("repair") == 1
+    assert [a.attempt for a in _attempts_of(tmp_path, first.run_id, "finish")] == [1, 2, 3]
+    events = EventJournal(tmp_path / "runs" / first.run_id).read_events()
+    assert [e.count for e in events if isinstance(e, EdgeTakenEvent)] == [1]
+    execs.repaired = True
+    assert run(True).ok
+    assert [a.attempt for a in _attempts_of(tmp_path, first.run_id, "finish")] == [1, 2, 3, 4]
+
+
+def test_a_rerun_review_compares_its_findings_with_the_round_before_the_failed_attempt(tmp_path: Path) -> None:
+    data = _wave_data()
+    data["modules"]["wrap"] = {
+        "type": "agent",
+        "requires": "llm(task)",
+        "prompt": "Wrap after {{attempt.previous_findings}}",
+        "outputs": ["review.findings"],
+    }
+    data["modules"]["repair"] = {"type": "exec", "cmd": "repair {{wave.id}}"}
+    data["flows"]["build"][2] = {
+        "use": "wrap",
+        "on_findings": {"call": "repair", "max": 5, "stop_on_stagnation": True},
+    }
+
+    def report(req: SessionRequest, result: str) -> None:
+        if result == "ok":
+            path = Path(req.env["DOP_OUTPUT_DIR"]) / "review.findings.json"
+            path.write_text(json.dumps([{"severity": "high", "body": "broken"}]), encoding="utf-8")
+
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
+    harness = WrapHarness("ok", "fail", "ok", "ok", on_wrap=report)
+
+    def run(resume: bool) -> Any:
+        engine = _engine(WorkflowSpec.model_validate(data), tmp_path, tasks, harness, Execs())
+        return asyncio.run(engine.run_wave(resume=resume))
+
+    first = run(False)
+    assert not first.ok
+    run(True)
+    events = EventJournal(tmp_path / "runs" / first.run_id).read_events()
+    (ended,) = [e for e in events if isinstance(e, LoopEndedEvent)]
+    assert (ended.attempt, ended.reason) == (3, "stagnation")
+    assert "broken" in harness.wraps[-1].prompt
+    assert len(harness.wraps) == 3
+
+
+_WRAP_NODE: dict[str, Any] = {"node_id": "build/wrap", "flow": "build", "step_id": "wrap", "node_type": "file-tasks"}
+_WAVE_START: dict[str, Any] = {"run_id": "r", "workflow": "w", "entry": "build", "wave_units": []}
+
+
+def _failed_wrap() -> list[Any]:
+    return [
+        RunStartedEvent(**_WAVE_START),
+        NodeStartedEvent(**_WRAP_NODE, attempt=1),
+        SessionBoundEvent(node_id="build/wrap", session_id="s-wrap"),
+        TaskCreatedEvent(node_id="build/wrap", index=0, created="T-7"),
+        NodeFailedEvent(node_id="build/wrap", error="boom"),
+        RunCompletedEvent(run_id="r", ok=False),
+        RunStartedEvent(**_WAVE_START, resumed=True),
+    ]
+
+
+def test_the_rerun_of_a_failed_step_holds_its_session_and_created_tasks_before_it_starts() -> None:
+    # the resume stopped before the node started, and the run is resumed once more
+    log = build_replay_log([*_failed_wrap(), RunStartedEvent(**_WAVE_START, resumed=True)])
+    failed, rerun = log.executions["build/wrap"]
+    assert failed.terminal == "failed" and failed.retried
+    assert rerun.terminal is None and not rerun.retried
+    assert rerun.session_id == "s-wrap" and rerun.created == {0: "T-7"}
+    assert log.rerun_attempts("build/wrap", 2) == [1]
+    assert log.rerun_attempts("build/wrap", 1) == []
+
+
+def test_a_journal_that_reruns_a_failed_step_under_its_number_replays_it_as_one_execution() -> None:
+    log = build_replay_log([*_failed_wrap(), NodeStartedEvent(**_WRAP_NODE, attempt=1)])
+    (rec,) = log.executions["build/wrap"]
+    assert rec.terminal is None and not rec.retried

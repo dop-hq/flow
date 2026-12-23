@@ -100,8 +100,16 @@ class AgentMixin(EngineHost):
         nid = f"{flow_name}/{step_id}"
         nkey = node_key(nid, task.id)
         heads = self._heads(lane_ws or ws, mod)
+        reruns = run.replay.rerun_attempts(nkey, attempt)
         ctx = self._context(
-            task, fresh=run.fresh, outputs=run.outputs, journal=journal, ws=ws, attempt=(step_id, attempt), node=(nid, mod)
+            task,
+            fresh=run.fresh,
+            outputs=run.outputs,
+            journal=journal,
+            ws=ws,
+            attempt=(step_id, attempt),
+            node=(nid, mod),
+            reruns=reruns,
         )
         prompt = base_prompt = self._resolve_prompt(mod, ctx, ws.path)
         prompt_ref = render_template(mod.prompt, ctx) if mod.prompt else None
@@ -342,6 +350,7 @@ class AgentMixin(EngineHost):
                         task_id=task.id,
                         default_target_task=None if run.is_wave_run else task.id,
                         attempt=attempt,
+                        reruns=reruns,
                         lock=self._board_lock,
                         resume=interrupted_rec is not None or limit_waits > 0,
                         loop=asyncio.get_running_loop(),

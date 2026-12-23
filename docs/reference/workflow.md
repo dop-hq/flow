@@ -549,6 +549,7 @@ A prompt or command can also read:
 - `{{failure.node}}` and `{{failure.error}}`: the failed node and its error, for the node an `on_fail` edge leads to; empty otherwise.
 - `{{diff.files}}`, `{{diff.lines}}` and `{{diff.touches_tests}}`: the lane's diff against its base ([Top-level keys](#top-level-keys)).
 - `{{attempt.previous_findings}}`: the findings output its own node's previous attempt in this run delivered, `[]` on the first attempt.
+  A failed attempt that a [wave resume](runs.md#wave-resume) runs again is passed over.
 - `{{attempt.full_prompt}}`: the absolute path of the prompt file its own node last sent in full for this task in this run, empty before the first start ([Prompts](#prompts)).
 - `{{attempt.ref}}`, `{{attempt.node}}` and `{{attempt.number}}`: its own attempt ([runs.md](runs.md)).
 - `{{base.ref}}`: the base the lane was cut from, to diff against (`--base-ref`; `HEAD` reads as the branch the base checkout is on).
@@ -681,6 +682,7 @@ Further keys:
 `on_findings` is taken when the step's review delivers findings, and goes back only for blocking findings: actionable findings (`actionable` is not `false`) with severity at or above `min_severity` (`high > medium > low`, default `low`).
 Findings with `actionable: false` do not trigger retries or count toward stagnation, while remaining in `loop_ended` (`open_findings`) and residual board notes.
 It ends when the edge was taken `max` times or, with `stop_on_stagnation: true`, when an attempt has at least as many blocking findings as the one before.
+A failed attempt that a [wave resume](runs.md#wave-resume) runs again is not the one before: the rerun compares with the attempt ahead of it.
 An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (`exhausted: pass`).
 With `fail_severity` (`high`, `medium` or `low`, default unset), a loop that ends on `stagnation` or `max` with `exhausted: pass` still fails the flow as exhausted when at least one actionable finding at or above `fail_severity` remains open.
 The journal records the reason (`loop_ended`) and the findings left open, and `dop run` names their count.

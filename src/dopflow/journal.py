@@ -1837,6 +1837,21 @@ class ExecutionRecord(BaseModel):
     resume passes it by and runs the node again."""
     spent_rounds: dict[str, int] = Field(default_factory=dict)
     """A superseded execution only: the edge rounds taken up to the park, which stay spent."""
+    retried: bool = False
+    """This execution's failure ended a wave run that was resumed: the next one runs it again."""
+
+    def retry(self) -> ExecutionRecord:
+        """The execution that runs this failed one again, not yet ended: it continues this one's
+        session on its route and holds what this one wrote to the board."""
+        rerun = self.model_copy(update={"created": dict(self.created), "board_writes": list(self.board_writes)})
+        rerun.reopen()
+        return rerun
+
+    def reopen(self) -> None:
+        """Take this execution's end back."""
+        self.terminal = self.error = self.end_kind = None
+        self.outputs, self.absent = {}, []
+        self.retried = False
 
 
 class ReplayLog(BaseModel):
@@ -1851,6 +1866,15 @@ class ReplayLog(BaseModel):
     edge_counts: dict[str, int] = Field(default_factory=dict)
     initial_edge_counts: dict[str, int] = Field(default_factory=dict)
     switches: dict[str, list[SwitchTakenEvent]] = Field(default_factory=dict)
+
+    def rerun_attempts(self, key: str, attempt: int) -> list[int]:
+        """The failed attempts directly before attempt `attempt` of `key` that it runs again, in
+        order; empty for an attempt that is no rerun."""
+        history = self.executions.get(key, [])
+        first = attempt
+        while 1 < first <= len(history) + 1 and history[first - 2].retried:
+            first -= 1
+        return list(range(first, attempt))
 
     def last_session(self, key: str) -> str | None:
         for rec in reversed(self.executions.get(key, [])):
@@ -1938,8 +1962,10 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     """The executions and edges of `events`, as a resume replays them.
 
     A wave run that failed and is resumed (`run_started` with `resumed` and `wave_units` after a
-    `run_completed` that is not ok) reopens the execution whose failure ended it: the node runs
-    again, continuing its session, where a failed run's replay would fail at it once more."""
+    `run_completed` that is not ok) runs the node whose failure ended it again, as its next attempt
+    and continuing its session, where a failed run's replay would fail at it once more. The failed
+    execution stays ended and is marked `retried`. A journal whose next start of the node carries
+    the failed attempt's number continues that execution instead."""
     log = ReplayLog()
     last_ended: ExecutionRecord | None = None  # the execution that terminated last
     failing: ExecutionRecord | None = None  # the failed execution that ended the run
@@ -1957,9 +1983,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
             failing = last_ended if not ev.ok and last_ended is not None and last_ended.terminal == "failed" else None
         elif isinstance(ev, RunStartedEvent):
             if ev.resumed and ev.wave_units is not None and failing is not None:
-                failing.terminal = None
-                failing.outputs, failing.absent = {}, []
-                failing.error = failing.end_kind = None
+                failing.retried = True
             failing = None
         elif isinstance(ev, NodeStartedEvent):
             key = node_key(ev.node_id, ev.task_id)
@@ -1978,6 +2002,12 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                 if ev.harness and ev.model
                 else None
             )
+            if execs and execs[-1].retried:
+                if ev.attempt > len(execs):
+                    execs.append(execs[-1].retry())
+                    started.append(execs[-1])
+                else:
+                    execs[-1].reopen()
             if execs and execs[-1].terminal is None:
                 # a restart of an interrupted execution continues it (or takes it over)
                 if ev.switch_mode in {"takeover", "restart"} and route is not None:
@@ -2031,6 +2061,9 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
             log.edge_counts[ck] = max(log.edge_counts.get(ck, 0), ev.count)
         elif isinstance(ev, SwitchTakenEvent):
             log.switches.setdefault(node_key(ev.node_id, ev.task_id), []).append(ev)
+    for execs in log.executions.values():
+        if execs and execs[-1].retried:  # the rerun has not started yet
+            execs.append(execs[-1].retry())
     return log
 
 

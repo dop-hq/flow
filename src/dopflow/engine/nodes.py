@@ -244,6 +244,7 @@ class NodeMixin(EngineHost):
                         ws=run.ws,
                         attempt=(step_id, attempt),
                         node=(nid, mod),
+                        reruns=run.replay.rerun_attempts(nkey, attempt),
                     )
                     replayed_kind, _ = parse_requires(mod.requires, ctx, default_tier=run.task.tier)
                     run.record_account(replayed_kind, rec.route.account)
@@ -464,7 +465,14 @@ class NodeMixin(EngineHost):
         nid = f"{flow_name}/{step_id}"
         task, ws, journal = run.task, run.ws, run.journal
         ctx = self._context(
-            task, fresh=run.fresh, outputs=run.outputs, journal=journal, ws=ws, attempt=(step_id, attempt), node=(nid, mod)
+            task,
+            fresh=run.fresh,
+            outputs=run.outputs,
+            journal=journal,
+            ws=ws,
+            attempt=(step_id, attempt),
+            node=(nid, mod),
+            reruns=run.replay.rerun_attempts(node_key(nid, task.id), attempt),
         )
         assert mod.cmd is not None
         rendered = cmd = render_template(mod.cmd, ctx, quote=shlex.quote)

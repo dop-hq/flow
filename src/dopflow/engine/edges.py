@@ -97,16 +97,18 @@ class EdgeMixin(EngineHost):
         if not blocking:
             reason = "no_blocking"
         else:
+            # the round before this one; a failed attempt this one runs again is no round
+            before = attempt - 1 - len(run.replay.rerun_attempts(nkey, attempt))
             previous = (
-                _attempt_findings(journal.history(task.id), nid, attempt - 1, findings_key)
-                if edge.stop_on_stagnation and attempt > 1
+                _attempt_findings(journal.history(task.id), nid, before, findings_key)
+                if edge.stop_on_stagnation and before > 0
                 else None
             )
             if previous is not None and len(blocking) >= len(_blocking(previous, edge.min_severity)):
                 reason = "stagnation"
                 detail = (
                     f"node {nid} has {len(blocking)} blocking findings, no fewer than attempt "
-                    f"{attempt - 1} (on_findings stopped on stagnation)"
+                    f"{before} (on_findings stopped on stagnation)"
                 )
             elif run.edge_counts.get(f"{nkey}:on_findings", 0) >= edge.max:
                 reason = "max"

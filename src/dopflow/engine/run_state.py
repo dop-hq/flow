@@ -166,11 +166,11 @@ class LiveRun:
 
     def next_execution(self, nkey: str) -> tuple[int, ExecutionRecord | None]:
         """Advance the walk to the next execution of node `nkey`: its attempt number, and its
-        journaled record when the journal holds one. Superseded executions are passed by; their
-        attempt numbers stay taken and their edge rounds stay spent."""
+        journaled record when the journal holds one. Superseded and retried executions are passed
+        by; their attempt numbers stay taken and their edge rounds stay spent."""
         history = self.replay.executions.get(nkey, [])
         pos = self.cursors.get(nkey, 0)
-        while pos < len(history) and history[pos].superseded:
+        while pos < len(history) and (history[pos].superseded or history[pos].retried):
             for key, count in history[pos].spent_rounds.items():
                 self.edge_counts[key] = max(self.edge_counts.get(key, 0), count)
             pos += 1
