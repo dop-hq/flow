@@ -19,6 +19,7 @@ from dopflow.journal import (
     PoolStartedEvent,
     RunCompletedEvent,
     RunStartedEvent,
+    SessionBoundEvent,
     UnitRunStartedEvent,
 )
 from dopflow.report import build_report
@@ -881,3 +882,77 @@ def test_run_commit_ignores_detached_head_line_when_picking_follow_ref(
     assert found["landed"] is False
     candidate_shas = [c["sha"] for c in found["followed_by"]["candidate_fixes"]]
     assert any(follow_up_sha.startswith(s) for s in candidate_shas)
+
+
+def _costed_run(runs_dir: Path, run_id: str, costs: list[tuple[float | None, float | None]]) -> Path:
+    """A run of TASK-1 with one agent node per `(cost_usd, cost_usd_estimated)` pair."""
+    journal = EventJournal(runs_dir / run_id)
+    journal.append(RunStartedEvent(run_id=run_id, workflow="w", entry="build", only_task="TASK-1"))
+    for i, (cost, estimate) in enumerate(costs):
+        node = f"build/n{i}"
+        journal.append(NodeStartedEvent(node_id=node, flow="build", step_id=f"n{i}", node_type="agent", task_id="TASK-1"))
+        journal.append(SessionBoundEvent(node_id=node, task_id="TASK-1", session_id=f"s-{i}"))
+        journal.append(
+            NodeCompletedEvent(node_id=node, task_id="TASK-1", cost_usd=cost, cost_usd_estimated=estimate)
+        )
+    journal.append(RunCompletedEvent(run_id=run_id, workflow="w", ok=True))
+    return journal.run_dir
+
+
+def test_collector_reports_estimated_and_unknown_costs(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = _costed_run(tmp_path / "runs", "20261223-0900-aaaa", [(None, 0.3), (None, None)])
+
+    run = collect.collect_run(run_dir, REPO_ROOT, {})
+    task = run["tasks"][0]
+    assert (task["cost_usd"], task["cost_usd_estimated"], task["cost_unknown"]) == (None, 0.3, ["build/n1"])
+    assert task["cost_by_node"] == {}
+    assert task["cost_by_node_estimated"] == {"build/n0": 0.3}
+    assert (run["cost_usd"], run["cost_usd_estimated"], run["cost_unknown_nodes"]) == (None, 0.3, 1)
+
+    agg = collect.summary([run], REPO_ROOT)
+    assert (agg["cost_total_usd"], agg["cost_total_usd_estimated"], agg["cost_unknown_nodes"]) == (None, 0.3, 1)
+    # the per-task figures count both kinds of cost and say how much of it is estimated
+    assert (agg["cost_mean_usd"], agg["cost_range_usd"], agg["cost_estimated_share"]) == (0.3, [0.3, 0.3], 1.0)
+    assert agg["cost_share_by_module"] == {"n0": 1.0}
+
+
+def test_collector_keeps_measured_and_estimated_totals_apart(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = _costed_run(tmp_path / "runs", "20261223-0900-aaaa", [(0.1, None), (None, 0.3)])
+
+    agg = collect.summary([collect.collect_run(run_dir, REPO_ROOT, {})], REPO_ROOT)
+
+    assert (agg["cost_total_usd"], agg["cost_total_usd_estimated"]) == (0.1, 0.3)
+    assert (agg["cost_mean_usd"], agg["cost_estimated_share"]) == (0.4, 0.75)
+
+
+def test_collector_reports_a_wholly_unknown_cost_as_null(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = _costed_run(tmp_path / "runs", "20261223-0900-aaaa", [(None, None)])
+
+    agg = collect.summary([collect.collect_run(run_dir, REPO_ROOT, {})], REPO_ROOT)
+
+    assert (agg["cost_total_usd"], agg["cost_total_usd_estimated"], agg["cost_mean_usd"]) == (None, None, None)
+    assert (agg["cost_range_usd"], agg["cost_estimated_share"], agg["cost_unknown_nodes"]) == ([], None, 1)
+
+
+def test_collector_fails_when_dop_report_fails(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = _costed_run(tmp_path / "runs", "20261223-0900-aaaa", [(0.1, None)])
+    with (run_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write("not json\n{}\n")
+
+    with pytest.raises(SystemExit, match=r"dop report 20261223-0900-aaaa .*exit"):
+        collect.collect_run(run_dir, REPO_ROOT, {})
+
+
+def test_collector_has_no_top_task_share_without_a_known_task_cost(tmp_path: Path) -> None:
+    collect = _load_collector()
+    run_dir = _costed_run(tmp_path / "runs", "20261223-0900-aaaa", [(None, None)])
+    run = collect.collect_run(run_dir, REPO_ROOT, {})
+    step = {**run["tasks"][0], "cost_usd": 0.5, "cost_usd_estimated": 0, "cost_unknown": []}
+
+    agg = collect.summary([{**run, "wave_steps": [step]}], REPO_ROOT)
+
+    assert (agg["cost_total_usd"], agg["cost_top_task_share"], agg["cost_range_usd"]) == (0.5, None, [])

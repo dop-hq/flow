@@ -2000,8 +2000,11 @@ def when_key(node_id: str, task_id: str | None, edge: str | None) -> str:
 
 
 def session_totals(events: list[JournalEvent], session_id: str) -> tuple[int, int, float]:
-    """`(tokens, cached_tokens, cost_usd)` journaled so far for one session id.
+    """`(tokens, cached_tokens, cost)` journaled so far for one session id.
 
+    `cost` is what the session's events booked, measured (`cost_usd`) and estimated
+    (`cost_usd_estimated`) together: a runner that reports a session-cumulative cost has it journaled
+    under either, depending on the account's billing, and the next attempt subtracts all of it.
     Node events journal per-attempt deltas (a `node_waiting` after an account limit carries the
     limited session's delta), so their sum is the session's last cumulative total.
     """
@@ -2017,7 +2020,7 @@ def session_totals(events: list[JournalEvent], session_id: str) -> tuple[int, in
         ):
             tokens += ev.tokens
             cached += ev.cached_tokens
-            cost += ev.cost_usd or 0.0
+            cost += (ev.cost_usd or 0.0) + (ev.cost_usd_estimated or 0.0)
     return tokens, cached, cost
 
 
@@ -2054,18 +2057,18 @@ def session_estimates(events: list[JournalEvent]) -> dict[str, float]:
     return estimates
 
 
-def sessions_with_journaled_cost(events: list[JournalEvent]) -> set[str]:
-    """Session ids with at least one node event that journaled a dollar cost (`cost_usd`)."""
+def session_costs(events: list[JournalEvent]) -> dict[str, float]:
+    """Session id -> the sum of the measured costs (`cost_usd`) its node events journaled."""
     current: dict[str, str] = {}
-    measured: set[str] = set()
+    costs: dict[str, float] = {}
     for ev in events:
         if isinstance(ev, SessionBoundEvent):
             current[node_key(ev.node_id, ev.task_id)] = ev.session_id
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent) and ev.cost_usd is not None:
             sid = current.get(node_key(ev.node_id, ev.task_id))
             if sid is not None:
-                measured.add(sid)
-    return measured
+                costs[sid] = costs.get(sid, 0.0) + ev.cost_usd
+    return costs
 
 
 def build_replay_log(events: list[JournalEvent]) -> ReplayLog:

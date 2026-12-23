@@ -185,8 +185,9 @@ class SessionRequest(BaseModel):
     access: AccessLevel = "worktree-write"
     effort: str | None = None
     resume_session_id: str | None = None
-    # cumulative totals the resumed session already reported (from the journal); adapters whose
-    # runner reports session-cumulative figures subtract them to return this attempt's delta
+    # cumulative totals the resumed session already reported (from the journal; the cost holds
+    # measured and estimated parts together); adapters whose runner reports session-cumulative
+    # figures subtract them to return this attempt's delta
     prior_tokens: int = 0
     prior_cached_tokens: int = 0
     prior_cost_usd: float = 0.0

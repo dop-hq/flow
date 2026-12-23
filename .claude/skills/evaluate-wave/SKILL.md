@@ -49,6 +49,7 @@ Read `CLAUDE.md` and `docs/adr/0001-architecture.md` first. Proposals are scored
      - pushes in remote-tracking reflogs
      - each task's experiment arms, recorded outputs and current human verdicts (`feedback`, from `dop feedback`)
    - A wave run's own steps are under `runs[].wave_steps`, apart from `tasks`. `summary.tasks`, `outcomes`, `review_rounds_histogram` and the per-task cost figures count unit tasks only; the summed cost, tokens and commits include the wave steps.
+   - Costs are measured (`cost_usd`, `summary.cost_total_usd`), estimated (`cost_usd_estimated`, `summary.cost_total_usd_estimated`; every session of a `billing: subscription` account) or unknown (`cost_unknown`, `cost_unknown_nodes`). A sum is `null`, never `0`, when nothing of its kind is known and there is a cost it leaves out. `cost_mean_usd`, `cost_range_usd`, `cost_top_task_share`, `cost_share_by_module` and `usd_per_100_added` count measured and estimated together; `summary.cost_estimated_share` says how much of that is estimated, so report those figures as estimates when it is above 0. A `dop report` that exits non-zero ends the collection with its error.
    - It also adds two sections beside `runs`:
      - `compare`: what `dop compare --json` prints over exactly these runs: each experiment's arms side by side, `ready_to_decide`, and the hotspots with the causes of the verdicts.
      - `feedback`: which feedback file it read and whether it exists. Pass `--feedback <file>` when the verdicts live elsewhere, as in a project that keeps them in its docs repository.

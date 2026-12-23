@@ -49,6 +49,31 @@ def sh(*cmd: str, cwd: Path) -> str:
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False).stdout
 
 
+def dop_report(run_dir: Path, repo: Path, extra: tuple[str, ...]) -> dict[str, Any]:
+    """`dop report <run> --json`; a report that fails ends the collection, never counts as empty."""
+    cmd = ["uv", "run", "--quiet", "dop", "report", run_dir.name, "--json",
+           "--runs-dir", str(run_dir.parent), "--repo", str(repo), *extra]
+    done = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"dop report {run_dir.name} failed with exit code {done.returncode}:\n{done.stderr.strip()}")
+    return json.loads(done.stdout)
+
+
+def measured_cost(cost: float, estimated: float, unknown: int) -> float | None:
+    """The measured sum; None, not 0, when every cost there is was estimated or is unknown."""
+    return round(cost, 4) if cost or not (estimated or unknown) else None
+
+
+def estimated_cost(cost: float, estimated: float, unknown: int) -> float | None:
+    """The estimated sum; None when there is no estimate but a cost is unknown."""
+    return round(estimated, 4) if estimated or not unknown else None
+
+
+def known_cost(cost: float, estimated: float, unknown: int) -> float | None:
+    """Measured plus estimated; None when nothing is known but a cost is unknown."""
+    return round(cost + estimated, 4) if cost or estimated or not unknown else None
+
+
 def ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
@@ -475,8 +500,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
     evs = events(run_dir)
     # a feedback file that does not exist makes the report hold no `feedback` at all
     extra = ("--feedback", str(feedback)) if feedback is not None else ()
-    report = json.loads(sh("uv", "run", "--quiet", "dop", "report", run_dir.name, "--json",
-                           "--runs-dir", str(run_dir.parent), "--repo", str(repo), *extra, cwd=repo) or "{}")
+    report = dop_report(run_dir, repo, extra)
     started = next((e for e in evs if e["event"] == "run_started"), None)
     completed = next((e for e in reversed(evs) if e["event"] == "run_completed"), None)
     start_ts = started.get("ts") if started else None
@@ -504,6 +528,8 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
                         {"severity": f.get("severity"), "file": f.get("file"), "line": f.get("line")}
                         for f in e.get("open_findings") or []
                     ]
+        cost = t["cost_usd"]
+        parts = (cost["total"], cost["estimated_total"], len(cost["unknown"]))
         commit = run_commit(repo, unit, start_ts, end_ts, run_id=run_dir.name)
         msg = agent_message(run_dir, unit=unit, evs=evs)
         if commit and msg is not None:
@@ -512,14 +538,18 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
             commit["message_names_impact"] = bool(IMPACT.search(msg))
         if commit:
             commit.pop("body")
-            commit["usd_per_100_added"] = round(t["cost_usd"]["total"] * 100 / commit["added"], 2) if commit["added"] else None
+            known = known_cost(*parts)
+            commit["usd_per_100_added"] = round(known * 100 / commit["added"], 2) if commit["added"] and known is not None else None
         attempts = t["duration_ms"]["attempts"]
         (wave_steps if t.get("wave") else tasks).append({
             "task": unit,
             "outcome": t["outcome"],
             "error": t.get("error"),
-            "cost_usd": round(t["cost_usd"]["total"], 4),
-            "cost_by_node": {k: round(v, 4) for k, v in t["cost_usd"]["nodes"].items()},
+            "cost_usd": measured_cost(*parts),
+            "cost_usd_estimated": estimated_cost(*parts),
+            "cost_unknown": cost["unknown"],
+            "cost_by_node": {k: round(v, 4) for k, v in cost["nodes"].items()},
+            "cost_by_node_estimated": {k: round(v, 4) for k, v in cost["estimated"].items()},
             "tokens": _tokens(evs, unit),
             "routes": sorted({f'{e.get("node_id")}: {e.get("harness")}/{e.get("model")} via {e.get("account")}' for e in evs if e["event"] == "node_started" and e.get("task_id") == unit and e.get("harness")}),
             "attempts": [{"run_id": run_dir.name, "node": a["node"], "attempt": a["attempt"], "s": round(a["duration_ms"] / 1000, 1), "status": a["status"]} for a in attempts],
@@ -538,6 +568,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
             "feedback": t.get("feedback"),
         })
 
+    run_parts = (report["cost_usd"], report["cost_usd_estimated"], report["cost_unknown_nodes"])
     started_info = started or {}
     entry = started_info.get("entry")
     return {
@@ -552,7 +583,9 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
         "end": completed["ts"] if completed else None,
         "ok": completed.get("ok") if completed else None,
         "duration_s": round(report.get("duration_ms", 0) / 1000, 1),
-        "cost_usd": round(report.get("cost_usd") or 0, 4),
+        "cost_usd": measured_cost(*run_parts),
+        "cost_usd_estimated": estimated_cost(*run_parts),
+        "cost_unknown_nodes": report["cost_unknown_nodes"],
         "event_counts": counts,
         "land_nodes_run": sorted({n for n in node_modules if entry is not None and not n.startswith(f"{entry}/")}),
         "limit_waits": counts.get("node_waiting", 0),
@@ -581,14 +614,19 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
     # task counts, outcomes and per-task figures are over `tasks`; measured sums (cost, tokens,
     # commits, findings) include the wave runs' own steps
     work = tasks + [t for r in runs for t in r.get("wave_steps", [])]
-    costs = [t["cost_usd"] for t in tasks]
-    total = round(sum(t["cost_usd"] for t in work), 4)
+    # measured and estimated totals stay apart; the figures that compare tasks and modules count both
+    measured = sum(t["cost_usd"] or 0 for t in work)
+    estimated = sum(t["cost_usd_estimated"] or 0 for t in work)
+    unknown = sum(len(t["cost_unknown"]) for t in work)
+    totals = (measured, estimated, unknown)
+    costs = [c for t in tasks if (c := known_cost(t["cost_usd"] or 0, t["cost_usd_estimated"] or 0, len(t["cost_unknown"]))) is not None]
+    total = round(measured + estimated, 4)
     durs = [r["duration_s"] for r in runs]
     commits = [t["commit"] for t in work if t["commit"]]
     lows_open = sum(1 for t in work for fs in t["open_findings_at_end"].values() for f in fs)
     node_cost: dict[str, float] = {}
     for t in work:
-        for n, c in t["cost_by_node"].items():
+        for n, c in [*t["cost_by_node"].items(), *t["cost_by_node_estimated"].items()]:
             node_cost[n.split("/", 1)[-1]] = node_cost.get(n.split("/", 1)[-1], 0) + c
     first = min((r["start"] for r in runs if r["start"]), default=None)
     return {
@@ -597,10 +635,13 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
         "outcomes": {o: sum(1 for t in tasks if t["outcome"] == o) for o in {t["outcome"] for t in tasks}},
         "workflows": sorted({r["workflow"] for r in runs if r["workflow"] is not None}),
         "incomplete_runs": [r["run_id"] for r in runs if r.get("missing_run_started")],
-        "cost_total_usd": total,
-        "cost_mean_usd": round(total / len(tasks), 4) if tasks else 0,
+        "cost_total_usd": measured_cost(*totals),
+        "cost_total_usd_estimated": estimated_cost(*totals),
+        "cost_unknown_nodes": unknown,
+        "cost_estimated_share": round(estimated / total, 3) if total else None,
+        "cost_mean_usd": None if known_cost(*totals) is None else round(total / len(tasks), 4) if tasks else 0,
         "cost_range_usd": [min(costs), max(costs)] if costs else [],
-        "cost_top_task_share": round(max(costs) / total, 3) if total else 0,
+        "cost_top_task_share": None if not costs else round(max(costs) / total, 3) if total else 0,
         "cost_share_by_module": {k: round(v / total, 3) for k, v in sorted(node_cost.items(), key=lambda kv: -kv[1])} if total else {},
         "usd_per_100_added_range": [min(x), max(x)] if (x := [c["usd_per_100_added"] for c in commits if c.get("usd_per_100_added")]) else [],
         "run_seconds_sum": round(sum(durs), 1),

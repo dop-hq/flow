@@ -26,6 +26,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A resumed session on a `billing: subscription` account books only the cost it added, where each attempt booked the session's whole cumulative cost again; `dop report` counts both the measured and the estimated part of a session.
+  Existing journals keep the figures they recorded.
 - A run resolves its base once, at its first start, and journals it (`run_started.run_base`: `name`, `commit`, `branch`, `ref`); a resume and the landing read it from there, and `{{base.ref}}` of `scheduler.land_branch` renders the same on resume.
   Switching the branch in the main checkout during a run or before `dop resume` no longer changes where the run lands: a run without `scheduler.land_branch` writes the checkout that has its target branch, and parks when none does.
   A wave with `scheduler.land_branch` whose base branch is gone when it lands lands on the existing integration branch, or parks when that branch is still to be created.

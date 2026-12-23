@@ -465,12 +465,14 @@ The command prints what the log holds now; `dop tail` follows a running session.
 
 `dop report [run-id …]` (default: the latest run) summarizes runs from their journals: outcome, cost, tokens, time, review rounds, loop state per node, checked criteria and commit.
 Every cost comes from the journal: a session's cost is the sum of the per-attempt costs its node events recorded from the adapter's `SessionResult.cost_usd`.
+A resumed attempt records only what the session added: dopflow hands the adapter the sum of the session's journaled `cost_usd` and `cost_usd_estimated`, which a runner reporting cumulative costs subtracts.
 An `exec` node whose command wrote `{"cost_usd": <number>}` to `$DOP_EXEC_META_FILE` records that measured cost on its node event, and the report adds it to the node and run totals while leaving ordinary local `exec` nodes at zero rather than `unknown`.
 The report reads no session log, so it depends on no runner's log format ([ADR-0001](../adr/0001-architecture.md) P5) and a harness reports its cost through its adapter alone.
 A session whose runner reports no dollar cost (agy), or whose account sets `billing: subscription`, carries its dollar figure as `cost_usd_estimated` on its node events and never in `cost_usd` ([policy.md](policy.md#billing-and-prices)).
 While an agent attempt is still running, `dop status` and `read_run` read its live tokens and token split through the harness's `SessionStatsReader` (cached by file size and modification time) and compute a live cost estimate from the journaled policy's `prices`.
 Once the session ends, the journaled values — for Claude, the final tokens and dollar figure from its `result` event — replace the live reading.
 The report, `dop status` and `dop run --log` show an estimate as `~$0.0400 est.` and keep the estimated total (`cost_usd_estimated`, per task `cost_usd.estimated` and `cost_usd.estimated_total`) apart from the measured total.
+A session with measured and estimated parts counts each part in its own total, so its cost is their sum, shown as `$0.2000 + ~$0.1000 est.`.
 A session cut off before any attempt of it ended (no result, so no cost reported) shows as `unknown`, like a session whose runner reports no dollar cost and whose model has no price; one cut off in a later attempt shows the cost of its ended attempts.
 A session log would not know more: the cut-off attempt wrote no result event there either.
 A run recorded before 2026-12-09 13:14 UTC journaled the cumulative cost of a resumed session in each attempt, so the report counts such a session's earlier attempts again.

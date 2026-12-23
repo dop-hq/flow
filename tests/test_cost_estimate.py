@@ -11,7 +11,7 @@ from test_engine_and_cli import FakeHarness
 from typer.testing import CliRunner
 
 from dopflow.cli import app
-from dopflow.engine import StepEngine
+from dopflow.engine import ExecResult, StepEngine
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -19,6 +19,7 @@ from dopflow.journal import (
     RunCompletedEvent,
     RunStartedEvent,
     SessionBoundEvent,
+    session_totals,
 )
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult, TokenUsage
 from dopflow.routing import PolicyRouter
@@ -206,3 +207,76 @@ def test_status_shows_the_estimate_apart_from_the_measured_cost(tmp_path: Path) 
     assert state.cost_text == "$0.5000 + ~$0.0400 est."
     out = runner.invoke(app, ["status", "--runs-dir", str(runs)], env={"COLUMNS": "300"}).output
     assert "cost=$0.5000 + ~$0.0400 est." in out
+
+
+# ------------------------------------------------------------------ resumed sessions
+
+
+@pytest.mark.parametrize("billing", ["subscription", "api"])
+def test_a_session_resumed_twice_counts_each_cost_once(tmp_path: Path, billing: str) -> None:
+    wf = WorkflowSpec.model_validate(
+        {
+            "name": "est",
+            "tasks": {"provider": "yaml"},
+            "modules": {
+                "impl": {"type": "agent", "requires": "llm(task:standard)", "prompt": "do work"},
+                "gate": {"type": "exec", "cmd": "gate"},
+            },
+            "flows": {
+                "build": [{"use": "impl"}, {"use": "gate", "on_fail": {"goto": "impl", "session": "resume", "max": 2}}]
+            },
+        }
+    )
+    policy = PolicySpec.model_validate(
+        {
+            "accounts": {"claude-sub": {"harness": "claude", "billing": billing, "models": {"task": "opus"}}},
+            "routes": {"task:standard": ["claude-sub"]},
+        }
+    )
+    # the runner reports the cost of the whole session so far; the adapter returns this attempt's delta
+    cumulative = iter([0.20, 0.25, 0.30])
+    priors: list[float] = []
+
+    async def handler(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        priors.append(req.prior_cost_usd)
+        return SessionResult(ok=True, session_id="s-1", text="done", cost_usd=next(cumulative) - req.prior_cost_usd)
+
+    gate = iter([1, 1, 0])
+
+    async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        return ExecResult(next(gate))
+
+    engine = StepEngine(
+        wf,
+        runs_dir=tmp_path / "runs",
+        router=PolicyRouter(policy),
+        workspace=FakeWorkspaceProvider(tmp_path),
+        harness_factory=lambda name: FakeHarness(name, handler),
+        exec_runner=exec_runner,
+    )
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+    assert outcome.ok, outcome.error
+    assert priors == pytest.approx([0.0, 0.20, 0.25])
+
+    data = json.loads(runner.invoke(app, ["report", "--runs-dir", str(tmp_path / "runs"), "--json"]).output)
+    measured, estimated = (0.30, 0) if billing == "api" else (0, 0.30)
+    assert data["cost_usd"] == pytest.approx(measured)
+    assert data["cost_usd_estimated"] == pytest.approx(estimated)
+
+
+def test_report_counts_both_parts_of_a_session_and_marks_the_estimate(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    j = EventJournal(runs / "20260101T000000Z-aaaaaaaa")
+    j.append(RunStartedEvent(run_id=j.run_id, workflow="wf", entry="build", only_task="T-1"))
+    for cost, est in [(None, 0.1), (0.2, None)]:
+        j.append(NodeStartedEvent(node_id="build/implement", flow="build", step_id="implement", module="implement",
+                                  node_type="agent", task_id="T-1", harness="claude", account="a", model="m"))
+        j.append(SessionBoundEvent(node_id="build/implement", task_id="T-1", session_id="s-1"))
+        j.append(NodeCompletedEvent(node_id="build/implement", task_id="T-1", cost_usd=cost, cost_usd_estimated=est))
+    j.append(RunCompletedEvent(run_id=j.run_id, ok=True))
+
+    assert session_totals(j.read_events(), "s-1")[2] == pytest.approx(0.3)
+    data = json.loads(runner.invoke(app, ["report", "--runs-dir", str(runs), "--json"]).output)
+    cost = data["tasks"][0]["cost_usd"]
+    assert (cost["total"], cost["estimated_total"], cost["unknown"]) == (0.2, 0.1, [])
+    assert "$0.2000 + ~$0.1000 est." in runner.invoke(app, ["report", "--runs-dir", str(runs)]).output

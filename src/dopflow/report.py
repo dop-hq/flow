@@ -20,10 +20,11 @@ journaled; a journal without them falls back to searching `git log` in the commi
 Built from the run's journal (`events.jsonl`) alone; no session log is read, so the report knows no
 runner's log format. Nothing here writes to the run directory, the board or the repo.
 
-A session's cost is the sum of the per-attempt costs its node events journaled. A session whose
-runner reports no dollar cost (agy) but whose model has a price in the policy journaled an estimate
-(`cost_usd_estimated`): its node is listed under `cost_usd.estimated` and summed into
-`cost_usd_estimated`, apart from the measured total, and shown as `~$… est.`. A session with neither,
+A session's cost is the sum of the per-attempt costs its node events journaled. Estimated costs
+(`cost_usd_estimated`: a runner without a dollar cost whose model has a price in the policy, or any
+session of a `billing: subscription` account) are listed per node under `cost_usd.estimated` and summed
+into `cost_usd_estimated`, apart from the measured total, and shown as `~$… est.`; a session with
+both parts counts in both. A session with neither,
 or that was cut off before any attempt of it ended, has an unknown cost: its node is listed under
 `cost_usd.unknown` and counted in `cost_unknown_nodes`, never as $0.
 """
@@ -62,9 +63,8 @@ from dopflow.journal import (
     one_line,
     run_segments_ms,
     run_wall_clock_ms,
+    session_costs,
     session_estimates,
-    session_totals,
-    sessions_with_journaled_cost,
 )
 from dopflow.outputs import PARK_KEY, is_findings_key, is_verdicts_key
 from dopflow.protocols import TaskPark
@@ -200,12 +200,8 @@ def build_report(
     for ev in events:
         if isinstance(ev, SessionBoundEvent):
             session_node.setdefault(ev.session_id, node_key(ev.node_id, ev.task_id))
-    measured = sessions_with_journaled_cost(events)
-    # a session whose runner reported no dollar cost (agy) has an unknown cost, not $0
-    session_cost: dict[str, float | None] = {
-        sid: session_totals(events, sid)[2] if sid in measured else None for sid in session_node
-    }
-    # dopflow's estimate of a session without a measured cost, from its tokens and the policy's price
+    # a session's measured and estimated parts; a session with neither has an unknown cost, not $0
+    session_cost = session_costs(events)
     session_estimate = session_estimates(events)
 
     task_ids: list[str | None] = []
@@ -413,14 +409,12 @@ def build_report(
         for sid, nkey in session_node.items():
             if (task_id is None and "::" not in nkey) or (task_id is not None and nkey.startswith(f"{task_id}::")):
                 node_id = nkey.split("::", 1)[-1] if task_id is not None else nkey
-                cost = session_cost[sid]
-                if cost is None and sid in session_estimate:
+                if sid in session_cost:
+                    node_costs[node_id] = node_costs.get(node_id, 0.0) + session_cost[sid]
+                if sid in session_estimate:
                     node_estimates[node_id] = node_estimates.get(node_id, 0.0) + session_estimate[sid]
-                elif cost is None:
-                    if node_id not in unknown:
-                        unknown.append(node_id)
-                else:
-                    node_costs[node_id] = node_costs.get(node_id, 0.0) + cost
+                if sid not in session_cost and sid not in session_estimate and node_id not in unknown:
+                    unknown.append(node_id)
         for exec_node_id, exec_cost in exec_costs.items():
             node_costs[exec_node_id] = node_costs.get(exec_node_id, 0.0) + exec_cost
         outcome, park = _task_outcome(events, state, task_id)
