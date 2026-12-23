@@ -33,6 +33,7 @@ from dopflow.engine.file_tasks import FileTasksMixin
 from dopflow.engine.landing import LandingMixin
 from dopflow.engine.nodes import ExecRunner, NodeMixin, default_exec_runner
 from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
+from dopflow.engine.reconcile import BoardWritesMixin
 from dopflow.engine.resume_config import diff_run_config, module_fingerprint, unaccepted_changes
 from dopflow.engine.routing import HarnessSwitchMode, RoutingMixin, SleepFn
 from dopflow.engine.run_files import (
@@ -41,7 +42,7 @@ from dopflow.engine.run_files import (
     _running_code_checkout,
     _task_as_read,
 )
-from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, met_agent_criteria, open_criteria
+from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, met_agent_criteria
 from dopflow.engine.wave import UnitEnd, WaveMixin, _WaveStateFile
 from dopflow.harnesses import build_harness, resolve_harness
 from dopflow.journal import (
@@ -51,7 +52,7 @@ from dopflow.journal import (
     JournalEvent,
     MetCriteria,
     NodeCompletedEvent,
-    OpenHumanCriteriaEvent,
+    OwedTransition,
     PassEndedEvent,
     ReplayLog,
     ResumeChangesAcceptedEvent,
@@ -121,6 +122,9 @@ class RunOutcome(BaseModel):
     # a node delivered `task.park`: the run ended, neither ok nor failed, and the task waits for a person
     task_park: TaskPark | None = None
     error: str | None = None
+    # board transitions of this run that could not be written, apart from how the run ended
+    board_error: str | None = None
+    board_pending: dict[str, str] = Field(default_factory=dict)  # per task, the status a failed write left out
     landed: bool = False  # the land flow ran to its end: the lane landed on its base
     landed_tasks: list[str] = Field(default_factory=list)  # the tasks whose pass the land flow landed
     met_criteria: dict[str, MetCriteria] = Field(default_factory=dict)  # per task, met agent criteria from its pass
@@ -131,7 +135,8 @@ class RunOutcome(BaseModel):
 
 
 class StepEngine(
-    ContextMixin, NodeMixin, AgentMixin, RoutingMixin, EdgeMixin, LandingMixin, FileTasksMixin, WaveMixin
+    ContextMixin, NodeMixin, AgentMixin, RoutingMixin, EdgeMixin, LandingMixin, BoardWritesMixin, FileTasksMixin,
+    WaveMixin,
 ):
     """Executes a `WorkflowSpec` for one task, or as a wave run (`run_wave`), with journaled
     crash-resume.
@@ -253,6 +258,8 @@ class StepEngine(
         # the state file and the ended units of the wave run this engine runs
         self._wave_state: _WaveStateFile | None = None
         self._wave_units_ended: list[UnitEnd] = []
+        # the failed-unit transitions of closed unit runs, which the wave run's end owes
+        self._wave_owed_closed: list[OwedTransition] = []
         # how often a running wave reads the quota windows again for `scheduler.json`
         self.wave_state_refresh_s: float = 10.0
         # how often a running pool polls `wave_commands.jsonl` and `moves.jsonl`
@@ -625,6 +632,9 @@ class StepEngine(
         landed_tasks: list[str] = []
         tip: str | None = None
         residual_error = ""
+        # the board writes of the passes that ended ok, and the failed writes among them
+        owed: list[OwedTransition] = []
+        board_failed: list[tuple[OwedTransition, str]] = []
         # the tasks of the pass that failed, exhausted a loop or parked: they get that transition
         stopped_members: list[Task] = []
         packages: list[list[str]] = [[tid] for tid in task_ids]
@@ -721,10 +731,12 @@ class StepEngine(
                 self._journal_pass_ended(run, landed=landed)
             residual_error = self._pass_residual_note(run, journal)
             for member in members:
-                self._ok_transition(
-                    run, member, ok_event="success",
-                    landed=landed, residual_error=residual_error, resumed=pass_resumed, unit=unit,
+                item = self._owed_ok(
+                    run, member, event="success", landed=landed, residual_error=residual_error, unit=unit
                 )
+                owed.append(item)
+                if failed := self._try_owed(item, member, journal, run.outputs, fresh=not pass_resumed):
+                    board_failed.append((item, f"{member.id}: {failed}"))
             if landed:
                 landed_tasks.extend(m.id for m in members)
                 landed_tasks.extend(self._kept_on_lane(only_task, journal, unit, task_ids, landed_tasks))
@@ -762,6 +774,50 @@ class StepEngine(
 
         if ok and landed:
             self._warn_landed_dirty(run)
+        # the board writes this end of the run owes, journaled with it so that a later start can make
+        # up the ones a crash or a failing board leaves out
+        final: list[tuple[OwedTransition, Task]] = []
+        if self.tasks is not None and ok:
+            ok_event = self.workflow.tasks.transitions.ok_event(landed and unit is None)
+            for member in members:
+                item = self._owed_ok(
+                    run, member, event=ok_event, landed=landed, residual_error=residual_error, unit=unit
+                )
+                final.append((item, member))
+        elif self.tasks is not None and failure is not None:
+            event: Literal["failure", "exhausted"] = "exhausted" if failure.exhausted else "failure"
+            # every task of the failed pass gets the transition; a failed plan started none
+            for member in stopped_members:
+                item = OwedTransition(
+                    task_id=member.id,
+                    event=event,
+                    note=f"dopflow run {journal.run_id} {event}: {truncate_tail(error or '', 500)}",
+                    reason=error or "",
+                    findings=failure.findings,
+                )
+                final.append((item, member))
+        elif self.tasks is not None and task_park is not None:
+            # a park stops the whole package: every task of it waits for the person
+            for member in stopped_members:
+                item = OwedTransition(
+                    task_id=member.id,
+                    event="parked",
+                    note=f"dopflow run {journal.run_id} parked ({task_park.kind}): {truncate_tail(task_park.reason, 500)}",
+                    reason=task_park.reason,
+                    kind=task_park.kind,
+                )
+                final.append((item, member))
+        owed.extend(item for item, _ in final)
+        for item in self._owed_left_out(journal):
+            owed.append(item)
+            records = [
+                ev
+                for ev in journal.read_events()
+                if isinstance(ev, BoardTransitionEvent) and ev.task_id == item.task_id and ev.task_event == "parked"
+            ]
+            if records and not any(ev.ok for ev in records):
+                board_failed.append((item, f"{item.task_id}: board transition parked failed: {records[-1].error}"))
+
         # the run's duration sums its segments: the ones before this start come from the journal
         prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
         elapsed_ms = prior_ms + int((time.monotonic() - started_monotonic) * 1000)
@@ -773,48 +829,17 @@ class StepEngine(
                 error=error,
                 park=task_park,
                 landed_tasks=landed_tasks,
+                board_owed=[item for item in owed if self._configured(item)],
             )
         )
         final_state = journal.reconstruct()
-        if ok and self.tasks is not None:
-            for member in members:
-                self._ok_transition(
-                    run, member, ok_event=self.workflow.tasks.transitions.ok_event(landed and unit is None),
-                    landed=landed, residual_error=residual_error, resumed=pass_resumed, unit=unit,
-                )
-        elif failure is not None and self.tasks is not None:
-            event: TaskEvent = "exhausted" if failure.exhausted else "failure"
-            # every task of the failed pass gets the transition; a failed plan started none
-            for member in stopped_members:
-                ctx = self._context(member, fresh=not pass_resumed, outputs=outputs, journal=journal)
-                try:
-                    self._apply_task_transition(
-                        event,
-                        member,
-                        ctx,
-                        journal=journal,
-                        note=f"dopflow run {journal.run_id} {event}: {truncate_tail(error or '', 500)}",
-                        reason=error or "",
-                        findings=failure.findings,
-                    )
-                except Exception as exc:  # noqa: BLE001 - the board write must not hide why the run failed
-                    error = f"{error}; board transition {event} failed: {exc}"
-        elif task_park is not None and self.tasks is not None:
-            # a park stops the whole package: every task of it waits for the person
-            for member in stopped_members:
-                ctx = self._context(member, fresh=not pass_resumed, outputs=outputs, journal=journal)
-                try:
-                    self._apply_task_transition(
-                        "parked",
-                        member,
-                        ctx,
-                        journal=journal,
-                        note=f"dopflow run {journal.run_id} parked ({task_park.kind}): {truncate_tail(task_park.reason, 500)}",
-                        reason=task_park.reason,
-                        kind=task_park.kind,
-                    )
-                except Exception as exc:  # noqa: BLE001 - a failed board write leaves the run parked
-                    error = f"board transition parked failed: {exc}"
+        for item, member in final:
+            if failed := self._try_owed(item, member, journal, outputs, fresh=not pass_resumed):
+                if not ok:
+                    error = f"{error}; {failed}" if error else failed
+                else:
+                    board_failed.append((item, f"{member.id}: {failed}"))
+        board_error = "; ".join(text for _, text in board_failed) or None
 
         self._post_run_summary(task, journal, ws.path)
         self._notify_run_ended(
@@ -841,12 +866,29 @@ class StepEngine(
             error=error,
             landed=landed and ok,
             landed_tasks=landed_tasks,
+            board_error=board_error,
+            board_pending=self._pending_statuses([item for item, _ in board_failed]),
             met_criteria=met_criteria,
             events_path=journal.events_path,
             state=final_state,
             resume_plan=resume_plan,
             resume_changes=resume_changes,
         )
+
+    def _pending_statuses(self, failed: list[OwedTransition]) -> dict[str, str]:
+        """Per task of a failed board write, the status the write would have set."""
+        pending: dict[str, str] = {}
+        for item in failed:
+            event: TaskEvent = item.event
+            if event == "landed":
+                try:
+                    event = self._event_of(item, self._read_task(item.task_id))
+                except Exception as exc:  # noqa: BLE001 - a board that cannot be read leaves the dependants waiting
+                    logger.warning("cannot read task %s for its pending status: %s", item.task_id, exc)
+                    continue
+            if (transition := self.workflow.tasks.transitions.for_event(event)) is not None:
+                pending[item.task_id] = transition.to
+        return pending
 
     def _arm_of(self, unit: UnitLink, task: Task) -> str:
         """What the experiments decide for `task`: the flow its pass walks and the arm of each
@@ -1058,54 +1100,6 @@ class StepEngine(
         except Exception as exc:  # noqa: BLE001 - best effort: the board write must not undo an ok run
             return f"; posting the residual findings note failed: {exc}"
         return ""
-
-    def _ok_transition(
-        self,
-        run: LiveRun,
-        task: Task,
-        *,
-        ok_event: TaskEvent,
-        landed: bool,
-        residual_error: str,
-        resumed: bool,
-        unit: UnitLink | None,
-    ) -> None:
-        """What a pass that ended ok writes to the board: the open human criteria it leaves, the
-        criteria its review met, and the `ok_event` transition. A pass the journal already holds a
-        transition of (a resumed unit run replays it) writes nothing again."""
-        if self.tasks is None:
-            return
-        journal, outputs = run.journal, run.outputs
-        if any(
-            isinstance(ev, BoardTransitionEvent) and ev.task_id == task.id and ev.task_event in ("success", "landed")
-            for ev in journal.read_events()
-        ):
-            return
-        checklists = {"ac": task.criteria, "dod": task.dod}
-        open_human = [
-            f"{kind} #{item.number} {item.text}"
-            for kind, items in checklists.items()
-            for item in items
-            if item.verifier == "human" and not item.checked
-        ]
-        if open_human:
-            journal.append(OpenHumanCriteriaEvent(task_id=task.id, items=open_human))
-        where = " on the wave lane" if unit is not None else ""
-        note = f"dopflow run {journal.run_id} ok{f', landed{where}' if landed else ''}{residual_error}"
-        met = met_agent_criteria(task, outputs.get("review.criteria"), package=len(run.members) > 1)
-        open_items = open_criteria(task, met)
-        if ok_event == "landed" and self.workflow.tasks.transitions.for_event("landed") is not None and open_items:
-            ok_event = "success"
-            note += f"; open criteria: {'; '.join(open_items)}"
-        transition = self.workflow.tasks.transitions.for_event(ok_event)
-        if transition is not None and (met.ac or met.dod) and "can_check_criteria" in self.tasks.capabilities:
-            try:
-                with self._board_lock:
-                    self.tasks.check_criteria(task.id, met.ac, met.dod)
-            except Exception as exc:  # noqa: BLE001 - best effort: the board write must not undo an ok run
-                note += f"; checking criteria failed: {exc}"
-        ctx = self._context(task, fresh=not resumed, outputs=outputs, journal=journal)
-        self._apply_task_transition(ok_event, task, ctx, journal=journal, note=note)
 
     async def _run_switch(self, run: LiveRun, *, flow_name: str, step: StepSpec) -> None:
         """Select and run the case flow for `step.by`, journaling `switch_taken` before its first

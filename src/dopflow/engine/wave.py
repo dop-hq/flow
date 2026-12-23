@@ -51,7 +51,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 
 from dopflow import __version__
-from dopflow.engine.context import _task_context
 from dopflow.engine.edges import _FAILURE_KEYS, truncate_tail
 from dopflow.engine.errors import (
     IntakeRefused,
@@ -64,15 +63,15 @@ from dopflow.engine.host import EngineHost
 from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
 from dopflow.engine.resume_config import unaccepted_changes
 from dopflow.engine.run_files import _journal_source_changes, _keep_source, _running_code_checkout
-from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, open_criteria
+from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo
 from dopflow.journal import (
     STATE_FILE,
     ConfigChange,
     EventJournal,
     JournalEvent,
     KeptOut,
-    LandedHeldEvent,
     MetCriteria,
+    OwedTransition,
     PoolEndedEvent,
     PoolIntakeEvent,
     PoolOrderEvent,
@@ -119,6 +118,7 @@ from dopflow.validation import all_prompt_texts
 from dopflow.wave_commands import (
     POOL_COMMANDS,
     WaveAddCommand,
+    WaveCommand,
     WaveDropCommand,
     WaveMoveCommand,
     WaveRefreshCommand,
@@ -136,6 +136,9 @@ log = logging.getLogger(__name__)
 
 WAVE_UNITS = "wave.units"
 """The `items:` of a pool that runs the wave's own units."""
+
+_COMMAND_TRIES = 5
+"""How often a pool tries a wave command that raises before it rejects it."""
 
 _PoolWaitHook = Callable[
     [dict[asyncio.Task["UnitEnd"], str], float],
@@ -169,6 +172,7 @@ class UnitEnd(BaseModel):
     landed: bool
     status: str
     error: str | None = None
+    board_error: str | None = None  # board writes of the unit run that failed, apart from how it ended
     parked_account: str | None = None  # status `interrupted`: the account the unit run waits for
     parked_until: int | None = None  # when that account frees up, epoch seconds
     landed_tasks: list[str] = Field(default_factory=list)  # the unit's tasks that reached the wave lane
@@ -186,6 +190,7 @@ class WaveOutcome(BaseModel):
     parked_account: str | None = None
     parked_until: int | None = None
     error: str | None = None
+    board_error: str | None = None  # the wave's own board writes that failed, apart from how it ended
     units: list[UnitEnd] = Field(default_factory=list)
     events_path: Path
     state: RunState
@@ -372,6 +377,7 @@ class WaveMixin(EngineHost):
         _wave_state: _WaveStateFile | None
         wave_state_refresh_s: float
         _wave_units_ended: list[UnitEnd]
+        _wave_owed_closed: list[OwedTransition]
         wave_poll_s: float
         intake_poll_s: float
         _wave_only: bool
@@ -521,6 +527,7 @@ class WaveMixin(EngineHost):
         state_file = _WaveStateFile(self, "")
         state_file.refuse_if_taken()  # first: a wave another process runs is no interrupted one
         self.refuse_wave()
+        self.reconcile_board()
         waiting = self.wave_to_continue(resume=resume)
         if waiting is None and resume:
             raise NoWaveToResume("no interrupted or failed wave run to continue; dop run starts a new wave")
@@ -677,6 +684,7 @@ class WaveMixin(EngineHost):
             self._notify_round_started(journal, units)
         run_units: list[UnitEnd] = []
         self._wave_units_ended = run_units
+        self._wave_owed_closed = []
 
         ok = True
         error: str | None = None
@@ -740,15 +748,17 @@ class WaveMixin(EngineHost):
             self._warn_landed_dirty(run)
         # the wave's duration sums its segments: the ones before this start come from the journal
         prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
+        owed = self._wave_owed(run, ok=ok, landed=landed, error=error)
         journal.append(
             RunCompletedEvent(
                 run_id=journal.run_id,
                 ok=ok,
                 duration_ms=prior_ms + int((time.monotonic() - started_monotonic) * 1000),
                 error=error,
+                board_owed=[*self._wave_owed_closed, *owed],
             )
         )
-        error = self._wave_transitions(run, ok=ok, landed=landed, error=error)
+        board_error = self._wave_transitions(run, owed)
         self._notify_round_ended(run, ok=ok, landed=landed and ok, error=error, units=units)
         self._release_lane(task, ws, journal, ok=ok, landed=landed)
         state_file.write(stopped=True, stop_reason="the wave ended " + ("ok" if ok else "failed"))
@@ -757,84 +767,54 @@ class WaveMixin(EngineHost):
             ok=ok,
             landed=landed and ok,
             error=error,
+            board_error=board_error,
             units=run_units,
             events_path=journal.events_path,
             state=journal.reconstruct(),
         )
 
-    def _wave_transitions(self, run: LiveRun, *, ok: bool, landed: bool, error: str | None) -> str | None:
-        """Apply `landed` to every task that landed on the wave lane once the wave landed on its
-        base, or `failure` with a note naming the wave run once the wave failed; returns the
-        wave's error with any failed board write added."""
+    def _wave_owed(self, run: LiveRun, *, ok: bool, landed: bool, error: str | None) -> list[OwedTransition]:
+        """What the wave run's end owes the tasks that landed on the wave lane: `landed` once the
+        wave landed on its base, `failure` with a note naming the wave run once the wave failed."""
         assert run.wave is not None
-        if self.tasks is None or not run.wave.landed_tasks or (ok and not landed):
-            return error
+        if self.tasks is None or (ok and not landed):
+            return []
         wave_id = run.journal.run_id
-        landed_transition = self.workflow.tasks.transitions.for_event("landed")
-        for unit_id in run.wave.landed_tasks:
-            try:
-                task = self.tasks.get_task(unit_id)
-                ctx = self._wave_task_context(run, task)
-                if ok:
-                    if landed_transition is None:
-                        continue
-                    open_items = open_criteria(task, run.wave.met_criteria.get(unit_id))
-                    if open_items:
-                        note = f"dopflow wave run {wave_id} landed; open criteria: {'; '.join(open_items)}"
-                        append_note = getattr(self.tasks, "append_note", None)
-                        noted = False
-                        try:
-                            if append_note is not None:
-                                with self._board_lock:
-                                    append_note(task.id, note)
-                                noted = True
-                            elif "can_comment" in self.tasks.capabilities:
-                                with self._board_lock:
-                                    self.tasks.add_comment(task.id, note)
-                                noted = True
-                        except Exception as exc:
-                            run.journal.append(
-                                LandedHeldEvent(
-                                    task_id=task.id,
-                                    items=open_items,
-                                    noted=False,
-                                    error=str(exc) or type(exc).__name__,
-                                )
-                            )
-                            raise
-                        run.journal.append(LandedHeldEvent(task_id=task.id, items=open_items, noted=noted))
-                    else:
-                        self._apply_task_transition(
-                            "landed", task, ctx, journal=run.journal, note=f"dopflow wave run {wave_id} landed"
-                        )
-                else:
-                    reason = error or "the wave failed"
-                    self._apply_task_transition(
-                        "failure",
-                        task,
-                        ctx,
-                        journal=run.journal,
-                        note=f"dopflow wave run {wave_id} failed: {truncate_tail(reason, 500)}",
-                        reason=reason,
-                    )
-            except Exception as exc:  # noqa: BLE001 - one failed board write must not hide the others
-                note = f"board transition of {unit_id} failed: {exc}"
-                error = f"{error}; {note}" if error else note
-        return error
+        reason = error or "the wave failed"
+        owed: list[OwedTransition] = []
+        for task_id in run.wave.landed_tasks:
+            if ok:
+                item = OwedTransition(
+                    task_id=task_id, event="landed", met=run.wave.met_criteria.get(task_id, MetCriteria())
+                )
+                if self.workflow.tasks.transitions.for_event("landed") is None:
+                    continue
+            else:
+                item = OwedTransition(
+                    task_id=task_id,
+                    event="failure",
+                    note=f"dopflow wave run {wave_id} failed: {truncate_tail(reason, 500)}",
+                    reason=reason,
+                )
+                if not self._configured(item):
+                    continue
+            owed.append(item)
+        return owed
 
-    def _wave_task_context(self, run: LiveRun, task: Task) -> dict[str, Any]:
-        """The template context of a board write the wave makes for `task`: the task's own, since
-        the wave run's context has no task."""
+    def _wave_transitions(self, run: LiveRun, owed: list[OwedTransition]) -> str | None:
+        """Write what the wave's end owes; the board errors, one failed write hiding no other."""
         assert run.wave is not None
-        return _task_context(
-            task,
-            fresh=True,
-            outputs=dict(run.outputs),
-            run_dir=run.journal.run_dir,
-            journal=run.journal,
-            modules=self.workflow.modules,
-            extra={"wave": run.wave.context()},
-        )
+        errors: list[str] = []
+        for item in owed:
+            assert self.tasks is not None
+            try:
+                task = self.tasks.get_task(item.task_id)
+            except Exception as exc:  # noqa: BLE001 - one failed board read must not hide the others
+                errors.append(f"{item.task_id}: board transition {item.event} failed: {exc}")
+                continue
+            if failed := self._try_owed(item, task, run.journal, run.outputs, fresh=True, wave=run.wave):
+                errors.append(f"{item.task_id}: {failed}")
+        return "; ".join(errors) or None
 
     # -------------------------------------------------------------- pools
 
@@ -1094,109 +1074,135 @@ class WaveMixin(EngineHost):
                 return ordered
             return pool_start_order({u: tasks[u] for u in waiting}, order)
 
+        # commands that failed to apply: how often, and when the pool tries them again
+        failures: dict[str, int] = {}
+        retry_at: dict[str, float] = {}
+
         def apply_commands() -> None:
-            nonlocal manual_order
-            for cmd in open_wave_commands(run.journal.run_dir):
-                if cmd.node_id != nid:
+            try:
+                commands = open_wave_commands(run.journal.run_dir)
+            except Exception as exc:  # noqa: BLE001 - the next poll reads the file again
+                log.warning("pool '%s' cannot read its wave commands: %s", step.step_id, exc)
+                return
+            for cmd in commands:
+                if cmd.node_id != nid or time.monotonic() < retry_at.get(cmd.id, 0.0):
                     continue
-                if isinstance(cmd, WaveAddCommand):
-                    if cmd.unit in units:
-                        mark_wave_command_done(run.journal.run_dir, cmd.id, applied=False, reason="unit already in pool")
-                        continue
-                    if self.tasks is None:
-                        unit_id = cmd.unit
-                        found_tasks = [Task(id=t, title=t) for t in (cmd.tasks or [cmd.unit])]
-                    else:
-                        self._read_board_again()
-                        try:
-                            task = self.tasks.get_task(cmd.task_id)
-                        except KeyError:
-                            mark_wave_command_done(
-                                run.journal.run_dir, cmd.id, applied=False, reason=f"{cmd.task_id} not on the board"
-                            )
-                            continue
-                        if (reason := self.rules.intake(task)) is not None:
-                            mark_wave_command_done(
-                                run.journal.run_dir, cmd.id, applied=False, reason=f"intake refused: {reason}"
-                            )
-                            continue
-                        admitted, _ = select_tasks(self.tasks.list_tasks(), self.rules)
-                        formed = [u for u in self.rules.units(admitted) if cmd.task_id in u.tasks]
-                        if not formed:
-                            mark_wave_command_done(
-                                run.journal.run_dir, cmd.id, applied=False, reason=f"{cmd.task_id} formed no unit"
-                            )
-                            continue
-                        unit_id = formed[0].id
-                        if unit_id in units:
-                            mark_wave_command_done(
-                                run.journal.run_dir, cmd.id, applied=False, reason="unit already in pool"
-                            )
-                            continue
-                        by_id = {t.id: t for t in admitted}
-                        try:
-                            found_tasks = in_dependency_order([by_id[i] for i in formed[0].tasks])
-                        except ValueError as exc:
-                            mark_wave_command_done(run.journal.run_dir, cmd.id, applied=False, reason=str(exc))
-                            continue
-                    tids = [t.id for t in found_tasks]
-                    units.append(unit_id)
-                    pending.append(unit_id)
-                    tasks[unit_id] = found_tasks
-                    if tids != [unit_id]:
-                        unit_tasks[unit_id] = tids
-                    for tid in tids:
-                        task_units[tid] = unit_id
-                    if manual_order is not None and unit_id not in manual_order:
-                        manual_order.append(unit_id)
-                    dropped.difference_update(tids)
-                    run.journal.append(
-                        PoolUnitAddedEvent(
-                            node_id=nid, unit=unit_id, unit_tasks=tids if tids != [unit_id] else [], source="add"
-                        )
+                try:
+                    apply_command(cmd)
+                except Exception as exc:  # noqa: BLE001 - a command must not cancel the running units
+                    failures[cmd.id] = failures.get(cmd.id, 0) + 1
+                    log.warning(
+                        "pool '%s' cannot apply %s (try %d of %d): %s",
+                        step.step_id, cmd.event, failures[cmd.id], _COMMAND_TRIES, exc,
                     )
-                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
-                elif isinstance(cmd, WaveDropCommand):
-                    if cmd.unit not in pending or cmd.unit in resume_runs:
-                        mark_wave_command_done(
-                            run.journal.run_dir, cmd.id, applied=False, reason="unit is not waiting"
-                        )
+                    if failures[cmd.id] < _COMMAND_TRIES:
+                        retry_at[cmd.id] = time.monotonic() + self.wave_poll_s
                         continue
-                    pending.remove(cmd.unit)
-                    if cmd.unit in units:
-                        units.remove(cmd.unit)
-                    removed_tasks = unit_tasks.pop(cmd.unit, [cmd.unit])
-                    tasks.pop(cmd.unit, None)
-                    dropped.update(removed_tasks)
-                    for tid in removed_tasks:
-                        task_units.pop(tid, None)
-                    if manual_order is not None and cmd.unit in manual_order:
-                        manual_order.remove(cmd.unit)
-                    run.journal.append(PoolUnitDroppedEvent(node_id=nid, unit=cmd.unit))
-                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
-                elif isinstance(cmd, WaveRefreshCommand):
-                    back = load("refresh")
                     mark_wave_command_done(
-                        run.journal.run_dir,
-                        cmd.id,
-                        applied=bool(back),
-                        reason=None if back else "the intake admits no new unit and none that did not land",
+                        run.journal.run_dir, cmd.id, applied=False,
+                        reason=f"failed {_COMMAND_TRIES} times: {exc}",
                     )
-                elif isinstance(cmd, WaveMoveCommand):
-                    if cmd.unit not in pending or cmd.unit in resume_runs:
+
+        def apply_command(cmd: WaveCommand) -> None:
+            nonlocal manual_order
+            if isinstance(cmd, WaveAddCommand):
+                if cmd.unit in units:
+                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=False, reason="unit already in pool")
+                    return
+                if self.tasks is None:
+                    unit_id = cmd.unit
+                    found_tasks = [Task(id=t, title=t) for t in (cmd.tasks or [cmd.unit])]
+                else:
+                    self._read_board_again()
+                    try:
+                        task = self.tasks.get_task(cmd.task_id)
+                    except KeyError:
                         mark_wave_command_done(
-                            run.journal.run_dir, cmd.id, applied=False, reason="unit is not waiting"
+                            run.journal.run_dir, cmd.id, applied=False, reason=f"{cmd.task_id} not on the board"
                         )
-                        continue
-                    cur = waiting_order()
-                    idx = cur.index(cmd.unit)
-                    new_idx = max(0, idx - 1) if cmd.direction == "up" else min(len(cur) - 1, idx + 1)
-                    cur.insert(new_idx, cur.pop(idx))
-                    manual_order = cur
-                    run.journal.append(
-                        PoolUnitMovedEvent(node_id=nid, unit=cmd.unit, direction=cmd.direction, order=list(cur))
+                        return
+                    if (reason := self.rules.intake(task)) is not None:
+                        mark_wave_command_done(
+                            run.journal.run_dir, cmd.id, applied=False, reason=f"intake refused: {reason}"
+                        )
+                        return
+                    admitted, _ = select_tasks(self.tasks.list_tasks(), self.rules)
+                    formed = [u for u in self.rules.units(admitted) if cmd.task_id in u.tasks]
+                    if not formed:
+                        mark_wave_command_done(
+                            run.journal.run_dir, cmd.id, applied=False, reason=f"{cmd.task_id} formed no unit"
+                        )
+                        return
+                    unit_id = formed[0].id
+                    if unit_id in units:
+                        mark_wave_command_done(
+                            run.journal.run_dir, cmd.id, applied=False, reason="unit already in pool"
+                        )
+                        return
+                    by_id = {t.id: t for t in admitted}
+                    try:
+                        found_tasks = in_dependency_order([by_id[i] for i in formed[0].tasks])
+                    except ValueError as exc:
+                        mark_wave_command_done(run.journal.run_dir, cmd.id, applied=False, reason=str(exc))
+                        return
+                tids = [t.id for t in found_tasks]
+                units.append(unit_id)
+                pending.append(unit_id)
+                tasks[unit_id] = found_tasks
+                if tids != [unit_id]:
+                    unit_tasks[unit_id] = tids
+                for tid in tids:
+                    task_units[tid] = unit_id
+                if manual_order is not None and unit_id not in manual_order:
+                    manual_order.append(unit_id)
+                dropped.difference_update(tids)
+                run.journal.append(
+                    PoolUnitAddedEvent(
+                        node_id=nid, unit=unit_id, unit_tasks=tids if tids != [unit_id] else [], source="add"
                     )
-                    mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
+                )
+                mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
+            elif isinstance(cmd, WaveDropCommand):
+                if cmd.unit not in pending or cmd.unit in resume_runs:
+                    mark_wave_command_done(
+                        run.journal.run_dir, cmd.id, applied=False, reason="unit is not waiting"
+                    )
+                    return
+                pending.remove(cmd.unit)
+                if cmd.unit in units:
+                    units.remove(cmd.unit)
+                removed_tasks = unit_tasks.pop(cmd.unit, [cmd.unit])
+                tasks.pop(cmd.unit, None)
+                dropped.update(removed_tasks)
+                for tid in removed_tasks:
+                    task_units.pop(tid, None)
+                if manual_order is not None and cmd.unit in manual_order:
+                    manual_order.remove(cmd.unit)
+                run.journal.append(PoolUnitDroppedEvent(node_id=nid, unit=cmd.unit))
+                mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
+            elif isinstance(cmd, WaveRefreshCommand):
+                back = load("refresh")
+                mark_wave_command_done(
+                    run.journal.run_dir,
+                    cmd.id,
+                    applied=bool(back),
+                    reason=None if back else "the intake admits no new unit and none that did not land",
+                )
+            elif isinstance(cmd, WaveMoveCommand):
+                if cmd.unit not in pending or cmd.unit in resume_runs:
+                    mark_wave_command_done(
+                        run.journal.run_dir, cmd.id, applied=False, reason="unit is not waiting"
+                    )
+                    return
+                cur = waiting_order()
+                idx = cur.index(cmd.unit)
+                new_idx = max(0, idx - 1) if cmd.direction == "up" else min(len(cur) - 1, idx + 1)
+                cur.insert(new_idx, cur.pop(idx))
+                manual_order = cur
+                run.journal.append(
+                    PoolUnitMovedEvent(node_id=nid, unit=cmd.unit, direction=cmd.direction, order=list(cur))
+                )
+                mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
 
         def load(source: Literal["refresh", "intake"]) -> list[str]:
             """Take in what the intake admits now: units the pool has not held, landed ones with new
@@ -1277,8 +1283,16 @@ class WaveMixin(EngineHost):
                 run.journal.append(PoolStoppingEvent(node_id=nid, stopping=stopping))
                 state.write()
 
-        def has_open_commands() -> bool:
-            return any(c.node_id == nid for c in open_wave_commands(run.journal.run_dir))
+        def has_open_commands(*, due: bool = False) -> bool:
+            """Whether a command waits; with `due`, one the pool tries now."""
+            try:
+                return any(
+                    c.node_id == nid and not (due and time.monotonic() < retry_at.get(c.id, 0.0))
+                    for c in open_wave_commands(run.journal.run_dir)
+                )
+            except Exception as exc:  # noqa: BLE001 - the next poll reads the file again
+                log.warning("pool '%s' cannot read its wave commands: %s", step.step_id, exc)
+                return False
 
         def load_due() -> bool:
             return (
@@ -1289,7 +1303,7 @@ class WaveMixin(EngineHost):
 
         async def wait_for_running(move_stamp: int) -> None:
             while True:
-                if has_open_commands() or stop_changed() or load_due() or moves_stamp(self.runs_dir) != move_stamp:
+                if has_open_commands(due=True) or stop_changed() or load_due() or moves_stamp(self.runs_dir) != move_stamp:
                     return
                 if (hook := _pool_wait_hook.get()) is not None:
                     finished = await hook(running, self.wave_poll_s)
@@ -1383,6 +1397,8 @@ class WaveMixin(EngineHost):
                     pending.clear()
                     if not has_open_commands():
                         break
+                    if not has_open_commands(due=True):
+                        await asyncio.sleep(self.wave_poll_s)  # a command waits for its next try
                     continue
                 await wait_for_running(move_stamp)
         finally:
@@ -1501,17 +1517,16 @@ class WaveMixin(EngineHost):
         if self.tasks is None:
             return
         reason = end.error or "the unit run was closed"
-        try:
-            self._apply_task_transition(
-                "failure",
-                task,
-                self._wave_task_context(run, task),
-                journal=run.journal,
-                note=f"dopflow wave run {run.journal.run_id}: {truncate_tail(reason, 500)}",
-                reason=reason,
-            )
-        except Exception as exc:  # noqa: BLE001 - the unit counts as not landed whatever the board says
-            end.error = f"{reason}; board transition failure failed: {exc}"
+        item = OwedTransition(
+            task_id=task.id,
+            event="failure",
+            note=f"dopflow wave run {run.journal.run_id}: {truncate_tail(reason, 500)}",
+            reason=reason,
+        )
+        if self._configured(item):
+            self._wave_owed_closed.append(item)
+        # the unit counts as not landed whatever the board says
+        end.board_error = self._try_owed(item, task, run.journal, run.outputs, fresh=True, wave=run.wave)
 
     def _until_s(self, until: int | None) -> int | None:
         """Seconds from now until `until` (epoch seconds), by the router's clock."""
@@ -1731,6 +1746,7 @@ class WaveMixin(EngineHost):
             landed=outcome.ok and outcome.landed,
             status=status,
             error=outcome.error,
+            board_error=outcome.board_error,
             parked_account=outcome.parked_account,
             parked_until=outcome.parked_until,
             landed_tasks=outcome.landed_tasks,

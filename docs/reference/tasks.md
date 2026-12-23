@@ -213,6 +213,40 @@ Each applied transition journals `board_transition` with the task, the task even
 An event set to null journals nothing.
 `dop report` shows each task's last transition.
 
+### Failed and missing board writes
+
+A board write that fails changes no run's outcome: a landed task stays landed, its unit's dependants start, and a later write is still attempted.
+A failed `success` or `landed` write is reported apart from the run's error, as `board error:`.
+A failed `failure`, `exhausted` or `parked` write of a run is added to that run's `error:`.
+The scheduler treats a task whose write failed as having the status the write would have set.
+
+The `run_completed` event lists the transitions that end of the run owes (`board_owed`), before the first of them is written.
+`dop run` and `dop resume` write the ones no journal records as written, for every ended run of the workflow in the runs directory, before they start or continue anything.
+
+```mermaid
+flowchart TD
+    E["run_completed journals board_owed"] --> W{"board write succeeds?"}
+    W -->|yes| D["board_transition ok"]
+    W -->|"fails, or dop dies"| M["missing"]
+    M -->|"next dop run or dop resume"| O{"a later run or transition of the task?"}
+    O -->|yes| S["nothing written"]
+    O -->|no| B{"status on the board?"}
+    B -->|"as dopflow left it"| D
+    B -->|"already the target"| P["only labels are written"]
+    B -->|"another"| X["board_transition superseded"]
+```
+
+Nothing is written twice:
+
+- the parts of a failed write that succeeded (`applied`: `status`, `labels`, `comment`) are not repeated;
+- a status the board already shows is not written again, nor are its note and comment;
+- a task the board moved since dopflow last wrote it is left alone, and the journal records `superseded`;
+- a later run of the task, or a later transition, leaves the older one unwritten;
+- a run another process owns is left to it.
+
+A write that fails again is tried at the next start.
+A journal without `board_owed` owes nothing.
+
 ## Parking a task
 
 A session that meets a question only a person can answer parks its task instead of failing.

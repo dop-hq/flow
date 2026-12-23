@@ -55,6 +55,15 @@ def open_criteria(task: Task, met: MetCriteria | None) -> list[str]:
 
 
 @dataclass
+class BoardReplay:
+    """How to make up a board write an ended run owes without writing anything twice."""
+
+    owed_from: str  # the `ts` of the `run_completed` that owes it
+    applied: set[str]  # the writes its failed attempts made
+    last_status: str | None  # the status dopflow last wrote for the task
+
+
+@dataclass
 class WaveInfo:
     """A wave run as its steps and its unit runs see it: `wave.id` (the wave run's id) and
     `wave.units` (its units as the intake admitted them when it started)."""

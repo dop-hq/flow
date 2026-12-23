@@ -84,6 +84,7 @@ class UnitResult(BaseModel):
     parked_until: int | None = None  # when that account frees up, epoch seconds
     task_park: TaskPark | None = None  # a node delivered `task.park`: the task waits for a person
     error: str | None = None
+    board_error: str | None = None  # board writes of the run that failed, apart from how it ended
 
     @property
     def status(self) -> str:
@@ -167,6 +168,8 @@ class Scheduler:
         self._units: dict[str, dict[str, Any]] = {}
         self._waiting: list[tuple[Task, str]] = []
         self._moved: set[str] = set()
+        # the status each failed board write of this scheduler's runs would have set, by task
+        self._board_pending: dict[str, str] = {}
         self._results: list[UnitResult] = []
         self._stop_reason: str | None = None
         self._parked: list[UnitResult] = []
@@ -208,6 +211,8 @@ class Scheduler:
         except ActorMissing as exc:
             raise SchedulerRefused(str(exc)) from exc
         self._claim_state()
+        if self.engine.reconcile_board():
+            self.engine._commit_board("dopflow run: board reconciled with the journals")
         self._resumable = self._interrupted_units()
         sem = asyncio.Semaphore(self.lanes())
         try:
@@ -299,7 +304,10 @@ class Scheduler:
         if not self.pick_new:
             self._waiting = []
             return []
-        board = self.tasks.list_tasks()
+        board = [
+            t.model_copy(update={"status": self._board_pending[t.id]}) if t.id in self._board_pending else t
+            for t in self.tasks.list_tasks()
+        ]
         admitted, _ = select_tasks(board, self.rules)
         admitted = [t for t in admitted if t.id not in self._attempted]
         # running: this scheduler's lanes and every task the board shows in progress (as `dop plan`)
@@ -417,7 +425,9 @@ class Scheduler:
                     parked_until=outcome.parked_until,
                     task_park=outcome.task_park,
                     error=outcome.error,
+                    board_error=outcome.board_error,
                 )
+                self._board_pending.update(outcome.board_pending)
             self._results.append(result)
             if result.parked:  # stops this run only; the other lanes go on
                 self._parked.append(result)

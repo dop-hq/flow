@@ -34,6 +34,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `run_completed` lists the board transitions the run owes (`board_owed`), and `dop run` and `dop resume` write the ones a crash or a failing board left out. A failed `success` or `landed` write leaves the run's outcome alone and prints as `board error:`. `board_transition` gains `applied`, `owed_from` and `superseded`. Runs journaled without `board_owed` owe nothing.
+
 - A run whose landed lane holds uncommitted changes journals `landed_dirty`, and `dop run`, `dop status` and `dop report` warn about it.
   An older dopflow cannot read a journal that holds `landed_dirty`.
   Nothing needs migrating.

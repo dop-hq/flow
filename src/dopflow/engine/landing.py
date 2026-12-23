@@ -11,7 +11,7 @@ from typing import Any
 from dopflow.engine.context import _nested, render_template
 from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
-from dopflow.engine.run_state import LiveRun
+from dopflow.engine.run_state import BoardReplay, LiveRun
 from dopflow.journal import (
     AttemptCommentEvent,
     BoardTransitionEvent,
@@ -377,11 +377,15 @@ class LandingMixin(EngineHost):
         reason: str = "",
         kind: str = "",
         findings: list[Any] | None = None,
+        replay: BoardReplay | None = None,
     ) -> None:
         """Write the `tasks.transitions` entry of `event` through the task provider: status (with
         `note` and `owner`), labels, then the rendered comment, and journal a `board_transition`
         event with the outcome. A failing write is journaled, then re-raised. No entry: nothing is
-        written or journaled."""
+        written or journaled.
+
+        With `replay` the write makes up for one an ended run owes: what the run or the board shows as
+        written is left out, and a task the board moved since gets nothing (`superseded`)."""
         transition = self.workflow.tasks.transitions.for_event(event)
         if transition is None or self.tasks is None:
             return
@@ -391,13 +395,33 @@ class LandingMixin(EngineHost):
             status=transition.to,
             labels_added=list(transition.labels.add),
             labels_removed=list(transition.labels.remove),
+            owed_from=replay.owed_from if replay is not None else None,
         )
+        done: set[str] = set(replay.applied) if replay is not None else set()
+        if replay is not None and "status" not in done:
+            last = replay.last_status
+            if task.status == transition.to and last != transition.to:
+                done |= {"status", "comment"}  # the status is on the board: its note and comment went with it
+            elif last is not None and task.status not in (last, transition.to):
+                journal.append(
+                    record.model_copy(
+                        update={
+                            "ok": False,
+                            "superseded": True,
+                            "error": f"not written: the board shows {task.status}, dopflow left it {last}",
+                        }
+                    )
+                )
+                return
         try:
             with self._board_lock:
-                self.tasks.set_status(task.id, transition.to, note=note, owner=owner)
-                if transition.labels.add or transition.labels.remove:
+                if "status" not in done:
+                    self.tasks.set_status(task.id, transition.to, note=note, owner=owner)
+                    done.add("status")
+                if (transition.labels.add or transition.labels.remove) and "labels" not in done:
                     self.tasks.edit_labels(task.id, transition.labels.add, transition.labels.remove)
-                if transition.comment:
+                    done.add("labels")
+                if transition.comment and "comment" not in done:
                     body = render_template(
                         transition.comment,
                         {
@@ -413,7 +437,11 @@ class LandingMixin(EngineHost):
                     )
                     self.tasks.add_comment(task.id, body)
         except Exception as exc:
-            journal.append(record.model_copy(update={"ok": False, "error": str(exc) or type(exc).__name__}))
+            journal.append(
+                record.model_copy(
+                    update={"ok": False, "error": str(exc) or type(exc).__name__, "applied": sorted(done)}
+                )
+            )
             raise
         journal.append(record)
 

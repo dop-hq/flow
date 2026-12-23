@@ -791,6 +791,28 @@ class BoardTransitionEvent(_BaseEvent):
     labels_removed: list[str] = Field(default_factory=list)
     ok: bool = True
     error: str | None = None
+    applied: list[Literal["status", "labels", "comment"]] = Field(default_factory=list)
+    """With `ok` false, the writes that succeeded before the one that raised."""
+    owed_from: str | None = None
+    """Set on a write made up for an ended run: the `ts` of the `run_completed` that owed it."""
+    superseded: bool = False
+    """The write was owed, and nothing was written because the board moved the task since."""
+
+
+class OwedTransition(BaseModel):
+    """A board transition an ended run owes its task, with what writing it takes."""
+
+    task_id: str
+    event: Literal["success", "landed", "failure", "exhausted", "parked"]
+    note: str = ""  # the status note of `failure`, `exhausted` and `parked`
+    reason: str = ""
+    kind: str = ""
+    findings: list[Any] = Field(default_factory=list)
+    # for `success` and `landed`: what the note says and which criteria the review met
+    landed: bool = False
+    on_wave_lane: bool = False
+    residual_error: str = ""
+    met: MetCriteria = Field(default_factory=lambda: MetCriteria())
 
 
 class SnapshotTakenEvent(_BaseEvent):
@@ -828,6 +850,9 @@ class RunCompletedEvent(_BaseEvent):
     landed_tasks: list[str] = Field(default_factory=list)
     """The tasks whose pass the land flow landed: the one task of a run that landed, every task of a
     unit run that landed, and with `land_per: task` the tasks that landed before a unit run stopped."""
+    board_owed: list[OwedTransition] = Field(default_factory=list)
+    """The configured board transitions this end of the run owes. One that no `board_transition`
+    records as written is written by the next start or resume."""
 
 
 class RunClosedEvent(_BaseEvent):

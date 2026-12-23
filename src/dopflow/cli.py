@@ -1684,6 +1684,7 @@ def run(
         accept_changes=accept_changes,
     )
 
+    engine.reconcile_board()  # before the run reads the task: an ended run may owe it its status
     try:
         single = asyncio.run(_until_signal(engine.run(only_task=only, run_id=run_id)))
     except IntakeRefused as exc:
@@ -1717,6 +1718,8 @@ def run(
         f"tokens={outcome.state.total_tokens} denials={outcome.state.total_denials}{open_tag} · "
         f"journal={outcome.events_path}"
     )
+    if outcome.board_error:
+        err_console.print(f"[red]board error:[/red] {escape(outcome.board_error)}", highlight=False, soft_wrap=True)
     if outcome.task_park is not None:
         # a park is no failure: the task waits for a person; only a failed board write is one
         console.print(
@@ -1726,6 +1729,7 @@ def run(
         )
         if outcome.error:
             err_console.print(f"[red]error:[/red] {escape(outcome.error)}", highlight=False, soft_wrap=True)
+        if outcome.error or outcome.board_error:
             raise typer.Exit(code=1)
         return
     if not outcome.ok:
@@ -1974,6 +1978,8 @@ def _print_wave(outcome: WaveOutcome) -> None:
         )
         if unit.error:
             err_console.print(f"  [red]error:[/red] {escape(unit.error)}", highlight=False, soft_wrap=True)
+        if unit.board_error:
+            err_console.print(f"  [red]board error:[/red] {escape(unit.board_error)}", highlight=False, soft_wrap=True)
     badge = (
         "[green]completed[/green]"
         if outcome.ok
@@ -1988,6 +1994,8 @@ def _print_wave(outcome: WaveOutcome) -> None:
     )
     if outcome.error:
         err_console.print(f"[red]error:[/red] {escape(outcome.error)}", highlight=False, soft_wrap=True)
+    if outcome.board_error:
+        err_console.print(f"[red]board error:[/red] {escape(outcome.board_error)}", highlight=False, soft_wrap=True)
 
 
 def _scheduler_setup(
@@ -2116,6 +2124,8 @@ def _schedule(
             )
         if unit.error:
             err_console.print(f"  [red]error:[/red] {escape(unit.error)}", highlight=False, soft_wrap=True)
+        if unit.board_error:
+            err_console.print(f"  [red]board error:[/red] {escape(unit.board_error)}", highlight=False, soft_wrap=True)
     console.print(f"scheduler stopped: {outcome.stop_reason}", highlight=False, soft_wrap=True)
     if not outcome.ok:
         raise typer.Exit(code=1)

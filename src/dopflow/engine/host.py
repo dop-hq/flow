@@ -19,12 +19,13 @@ if TYPE_CHECKING:
     from dopflow.engine.core import RunOutcome
     from dopflow.engine.nodes import ExecRunner, MovedHeads, WorkspaceState
     from dopflow.engine.routing import HarnessSwitchMode, NodeStart, SleepFn
-    from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo
+    from dopflow.engine.run_state import BoardReplay, LiveRun, UnitLink, WaveInfo
     from dopflow.journal import (
         ConfigChange,
         EventJournal,
         ExecutionRecord,
         JournalEvent,
+        OwedTransition,
         RunBase,
         RunStartedEvent,
         StickyRoute,
@@ -239,7 +240,28 @@ class EngineHost:
             reason: str = "",
             kind: str = "",
             findings: list[Any] | None = None,
+            replay: BoardReplay | None = None,
         ) -> None: ...
+
+        def reconcile_board(self) -> int: ...
+
+        def _configured(self, owed: OwedTransition) -> bool: ...
+
+        def _try_owed(
+            self,
+            owed: OwedTransition,
+            task: Task,
+            journal: EventJournal,
+            outputs: dict[str, Any],
+            *,
+            fresh: bool,
+            wave: WaveInfo | None = None,
+            replay: BoardReplay | None = None,
+        ) -> str | None: ...
+
+        def _journal_listener(self) -> Callable[[JournalEvent], None]: ...
+
+        def _read_board_again(self) -> None: ...
 
         def _head_of(self, ws: Workspace) -> str | None: ...
 

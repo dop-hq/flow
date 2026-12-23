@@ -113,6 +113,8 @@ A unit run of several tasks whose pool names a `split` module journals `unit_pla
 A resumed unit run reads its packages from that event and runs no split again; a unit run without a `split` journals none and runs one package per task ([workflow.md](workflow.md#packages)).
 The nodes of a package carry the lead's `task_id`, and each task of the package has its own `board_transition` and `pass_ended` events.
 It records which units a pool holds, never the text of their tasks.
+A `run_completed` carries `board_owed`, the configured board transitions this end of the run owes: for each `task_id` and `event`, the `note`, `reason`, `kind` and `findings` of a `failure`, `exhausted` or `parked` write, or `landed`, `on_wave_lane`, `residual_error` and `met` of a `success` or `landed` write.
+A `board_transition` carries `ok` and `error`, `applied` (the parts a failed write made), `owed_from` (the `ts` of the `run_completed` that owes a write made up later) and `superseded` ([tasks.md](tasks.md#failed-and-missing-board-writes)).
 `dop report`, `dop audit` and the `Dopflow:` trailer work per unit run as per any run; a wave step's commit names the wave id where a unit's names its task ([dop audit](#dop-audit)).
 
 When the workflow file at run start differs from the workflow the engine parsed, the run journals a `workflow_changed` event right after `run_started` (`path`, `parsed_sha256`, `file_sha256`, absent when the file is gone) and goes on with the parsed workflow.
@@ -385,6 +387,9 @@ Every command refuses with exit code 1 when no wave runs, before a pool starts, 
 - `dop wave move <task> --up|--down` moves a waiting unit one place earlier (`--up`) or later (`--down`) in the running pool's start order and journals `pool_unit_moved` (`node_id`, `unit`, `direction`, `order`).
   Dependencies and `conflict_rule: hard-paths` still apply; to lift the path rule for a waiting unit, use `dop move <task>`.
   Passing neither or both of `--up` and `--down`, or naming a unit that already started or ended, exits with code 1.
+
+A command the pool cannot apply, such as one whose board read fails, is logged and tried again at the next poll, while the running units go on.
+After 5 failed tries the pool rejects it, with the error as `reason` in `wave_commands.jsonl`.
 
 `dop status` reflects added, dropped and moved units from the wave journal, and `dop resume` replays them so a resumed pool keeps the same units and start order.
 
