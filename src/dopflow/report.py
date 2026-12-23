@@ -1,8 +1,8 @@
 """Read-only summary of runs: outcome, cost, tokens, time, review rounds, loop state, commit.
 
-The outcome is `completed`, `failed`, `parked` (a node delivered `task.park`; the task's park
-reason and kind are reported with it) or `interrupted`; the total row counts failed and parked
-runs apart.
+A run's outcome is its status: `completed`, `failed`, `parked` (a node delivered `task.park`) or
+`interrupted`; the total row counts failed and parked runs apart. A task's outcome comes from its
+own events (`_task_outcome`), and a parked task carries its park reason and kind.
 
 A wave run's own steps (journaled under the wave's run id) form an entry marked `wave`: its cost,
 time and review rounds count, but it is no task. Task counts (`sum`, the total row, feedback) hold
@@ -48,8 +48,10 @@ from dopflow.journal import (
     NodeStartedEvent,
     NodeWaitingEvent,
     OpenHumanCriteriaEvent,
+    PassEndedEvent,
     RunCompletedEvent,
     RunStartedEvent,
+    RunState,
     SessionBoundEvent,
     WorkDiscardedEvent,
     agent_route_text,
@@ -64,7 +66,8 @@ from dopflow.journal import (
     session_totals,
     sessions_with_journaled_cost,
 )
-from dopflow.outputs import is_findings_key, is_verdicts_key
+from dopflow.outputs import PARK_KEY, is_findings_key, is_verdicts_key
+from dopflow.protocols import TaskPark
 from dopflow.schema import EXPERIMENT_PREFIX
 from dopflow.wave_view import unit_run_journals
 
@@ -147,6 +150,39 @@ def _commit(
     if landed_sha is not None:
         return {"sha": landed_sha, "subject": _subject_of(repo, landed_sha), "landed_sha": landed_sha}
     return None
+
+
+def _task_outcome(events: list[JournalEvent], state: RunState, task_id: str | None) -> tuple[str, dict[str, Any] | None]:
+    """The outcome of `task_id` in the run, and its park.
+
+    `completed`: its pass ended ok or the run landed it. `parked`: a node of its own delivered
+    `task.park`, or the unit plan left it out. `not_run`: the run stopped on another task before a
+    node of this one started. Otherwise the run's status, such as `failed` for the task the run
+    failed on. A wave run's own entry has the run's status."""
+    passed = task_id in state.landed_tasks
+    parks: dict[str, Any] = {}  # node -> the park its latest attempt delivered
+    ran: set[str | None] = set()
+    for ev in events:
+        if isinstance(ev, NodeStartedEvent):
+            ran.add(ev.task_id)
+        if getattr(ev, "task_id", None) != task_id:
+            continue
+        if isinstance(ev, PassEndedEvent):
+            passed = True
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
+            parks[ev.node_id] = ev.outputs.get(PARK_KEY)
+    if passed:
+        return "completed", None
+    park = next((p for p in parks.values() if p is not None), None)
+    if park is not None:
+        return "parked", TaskPark.model_validate(park).model_dump()
+    for entry in state.left_out:
+        if entry.task == task_id:
+            return "parked", {"reason": entry.reason, "kind": entry.kind}
+    stopped = state.status in ("failed", "parked")
+    if stopped and state.wave_units is None and task_id is not None and ran and task_id not in ran:
+        return "not_run", None
+    return state.status, None
 
 
 def build_report(
@@ -387,18 +423,19 @@ def build_report(
                     node_costs[node_id] = node_costs.get(node_id, 0.0) + cost
         for exec_node_id, exec_cost in exec_costs.items():
             node_costs[exec_node_id] = node_costs.get(exec_node_id, 0.0) + exec_cost
-        # the engine checks criteria on the board only when the run ends ok
+        outcome, park = _task_outcome(events, state, task_id)
+        # the engine checks criteria on the board only for a task that ended ok
         checked = sorted(
             f"{kind} #{n}"
             for (kind, n), ok in met.items()
-            if ok and state.status == "completed" and not any(h.startswith(f"{kind} #{n} ") for h in human)
+            if ok and outcome == "completed" and not any(h.startswith(f"{kind} #{n} ") for h in human)
         )
         task: dict[str, Any] = {
             "task": task_id,
-            "outcome": state.status,
-            "error": state.error,
-            # the run's park, when a node delivered `task.park` for this task
-            "park": state.park.model_dump() if state.park is not None and task_id == state.only_task else None,
+            "outcome": outcome,
+            # the run's error, on the task whose outcome is the run's
+            "error": state.error if outcome == state.status else None,
+            "park": park,
             "cost_usd": {
                 "nodes": {n: round(c, 6) for n, c in node_costs.items()},
                 "total": round(sum(node_costs.values()), 6),
@@ -440,13 +477,12 @@ def build_report(
         for task_id in package:
             entry = by_task[task_id]
             entry["package"] = {"lead": package[0], "tasks": list(package)}
-            entry["criteria_checked"] = _package_checked(events, state.status, package[0], task_id)
+            entry["criteria_checked"] = _package_checked(events, lead["outcome"], package[0], task_id)
             if task_id != package[0]:
                 entry["commit"] = lead["commit"]
                 entry["outcome"] = lead["outcome"]
                 entry["error"] = lead["error"]
-                if state.park is not None and lead["park"] is not None:
-                    entry["park"] = lead["park"]
+                entry["park"] = lead["park"]
 
     report: dict[str, Any] = {
         "run_id": state.run_id or journal.run_id,
@@ -484,9 +520,10 @@ def build_report(
     return report
 
 
-def _package_checked(events: list[JournalEvent], status: str, lead: str, task_id: str) -> list[str]:
+def _package_checked(events: list[JournalEvent], outcome: str, lead: str, task_id: str) -> list[str]:
     """The criteria of `task_id`, a task of the package `lead` leads, that the package's last review
-    reported met and the run checked on the board: only the items that name `task_id` count."""
+    reported met and the run checked on the board: only the items that name `task_id` count, and only
+    with the package's `outcome` `completed`."""
     criteria: list[Any] = []
     for ev in events:
         if isinstance(ev, NodeCompletedEvent | NodeFailedEvent) and ev.task_id == lead:
@@ -502,7 +539,7 @@ def _package_checked(events: list[JournalEvent], status: str, lead: str, task_id
     return sorted(
         f"{kind} #{n}"
         for (kind, n), ok in met.items()
-        if ok and status == "completed" and not any(h.startswith(f"{kind} #{n} ") for h in human)
+        if ok and outcome == "completed" and not any(h.startswith(f"{kind} #{n} ") for h in human)
     )
 
 

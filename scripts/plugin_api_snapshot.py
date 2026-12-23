@@ -41,7 +41,11 @@ def _format_annotation(ann: Any) -> str:
     if origin in (list, dict, set, frozenset, tuple) and args:
         return f"{origin.__name__}[{', '.join(_format_annotation(arg) for arg in args)}]"
     if isinstance(ann, type):
-        return ann.__qualname__ if ann.__module__ == "builtins" else f"{ann.__module__}.{ann.__qualname__}"
+        if ann.__module__ == "builtins":
+            return ann.__qualname__
+        # Python 3.13 defines the `pathlib` classes in `pathlib._local`: write the public name
+        module = "pathlib" if ann.__module__ == "pathlib._local" else ann.__module__
+        return f"{module}.{ann.__qualname__}"
     return str(ann)
 
 

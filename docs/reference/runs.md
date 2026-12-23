@@ -417,7 +417,16 @@ The report, `dop status` and `dop run --log` show an estimate as `~$0.0400 est.`
 A session cut off before any attempt of it ended (no result, so no cost reported) shows as `unknown`, like a session whose runner reports no dollar cost and whose model has no price; one cut off in a later attempt shows the cost of its ended attempts.
 A session log would not know more: the cut-off attempt wrote no result event there either.
 A run recorded before 2026-12-09 13:14 UTC journaled the cumulative cost of a resumed session in each attempt, so the report counts such a session's earlier attempts again.
-The outcome is `completed`, `failed`, `parked` or `interrupted`; a parked task carries its park (`kind`, `reason`), and the total row counts failed and parked runs apart.
+A run's outcome is `completed`, `failed`, `parked` or `interrupted`, and the total row counts failed and parked runs apart.
+Each task has an outcome of its own, from its own events:
+
+- `completed`: its pass ended ok (`pass_ended`) or the run landed it (`run_completed.landed_tasks`), whatever stopped the run afterwards.
+- `parked`: a node of the task delivered `task.park`, or the unit plan left the task out; the task carries its park (`kind`, `reason`).
+- `not_run`: the run failed or parked on another task before a node of this one started.
+- Otherwise the run's outcome, such as `failed` for the task the run failed on.
+
+A task carries the run's `error` when its outcome is the run's, and `criteria_checked` only when it is `completed`.
+A wave run's `Wave steps` entry and the tasks its journal names that did not land have the wave run's outcome.
 A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
 Each task's `attempts`, `review_rounds`, `loop_decisions` and `agents` carry `run_id` beside the attempt, and the plain-text report names `(run <run-id>)` beside each attempt and review round.
 Each attempt in `duration_ms.attempts` carries `head`, `dirty`, `cmd` and `exit_code` when journaled, and the plain-text report prints `head <sha12> (clean|dirty)` and, for `exec` attempts, `exit <code>` and `cmd <command>` on the attempt's line.

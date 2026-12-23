@@ -150,6 +150,22 @@ def test_a_tasks_runs_sum_into_one_sample(tmp_path: Path) -> None:
     assert arm["cost_usd"]["measured"] == 2.0
 
 
+def test_each_task_of_a_run_counts_by_its_own_outcome(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    j = EventJournal(runs / "20260101-0000-aaaa")
+    j.append(RunStartedEvent(run_id="20260101-0000-aaaa", workflow="wf", entry="build", only_task="U"))
+    park = TaskPark(kind="question", reason="which API?")
+    for task, outputs in [("T-1", {}), ("T-2", {"task.park": park.model_dump()})]:
+        j.append(NodeStartedEvent(node_id="build/implement", flow="build", step_id="implement", node_type="agent",
+                                  task_id=task, harness="claude", account="seat-a", experiment="seats", arm="solo"))
+        j.append(NodeCompletedEvent(node_id="build/implement", task_id=task, outputs=outputs))
+        if task == "T-1":
+            j.append(PassEndedEvent(task_id=task, landed=True))
+    j.append(RunCompletedEvent(run_id="20260101-0000-aaaa", ok=False, park=park, landed_tasks=["T-1"]))
+    arm = compare(_journals(runs))["experiments"]["seats"]["arms"]["solo"]
+    assert arm["outcomes"] == {"completed": 1, "parked": 1}
+
+
 def test_unknown_cost_stays_apart_from_0(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     _run(runs, "20260101-0000-aaaa", "T-1", plan="as-written", cost=None)

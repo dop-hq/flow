@@ -33,6 +33,12 @@ def test_plugin_api_matches_tracked_snapshot() -> None:
     assert error is None, error
 
 
+def test_a_class_of_pathlib_has_one_spelling_on_every_python() -> None:
+    """Python 3.13 defines the `pathlib` classes in `pathlib._local`."""
+    local = type("Path", (), {"__module__": "pathlib._local"})
+    assert _mod()._format_annotation(list[local]) == "list[pathlib.Path]"
+
+
 def test_snapshot_covers_every_exported_protocol_and_model() -> None:
     from dopflow import plugin
 

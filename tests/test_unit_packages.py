@@ -340,6 +340,12 @@ def test_a_question_in_a_package_parks_that_package_and_loses_no_finished_work(t
         ("T-1", "start"), ("T-1", "success"), ("T-2", "start"), ("T-3", "start"), ("T-2", "parked"), ("T-3", "parked"),
     ]
     assert harness.tasks() == ["T-1", "T-2"]  # T-2 leads its package
+    from dopflow.report import build_report
+
+    by_task = {t["task"]: t for t in build_report(run)["tasks"]}
+    assert {tid: t["outcome"] for tid, t in by_task.items()} == {"T-1": "completed", "T-2": "parked", "T-3": "parked"}
+    assert by_task["T-3"]["park"] == by_task["T-2"]["park"] == {"reason": "which API?", "kind": "question"}
+    assert by_task["T-1"]["park"] is None
 
 
 def test_a_park_stops_the_unit_and_a_package_that_has_not_started_keeps_its_board_state(tmp_path: Path) -> None:
@@ -349,6 +355,16 @@ def test_a_park_stops_the_unit_and_a_package_that_has_not_started_keeps_its_boar
     assert unit.status == "parked" and unit.landed_tasks == []
     assert _status(tasks) == {"T-1": "blocked", "T-2": "blocked", "T-3": "ready"}
     assert harness.tasks() == ["T-1"]
+
+
+def test_dop_report_shows_a_package_that_never_started_as_not_run(tmp_path: Path) -> None:
+    from dopflow.report import build_report
+
+    execs = PlanExecs(_plan(["T-1"], ["T-2", "T-3"]), park="T-1")
+    outcome, _, _, _ = _run(tmp_path, _plan(), execs=execs)
+    tasks = build_report(_unit_runs(outcome)["P"])["tasks"]
+    assert {t["task"]: t["outcome"] for t in tasks} == {"T-1": "parked", "T-2": "not_run", "T-3": "not_run"}
+    assert [t["park"] for t in tasks if t["task"] != "T-1"] == [None, None]
 
 
 def test_a_task_the_split_leaves_out_parks_and_the_other_packages_run(tmp_path: Path) -> None:
@@ -365,6 +381,11 @@ def test_a_task_the_split_leaves_out_parks_and_the_other_packages_run(tmp_path: 
     assert parked == [("T-2", "parked"), ("T-3", "parked")]
     assert run.reconstruct().left_out[0].reason == "which API is meant?"
     assert any(tid == "T-2" and "which API is meant?" in (note or "") for tid, _, note, _ in tasks.status_updates)
+    from dopflow.report import build_report
+
+    by_task = {t["task"]: t for t in build_report(run)["tasks"]}
+    assert {tid: t["outcome"] for tid, t in by_task.items()} == {"T-1": "completed", "T-2": "parked", "T-3": "parked"}
+    assert by_task["T-2"]["park"] == {"reason": "which API is meant?", "kind": run.reconstruct().left_out[0].kind}
 
 
 # ------------------------------------------------------------------ #6 resume keeps the split

@@ -5,6 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from dopflow.cli import app
@@ -16,10 +17,13 @@ from dopflow.journal import (
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
+    PassEndedEvent,
     RunCompletedEvent,
     RunStartedEvent,
     SessionBoundEvent,
 )
+from dopflow.protocols import TaskPark
+from dopflow.report import build_report, render_report
 
 runner = CliRunner()
 
@@ -517,3 +521,40 @@ def test_report_duration_of_a_resumed_run_sums_its_segments(tmp_path: Path) -> N
     assert report["duration_ms"] == 82 * 60_000
     assert report["wall_clock_ms"] == 87 * 60_000
 
+
+
+def _two_tasks(runs: Path, *, stop: str) -> Path:
+    """A unit run of two tasks: T-1 lands, then T-2 parks or fails (`stop`)."""
+    run_dir = runs / "20260101-0000-aaaa"
+    j = EventJournal(run_dir)
+    j.append(RunStartedEvent(run_id=run_dir.name, workflow="wf", entry="build", only_task="U"))
+    park = TaskPark(reason="which API?", kind="question")
+    for task in ("T-1", "T-2"):
+        j.append(NodeStartedEvent(node_id="build/implement", flow="build", step_id="implement", node_type="agent",
+                                  task_id=task))
+        if task == "T-1":
+            criteria = [{"kind": "ac", "index": 1, "met": True}]
+            j.append(NodeCompletedEvent(node_id="build/implement", task_id=task, outputs={"review.criteria": criteria}))
+            j.append(PassEndedEvent(task_id=task, landed=True))
+        elif stop == "park":
+            j.append(NodeCompletedEvent(node_id="build/implement", task_id=task,
+                                        outputs={"task.park": park.model_dump()}))
+        else:
+            j.append(NodeFailedEvent(node_id="build/implement", task_id=task, error="gate red"))
+    j.append(RunCompletedEvent(run_id=run_dir.name, ok=False, park=park if stop == "park" else None,
+                               error=None if stop == "park" else "gate red", landed_tasks=["T-1"]))
+    return run_dir
+
+
+@pytest.mark.parametrize(("stop", "outcome"), [("park", "parked"), ("fail", "failed")])
+def test_each_task_reports_its_own_outcome(tmp_path: Path, stop: str, outcome: str) -> None:
+    report = build_report(EventJournal(_two_tasks(tmp_path, stop=stop)))
+    landed, stopped = report["tasks"]
+    assert report["outcome"] == outcome
+    assert (landed["outcome"], landed["error"], landed["park"]) == ("completed", None, None)
+    assert landed["criteria_checked"] == ["ac #1"]
+    assert stopped["outcome"] == outcome
+    assert stopped["park"] == ({"reason": "which API?", "kind": "question"} if stop == "park" else None)
+    assert stopped["error"] == (None if stop == "park" else "gate red")
+    text = render_report(report)
+    assert "Task T-1 · outcome completed" in text and f"Task T-2 · outcome {outcome}" in text
