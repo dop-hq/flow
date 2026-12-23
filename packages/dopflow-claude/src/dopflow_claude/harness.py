@@ -22,6 +22,7 @@ model call (`dopflow_claude.usage`), and caches the answer for `USAGE_CACHE_SECO
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from datetime import datetime
@@ -69,45 +70,80 @@ NO_SESSION = re.compile(
 
 
 # ------------------------------------------------------------------ stream parsing
+#
+# The stream is the runner's own format: a line or field that is not what dopflow expects is skipped,
+# so it never ends the session.
+
+
+def _event(line: str) -> dict[str, Any] | None:
+    try:
+        ev = json.loads(line)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return ev if isinstance(ev, dict) else None
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _array(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _count(value: Any) -> int:
+    return int(_number(value) or 0)
+
+
+def _reset(value: Any) -> int | None:
+    number = _number(value)
+    return None if number is None else int(number)
 
 
 def rate_window_of(ev: dict[str, Any]) -> RateWindow | None:
     """Normalize a `rate_limit_event` into a `RateWindow`."""
     if ev.get("type") != "rate_limit_event":
         return None
-    info: dict[str, Any] = ev.get("rate_limit_info") or {}
+    info = _object(ev.get("rate_limit_info"))
     if not info:
         return None
-    windows: dict[str, Any] = info.get("unifiedWindows") or {}
-    five = windows.get("five_hour") or (info if info.get("rateLimitType") == "five_hour" else None)
-    seven = windows.get("seven_day") or (info if info.get("rateLimitType") == "seven_day" else None)
+    windows = _object(info.get("unifiedWindows"))
+    five = _object(windows.get("five_hour") or (info if info.get("rateLimitType") == "five_hour" else None))
+    seven = _object(windows.get("seven_day") or (info if info.get("rateLimitType") == "seven_day" else None))
     status = str(info.get("status") or "allowed")
     if status not in {"allowed", "allowed_warning", "rejected"}:
         status = "rejected"
-    five_resets = (five or {}).get("resetsAt") or (info.get("resetsAt") if five else None)
-    seven_resets = (seven or {}).get("resetsAt") or (info.get("resetsAt") if seven else None)
-    if info.get("rateLimitType") not in ("five_hour", "seven_day") and info.get("resetsAt"):
+    five_resets = five.get("resetsAt") or (info.get("resetsAt") if five else None)
+    seven_resets = seven.get("resetsAt") or (info.get("resetsAt") if seven else None)
+    other_reset = _reset(info.get("resetsAt"))
+    if info.get("rateLimitType") not in ("five_hour", "seven_day") and other_reset:
         # A window of another type (`seven_day_opus`, `overage`, ...) has no field of its own: its
         # reset stands as the 7 d one, and alone when it is the window that rejects.
         if status == "rejected":
-            five_resets, seven_resets = None, info["resetsAt"]
+            five_resets, seven_resets = None, other_reset
         else:
-            seven_resets = seven_resets or info["resetsAt"]
+            seven_resets = seven_resets or other_reset
     return RateWindow(
         status=status,  # type: ignore[arg-type]
-        five_hour_util=(five or {}).get("utilization"),
-        five_hour_resets_at=five_resets,
-        seven_day_util=(seven or {}).get("utilization"),
-        seven_day_resets_at=seven_resets,
+        five_hour_util=_number(five.get("utilization")),
+        five_hour_resets_at=_reset(five_resets),
+        seven_day_util=_number(seven.get("utilization")),
+        seven_day_resets_at=_reset(seven_resets),
     )
 
 
 def _usage_total(u: dict[str, Any]) -> int:
-    return int(
-        (u.get("input_tokens") or 0)
-        + (u.get("output_tokens") or 0)
-        + (u.get("cache_read_input_tokens") or 0)
-        + (u.get("cache_creation_input_tokens") or 0)
+    return (
+        _count(u.get("input_tokens"))
+        + _count(u.get("output_tokens"))
+        + _count(u.get("cache_read_input_tokens"))
+        + _count(u.get("cache_creation_input_tokens"))
     )
 
 
@@ -143,11 +179,8 @@ def summarize_claude_stream(
 
     model: str | None = None
     for line in lines:
-        try:
-            ev = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if not isinstance(ev, dict):
+        ev = _event(line)
+        if ev is None:
             continue
         if ev.get("session_id") and not session_id:
             session_id = str(ev["session_id"])
@@ -156,17 +189,17 @@ def summarize_claude_stream(
         if ev.get("type") == "rate_limit_event":
             rate = rate_window_of(ev) or rate
         if ev.get("type") == "assistant":
-            msg: dict[str, Any] = ev.get("message") or {}
-            if msg.get("usage"):
+            msg = _object(ev.get("message"))
+            if _object(msg.get("usage")):
                 messages[str(msg.get("id") or f"n{len(messages)}")] = msg["usage"]
             if ev.get("error"):
                 errors.append(_content_text(msg.get("content")))
-            for block in msg.get("content") or []:
+            for block in _array(msg.get("content")):
                 if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash":
                     bash_ids.add(str(block.get("id")))
                     exec_runs += 1
         if ev.get("type") == "user":
-            for block in (ev.get("message") or {}).get("content") or []:
+            for block in _array(_object(ev.get("message")).get("content")):
                 if (
                     isinstance(block, dict)
                     and block.get("type") == "tool_result"
@@ -178,7 +211,7 @@ def summarize_claude_stream(
                         exec_failures += 1
         if ev.get("type") == "result":
             last = ev
-            denials += len(ev.get("permission_denials") or [])
+            denials += len(_array(ev.get("permission_denials")))
             if ev.get("result"):
                 texts.append(str(ev["result"]))
 
@@ -189,27 +222,27 @@ def summarize_claude_stream(
     is_error = False
     error: str | None = None
     if last is not None:
-        model_usage: dict[str, Any] = last.get("modelUsage") or {}
+        model_usage = _object(last.get("modelUsage"))
         if model_usage:
             in_tok = out_tok = cache_r = cache_w = 0
-            for u in model_usage.values():
-                in_tok += int(u.get("inputTokens") or 0)
-                out_tok += int(u.get("outputTokens") or 0)
-                cache_r += int(u.get("cacheReadInputTokens") or 0)
-                cache_w += int(u.get("cacheCreationInputTokens") or 0)
+            for u in map(_object, model_usage.values()):
+                in_tok += _count(u.get("inputTokens"))
+                out_tok += _count(u.get("outputTokens"))
+                cache_r += _count(u.get("cacheReadInputTokens"))
+                cache_w += _count(u.get("cacheCreationInputTokens"))
             tokens = in_tok + out_tok + cache_r + cache_w
             cached = cache_r
             usage = TokenUsage(input=in_tok, output=out_tok, cache_read=cache_r, cache_write=cache_w)
-        elif last.get("usage"):
-            u = last["usage"]
-            in_tok = int(u.get("input_tokens") or 0)
-            out_tok = int(u.get("output_tokens") or 0)
-            cache_r = int(u.get("cache_read_input_tokens") or 0)
-            cache_w = int(u.get("cache_creation_input_tokens") or 0)
+        elif _object(last.get("usage")):
+            u = _object(last.get("usage"))
+            in_tok = _count(u.get("input_tokens"))
+            out_tok = _count(u.get("output_tokens"))
+            cache_r = _count(u.get("cache_read_input_tokens"))
+            cache_w = _count(u.get("cache_creation_input_tokens"))
             tokens = _usage_total(u)
             cached = cache_r
             usage = TokenUsage(input=in_tok, output=out_tok, cache_read=cache_r, cache_write=cache_w)
-        cost = max(0.0, float(last.get("total_cost_usd") or 0.0) - prior_cost_usd)
+        cost = max(0.0, (_number(last.get("total_cost_usd")) or 0.0) - prior_cost_usd)
         tokens = max(0, tokens - prior_tokens)
         cached = max(0, cached - prior_cached_tokens)
         if usage is not None and prior_usage is not None:
@@ -228,10 +261,10 @@ def summarize_claude_stream(
         if is_error:
             error = str(last.get("subtype") or "error")
     elif messages:
-        in_tok = sum(int(u.get("input_tokens") or 0) for u in messages.values())
-        out_tok = sum(int(u.get("output_tokens") or 0) for u in messages.values())
-        cache_r = sum(int(u.get("cache_read_input_tokens") or 0) for u in messages.values())
-        cache_w = sum(int(u.get("cache_creation_input_tokens") or 0) for u in messages.values())
+        in_tok = sum(_count(u.get("input_tokens")) for u in messages.values())
+        out_tok = sum(_count(u.get("output_tokens")) for u in messages.values())
+        cache_r = sum(_count(u.get("cache_read_input_tokens")) for u in messages.values())
+        cache_w = sum(_count(u.get("cache_creation_input_tokens")) for u in messages.values())
         tokens = sum(_usage_total(u) for u in messages.values())
         cached = cache_r
         usage = TokenUsage(input=in_tok, output=out_tok, cache_read=cache_r, cache_write=cache_w)
@@ -629,9 +662,8 @@ class ClaudeHarness:
                 log_fh.flush()
             if on_event is None or ('"session_id"' not in line and '"rate_limit_event"' not in line):
                 return
-            try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
+            ev = _event(line)
+            if ev is None:
                 return
             sid = ev.get("session_id")
             if sid and not seen_session:
@@ -640,7 +672,7 @@ class ClaudeHarness:
             if (rate := rate_window_of(ev)) is not None:
                 on_event({"type": "rate", "rate": rate.model_dump()})
             if ev.get("type") == "result":
-                for d in ev.get("permission_denials") or []:
+                for d in map(_object, _array(ev.get("permission_denials"))):
                     on_event(
                         {
                             "type": "denied",

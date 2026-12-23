@@ -34,7 +34,7 @@ from dopflow.journal import (
     node_key,
 )
 from dopflow.lane_env import lane_environment
-from dopflow.processes import end_process_group
+from dopflow.processes import read_into, read_until_exit
 from dopflow.protocols import SandboxProvider, Task, Workspace
 from dopflow.sandboxes import (
     NO_SANDBOX,
@@ -86,7 +86,10 @@ async def default_exec_runner(
     interactive: bool = False,
 ) -> ExecResult:
     """Run `cmd` with stdin closed and both streams captured; `interactive` hands it dopflow's own
-    stdin, stdout and stderr instead, so its streams come back empty."""
+    stdin, stdout and stderr instead, so its streams come back empty.
+
+    A captured command runs in a process group of its own, which ends when the command does or is
+    cancelled: what it left running is ended, and the streams hold what was written until then."""
     stream = None if interactive else asyncio.subprocess.PIPE
     proc = await asyncio.create_subprocess_shell(
         cmd,
@@ -97,16 +100,16 @@ async def default_exec_runner(
         stderr=stream,
         start_new_session=not interactive,  # an interactive command needs the terminal's session
     )
-    try:
-        out, err = await proc.communicate()
-    except asyncio.CancelledError:
-        if not interactive:
-            await end_process_group(proc)
-        raise
+    out, err = bytearray(), bytearray()
+    if interactive:
+        await proc.wait()
+    else:
+        assert proc.stdout is not None and proc.stderr is not None
+        await read_until_exit(proc, read_into(proc.stdout, out), read_into(proc.stderr, err))
     return ExecResult(
         returncode=proc.returncode or 0,
-        stdout=(out or b"").decode("utf-8", errors="replace"),
-        stderr=(err or b"").decode("utf-8", errors="replace"),
+        stdout=out.decode("utf-8", errors="replace"),
+        stderr=err.decode("utf-8", errors="replace"),
     )
 
 

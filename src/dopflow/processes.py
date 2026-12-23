@@ -1,7 +1,7 @@
 """Processes dopflow starts and signals.
 
 Each node process runs in a session of its own, so a Ctrl-C in dopflow's terminal reaches dopflow
-and not the running runners and commands; dopflow ends a cancelled one with its children. A wave or
+and not the running runners and commands; dopflow ends each one with its children. A wave or
 scheduler records its `process_identity` in `scheduler.json`, so `dop stop --now` never signals a
 process that took over its pid after a crash."""
 
@@ -12,7 +12,9 @@ import contextlib
 import os
 import signal
 import subprocess
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 
 
 def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
@@ -21,16 +23,63 @@ def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None
         os.killpg(proc.pid, sig)
 
 
+DRAIN_S = 1.0
+"""How long output is still read after a process group was ended: only a process that left the group
+can hold a pipe open by then."""
+
+
+async def _wait_for_exit(proc: asyncio.subprocess.Process) -> None:
+    # not `proc.wait()`: on Python 3.12 it also waits until every holder of the pipes has closed them
+    while proc.returncode is None:
+        await asyncio.sleep(0.02)
+
+
 async def end_process_group(proc: asyncio.subprocess.Process, *, grace_s: float = 10) -> None:
     """End `proc`, started with `start_new_session=True`, and its children: SIGTERM, then SIGKILL
     for what still runs when `proc` ended, `grace_s` passed or the wait itself was cancelled."""
     _signal_group(proc, signal.SIGTERM)
     try:
-        await asyncio.wait_for(proc.wait(), timeout=grace_s)
+        await asyncio.wait_for(_wait_for_exit(proc), timeout=grace_s)
     except TimeoutError:
         pass
     finally:
         _signal_group(proc, signal.SIGKILL)
+
+
+async def read_until_exit(proc: asyncio.subprocess.Process, *readers: Coroutine[Any, Any, None]) -> None:
+    """Run `readers` of the pipes of `proc`, started with `start_new_session=True`, until it exits,
+    then end what is left of its process group and read what the pipes still hold.
+
+    A reader that raises, or a cancel, ends the process group at once. A reader still waiting
+    `DRAIN_S` after the group ended is cancelled and the pipes are closed, so a reader keeps what it
+    read as it goes."""
+    tasks = [asyncio.ensure_future(reader) for reader in readers]
+    exited = asyncio.ensure_future(_wait_for_exit(proc))
+    try:
+        pending: set[asyncio.Future[None]] = {exited, *tasks}
+        while exited in pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for future in done:
+                future.result()
+        await end_process_group(proc)
+        done, _ = await asyncio.wait(tasks, timeout=DRAIN_S)
+        for future in done:
+            future.result()
+    except BaseException:
+        await end_process_group(proc)
+        raise
+    finally:
+        for future in (exited, *tasks):
+            future.cancel()
+        await asyncio.gather(exited, *tasks, return_exceptions=True)
+        # asyncio offers no public way to close the pipes of a process
+        proc._transport.close()  # type: ignore[attr-defined]
+
+
+async def read_into(stream: asyncio.StreamReader, buffer: bytearray) -> None:
+    """Append everything `stream` delivers to `buffer`."""
+    while chunk := await stream.read(65536):
+        buffer += chunk
 
 
 def process_identity(pid: int) -> str | None:

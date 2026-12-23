@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from dopflow.lane_env import lane_environment
-from dopflow.processes import end_process_group
+from dopflow.processes import read_into, read_until_exit
 
 LineCallback = Callable[[str], None]
 
@@ -42,7 +42,10 @@ class ProcessResult:
 
 
 class ProcessSpawner(Protocol):
-    """Runs one harness CLI invocation, streaming stdout lines to `on_line` as they arrive."""
+    """Runs one harness CLI invocation, streaming stdout lines to `on_line` as they arrive.
+
+    No process of the invocation outlives the call, however it ends; an exception of `on_line`
+    is raised to the caller."""
 
     async def __call__(
         self,
@@ -63,7 +66,10 @@ async def default_process_spawner(
     on_line: LineCallback | None = None,
     withhold_credentials: Sequence[str] | None = None,
 ) -> ProcessResult:
-    """Spawn `argv` with the lane environment and stream its stdout line by line."""
+    """Spawn `argv` with the lane environment and stream its stdout line by line.
+
+    The process runs in a process group of its own, which ends with the call: when the process
+    exits, when reading its output raises (an exception of `on_line` included) and on cancel."""
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd),
@@ -87,14 +93,8 @@ async def default_process_spawner(
             if on_line is not None:
                 on_line(line)
 
-    async def _read_stderr() -> bytes:
-        assert proc.stderr is not None
-        return await proc.stderr.read()
-
-    try:
-        _, err = await asyncio.gather(_read_stdout(), _read_stderr())
-        code = await proc.wait()
-    except asyncio.CancelledError:
-        await end_process_group(proc)
-        raise
-    return ProcessResult(returncode=code, lines=lines, stderr=err.decode("utf-8", errors="replace"))
+    assert proc.stderr is not None
+    err = bytearray()
+    await read_until_exit(proc, _read_stdout(), read_into(proc.stderr, err))
+    assert proc.returncode is not None
+    return ProcessResult(returncode=proc.returncode, lines=lines, stderr=err.decode("utf-8", errors="replace"))

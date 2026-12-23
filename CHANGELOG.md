@@ -8,6 +8,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Breaking
 
+- The processes a runner or an `exec` command starts end with its node, also those that redirect their output.
+  Migration: a command that leaves a service running for a later node starts it in a session of its own with its output redirected, such as `setsid my-server >server.log 2>&1 &`.
+
 - `workflow.yaml` and `policy.yaml` refuse keys the format does not declare; `burst:` and `pm:` of the policy stay free sections.
   Migration: fix or remove each key the error names, such as `on_finding:`, `opt-in:` or an account's `model:`, and put YAML anchors under a declared key.
 - A `when:` or edge condition outside the documented grammar fails validation, such as `'x' not in task.labels`, `diff.lines > 400` or `a && b`.
@@ -25,6 +28,11 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.
 
 ### Fixed
+
+- An error while a session's output is read, such as a full disk, ends the runner and its processes instead of leaving them editing the lane.
+  An unexpected or malformed event line of the `claude` runner is skipped.
+  An `exec` node ends with its command, also when a background process holds its output open.
+  Migration: none for workflows and journals.
 
 - A node whose session ends on an account limit decides by the reset of the window that blocks the account, so a spent weekly limit hands over (or parks until the weekly reset) instead of waiting for the five-hour window.
   A resume with `--harness <other> --on-harness-switch park` waits for the node's account and reserves a slot, so `max_concurrent` holds.

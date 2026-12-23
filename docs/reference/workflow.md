@@ -48,6 +48,7 @@ An `exec` module requires `cmd`; an `agent` module requires `prompt`.
 A review is a role, not a module type: an `agent` or `exec` module that declares `outputs: [review.findings]`.
 
 An `exec` module's exit status is its result: 0 is ok, anything else fails the node.
+The node ends when its command exits, and processes the command left running are ended then ([runs.md](runs.md#node-processes)).
 The command carries its own logic: it maps exit codes itself and prints its outputs as one JSON object on stdout (the whole output, or the last fenced `json` block), and the flow branches on those outputs with `when:` and edge conditions.
 An `exec` node has no `$DOP_OUTPUT_DIR`, so `dop output` is for agent sessions only ([Outputs](#outputs)).
 The workflow has no inline script, so `dop validate` and `dop diagram` see every branch.

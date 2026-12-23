@@ -282,8 +282,21 @@ stateDiagram-v2
 - SIGTERM and a closed terminal cancel at once, and so does the first Ctrl-C of `dop run --only` on a workflow without a pool.
 
 Runners and `exec` commands run in a session of their own, so a Ctrl-C reaches dopflow only.
-When dopflow cancels one, it ends its child processes too.
+The processes they start end with them ([Node processes](#node-processes)).
 An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-C as well.
+
+## Node processes
+
+Each runner and each `exec` command leads a process group of its own, and the group ends with the node.
+dopflow sends it SIGTERM, then SIGKILL, when:
+
+- the runner or command exits and leaves processes running, such as a server started with `&`, whether or not they redirect their output;
+- reading a session's output raises, such as on a full disk or a line over 64 MiB, and the node ends with that error;
+- dopflow cancels the node.
+
+The node keeps the exit code of the runner or command and the output written until then.
+A process that moved into a session of its own (`setsid`) is outside the group and runs on; dopflow stops reading its output after 1 s.
+An `interactive` `exec` command on the terminal is in dopflow's process group, so dopflow ends no processes it leaves running.
 
 ## dop close
 
