@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from dopflow.jsonl import split_lines
 from dopflow.plugin import (
     LineCallback,
     ProcessResult,
@@ -44,7 +45,7 @@ class Recording:
 
     @classmethod
     def from_file(cls, path: Path, *, returncode: int = 0, stderr: str = "") -> Recording:
-        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines = [ln for ln in split_lines(path.read_text(encoding="utf-8")) if ln.strip()]
         return cls(lines=lines, returncode=returncode, stderr=stderr)
 
 
@@ -245,7 +246,7 @@ def check_reports_a_recorded_session(case: RunnerContractCase, tmp_path: Path) -
     sessions = [ev for ev in events if ev.get("type") == "session"]
     assert sessions and sessions[0].get("session_id") == res.session_id, f"a session event: {events}"
     assert log.is_file(), "the session log at log_path"
-    assert log.read_text(encoding="utf-8").splitlines() == case.ok.lines, "the log holds the runner's lines"
+    assert split_lines(log.read_text(encoding="utf-8")) == case.ok.lines, "the log holds the runner's lines"
 
 
 def check_subtracts_prior_totals(case: RunnerContractCase, tmp_path: Path) -> None:
@@ -312,7 +313,7 @@ def check_propagates_cancellation(case: RunnerContractCase, tmp_path: Path) -> N
         pass
     else:
         raise AssertionError("run returned a result for a cancelled session")
-    assert log.read_text(encoding="utf-8").splitlines() == case.ok.lines[:1], "the log keeps the lines so far"
+    assert split_lines(log.read_text(encoding="utf-8")) == case.ok.lines[:1], "the log keeps the lines so far"
 
 
 CONTRACT_CHECKS: list[Callable[[RunnerContractCase, Path], None]] = [

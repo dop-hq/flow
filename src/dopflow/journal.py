@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, TypeAdapter
 
 from dopflow.actor import Actor, git_actor
+from dopflow.jsonl import append_line, read_records
 from dopflow.protocols import TaskPark, TokenUsage
 from dopflow.schema import RouteOverride
 from dopflow.unit_plan import LeftOut, Package, describe
@@ -2240,10 +2241,8 @@ class EventJournal:
     ) -> None:
         with self._lock:
             self.run_dir.mkdir(parents=True, exist_ok=True)
-            line = event.model_dump_json(exclude_none=True) + "\n"
-            with self.events_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
+            line = event.model_dump_json(exclude_none=True)
+            append_line(self.events_path, line)
             listener = self.listener
         if listener is None:
             return
@@ -2260,19 +2259,7 @@ class EventJournal:
     def read_events(self) -> list[JournalEvent]:
         if not self.events_path.exists():
             return []
-        raw = self.events_path.read_text(encoding="utf-8")
-        lines = [ln for ln in raw.splitlines() if ln.strip()]
-        events: list[JournalEvent] = []
-        for idx, line in enumerate(lines):
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                # a torn last line from a SIGKILL mid-write is dropped; anything else is corruption
-                if idx == len(lines) - 1 and not raw.endswith("\n"):
-                    break
-                raise
-            events.append(parse_event(payload))
-        return events
+        return [parse_event(payload) for payload in read_records(self.events_path)]
 
     def reconstruct(self) -> RunState:
         return reconstruct_state(self.read_events())
@@ -2294,7 +2281,7 @@ class EventJournal:
                 fh.seek(self._tail_offset)
                 chunk = fh.read()
             end = chunk.rfind(b"\n") + 1  # a torn last line stays unread until it is complete
-            for line in chunk[:end].decode("utf-8").splitlines():
+            for line in chunk[:end].split(b"\n"):
                 if line.strip():
                     self._tail.append(parse_event(json.loads(line)))
             self._tail_offset += end

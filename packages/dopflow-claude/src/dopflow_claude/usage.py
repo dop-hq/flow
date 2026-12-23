@@ -87,7 +87,7 @@ def usage_text(stdout: str) -> str:
     else its `result` string, else the raw output."""
     parts: list[str] = []
     result: str | None = None
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:

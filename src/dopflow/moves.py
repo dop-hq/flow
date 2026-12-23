@@ -14,7 +14,6 @@ later does not revive it.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Literal
@@ -22,6 +21,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, TypeAdapter
 
 from dopflow.journal import utc_now_iso
+from dopflow.jsonl import append_line, read_records
 from dopflow.protocols import Task
 from dopflow.rules import paths_overlap
 
@@ -71,25 +71,12 @@ def read_moves(runs_dir: Path) -> list[UnitMovedEvent | MoveUsedEvent]:
     path = moves_path(runs_dir)
     if not path.exists():
         return []
-    raw = path.read_text(encoding="utf-8")
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
-    events: list[UnitMovedEvent | MoveUsedEvent] = []
-    for idx, line in enumerate(lines):
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            if idx == len(lines) - 1 and not raw.endswith("\n"):
-                break  # a torn last line from a write in progress
-            raise
-        events.append(_ADAPTER.validate_python(payload))
-    return events
+    return [_ADAPTER.validate_python(payload) for payload in read_records(path)]
 
 
 def append_move(runs_dir: Path, event: UnitMovedEvent | MoveUsedEvent) -> None:
     runs_dir.mkdir(parents=True, exist_ok=True)
-    with moves_path(runs_dir).open("a", encoding="utf-8") as fh:
-        fh.write(event.model_dump_json() + "\n")
-        fh.flush()
+    append_line(moves_path(runs_dir), event.model_dump_json())
 
 
 def open_moves(runs_dir: Path) -> dict[str, UnitMovedEvent]:

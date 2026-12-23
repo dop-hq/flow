@@ -447,7 +447,7 @@ def load_findings(path: Path) -> list[CollectedFinding]:
     if not path.is_file():
         return []
     records: list[CollectedFinding] = []
-    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for idx, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
         if not line.strip():
             continue
         try:

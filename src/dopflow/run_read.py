@@ -692,7 +692,7 @@ def read_attempt_log(
     path = session_log_path(run_dir, str(starts[-1].log_path))
     if not path.is_file():
         return None
-    lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln.strip()]
     harness = starts[-1].harness
     read = harness_log_reader(harness) if harness else None
     if read is None:

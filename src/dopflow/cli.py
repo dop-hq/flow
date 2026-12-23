@@ -151,6 +151,7 @@ from dopflow.journal import (
     waiting_reason,
     waiting_text,
 )
+from dopflow.jsonl import split_lines
 from dopflow.moves import UnitMovedEvent, append_move, moved_tasks, path_overlaps
 from dopflow.notifiers import load_notifiers
 from dopflow.outputs import OUTPUT_DIR_ENV, OutputError, deliver
@@ -3324,7 +3325,7 @@ def _session_stats(path: Path, harness: str | None) -> SessionStatsRef:
     """What the session log at `path` says the session took, read by the named or else the first
     installed harness that reads it (`SessionStatsReader`); exits 1 when none does."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = split_lines(path.read_text(encoding="utf-8"))
     except OSError as exc:
         err_console.print(f"[red]Error:[/red] cannot read {path}: {exc}", soft_wrap=True)
         raise typer.Exit(code=1) from None

@@ -338,7 +338,7 @@ def _last_session_line(
         nl = chunk.find(b"\n")
         if nl >= 0:
             chunk = chunk[nl + 1 :]
-    lines = [ln for ln in chunk.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    lines = [ln for ln in chunk.decode("utf-8", errors="replace").split("\n") if ln.strip()]
     if not lines:
         return None
     decode = decoder_for(current.harness) if current.harness else None

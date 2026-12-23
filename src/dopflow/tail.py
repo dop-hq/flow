@@ -58,7 +58,7 @@ class _Tail:
             return []
         end = chunk.rfind(b"\n") + 1
         self.offset += end
-        return [ln for ln in chunk[:end].decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        return [ln for ln in chunk[:end].decode("utf-8", errors="replace").split("\n") if ln.strip()]
 
 
 @dataclass

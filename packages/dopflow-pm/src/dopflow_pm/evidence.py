@@ -105,7 +105,7 @@ def read_journal_events(runs_dir: Path, run_id: str) -> list[dict[str, Any]]:
     if not events_path.is_file():
         return []
     records: list[dict[str, Any]] = []
-    for line in events_path.read_text(encoding="utf-8").splitlines():
+    for line in events_path.read_text(encoding="utf-8", errors="replace").split("\n"):
         line = line.strip()
         if not line:
             continue

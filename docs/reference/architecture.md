@@ -55,6 +55,7 @@ The core is the package `dopflow` without its adapters:
   Its `wave` module runs a wave workflow as one wave run whose pools start one `StepEngine.run` per unit ([scheduler.md](scheduler.md#waves)).
 - `routing.py` holds `PolicyRouter`, which picks an account, model and experiment arm for each agent node from the policy.
 - `journal.py` appends every event of a run to `events.jsonl` and rebuilds the run's state from it on resume ([runs.md](runs.md)).
+- `jsonl.py` reads and appends the line-per-record files under the runs directory, so a half-written last line never ends up inside one ([runs.md](runs.md#the-journal)).
 - `board.py` runs the local Unix-socket broker (`$DOP_SOCKET`) that validates, serialises and journals live `dop board` writes from agent sessions through the `TaskProvider` ([tasks.md](tasks.md#agent-board-channel)).
 - `rules.py` decides a task's canonical status, the intake and the units ([tasks.md](tasks.md)).
 - `findings.py` gives each review finding its id and checks that a verdict names a finding of the run ([workflow.md](workflow.md#finding-ids-and-verdicts)); `findings_store.py` and `findings_view.py` collect residual findings from journals and power `dop findings` ([runs.md](runs.md#dop-findings)).

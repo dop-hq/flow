@@ -229,7 +229,7 @@ class PmDaemon:
         """Process any spooled notifier events in `inbox.jsonl`."""
         if not self.inbox_path.is_file():
             return []
-        lines = self.inbox_path.read_text(encoding="utf-8").splitlines()
+        lines = self.inbox_path.read_text(encoding="utf-8").split("\n")
         self.inbox_path.write_text("", encoding="utf-8")
         outputs: list[str] = []
         for line in lines:
@@ -249,7 +249,7 @@ class PmDaemon:
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             raw = await reader.read()
-            for line in raw.decode("utf-8", errors="replace").splitlines():
+            for line in raw.decode("utf-8", errors="replace").split("\n"):
                 line = line.strip()
                 if not line:
                     continue

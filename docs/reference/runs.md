@@ -52,6 +52,9 @@ A node's declared outputs reach the journal through `$DOP_OUTPUT_DIR` ([workflow
 ## The journal
 
 The journal records what each run was given, as applied.
+It holds one JSON event per line, and a line ends at a newline character alone, so a text in an event may hold U+2028, U+2029 or U+0085.
+A crash or a full disk can leave a half-written last line: readers skip it, and the next append drops it.
+The same holds for `moves.jsonl`, `resets.jsonl`, `stops.jsonl` and `wave_commands.jsonl`.
 Every `run_started` (the first start and each resume) carries:
 
 - the task as the task provider returned it at that moment (`task`: id, title, description, criteria, definition of done, notes, and `meta`, everything the provider adds about the task, such as the backlog-md provider's `references`; a null task field such as `notes` is left out, while `meta` keeps its null values);

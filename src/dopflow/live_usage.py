@@ -14,6 +14,7 @@ import yaml
 
 from dopflow.harnesses import harness_session_stats
 from dopflow.journal import JournalEvent, RunStartedEvent
+from dopflow.jsonl import split_lines
 from dopflow.protocols import SessionStats, TokenUsage
 from dopflow.schema import UNCHECKED_PLUGINS, AccountSpec, PolicySpec
 from dopflow.tail import session_log_path
@@ -95,7 +96,7 @@ def read_live_session_stats(
     if reader is None:
         return None
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = split_lines(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
     try:

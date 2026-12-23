@@ -9,13 +9,13 @@ pid and start time `scheduler.json` gives, so a request holds for that process o
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from dopflow.journal import utc_now_iso
+from dopflow.jsonl import append_line, read_records
 
 STOPS_FILE = "stops.jsonl"
 
@@ -35,21 +35,16 @@ def request_stop(runs_dir: Path, state: dict[str, Any], *, undo: bool = False) -
         event="stop_undone" if undo else "stop_requested", pid=state["pid"], started_at=str(state["started_at"])
     )
     runs_dir.mkdir(parents=True, exist_ok=True)
-    with (runs_dir / STOPS_FILE).open("a", encoding="utf-8") as fh:
-        fh.write(event.model_dump_json() + "\n")
+    append_line(runs_dir / STOPS_FILE, event.model_dump_json())
 
 
 def stop_requested(runs_dir: Path, *, pid: int, started_at: str) -> bool:
     """Whether the last request for the process `pid` started at `started_at` asks it to stop."""
     try:
-        raw = (runs_dir / STOPS_FILE).read_text(encoding="utf-8")
+        events = read_records(runs_dir / STOPS_FILE)
     except FileNotFoundError:
         return False
-    lines = raw.splitlines()
-    if raw and not raw.endswith("\n"):
-        lines.pop()  # a torn last line from a write in progress
-    for line in reversed(lines):
-        event = json.loads(line)
+    for event in reversed(events):
         if event["pid"] == pid and event["started_at"] == started_at:
             return bool(event["event"] == "stop_requested")
     return False

@@ -455,7 +455,7 @@ def render_log(s: SessionStart, read: LogRead | None, *, full: bool = False) -> 
     path = Path(s.log_path) if s.log_path else None
     if path is None or not path.is_file():
         raise SessionNotFound(f"no session log of {s.ref}{f': {path} does not exist' if path else ''}")
-    lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln.strip()]
     steps = read(lines) if read is not None else None
     if steps is None:
         body = f"The harness `{s.harness}` has no log reader; these are the raw lines.\n\n" + fenced(clean("\n".join(lines)))

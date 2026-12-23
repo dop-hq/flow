@@ -9,7 +9,6 @@ command twice.
 
 from __future__ import annotations
 
-import json
 import uuid
 from pathlib import Path
 from typing import Annotated, Literal
@@ -17,6 +16,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, TypeAdapter
 
 from dopflow.journal import EventJournal, utc_now_iso
+from dopflow.jsonl import append_line, read_records
 
 WAVE_COMMANDS_FILE = "wave_commands.jsonl"
 
@@ -162,25 +162,12 @@ def read_wave_commands(run_dir: Path) -> list[WaveCommandEntry]:
     path = wave_commands_path(run_dir)
     if not path.exists():
         return []
-    raw = path.read_text(encoding="utf-8")
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
-    entries: list[WaveCommandEntry] = []
-    for idx, line in enumerate(lines):
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            if idx == len(lines) - 1 and not raw.endswith("\n"):
-                break  # a torn last line from a write in progress
-            raise
-        entries.append(_ADAPTER.validate_python(payload))
-    return entries
+    return [_ADAPTER.validate_python(payload) for payload in read_records(path)]
 
 
 def append_wave_command(run_dir: Path, entry: WaveCommandEntry) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    with wave_commands_path(run_dir).open("a", encoding="utf-8") as fh:
-        fh.write(entry.model_dump_json() + "\n")
-        fh.flush()
+    append_line(wave_commands_path(run_dir), entry.model_dump_json())
 
 
 def open_wave_commands(run_dir: Path) -> list[WaveCommand]:
