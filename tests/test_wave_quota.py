@@ -82,7 +82,7 @@ class QuotaHarness:
         return [(r.env["DOP_TASK_ID"], r.resume_session_id) for r in self.calls]
 
 
-def _policy() -> PolicySpec:
+def _policy(wait_min: int = 20) -> PolicySpec:
     return PolicySpec.model_validate(
         {
             "accounts": {
@@ -90,7 +90,7 @@ def _policy() -> PolicySpec:
                 "acct-b": {"harness": "claude", "models": {"task": {"b": "opus"}}},
             },
             "routes": {"task:a": ["acct-a"], "task:b": ["acct-b"]},
-            "policy": {"wait_for_reset_up_to_min": 20},
+            "policy": {"wait_for_reset_up_to_min": wait_min},
         }
     )
 
@@ -103,11 +103,18 @@ def _workflow() -> WorkflowSpec:
     return WorkflowSpec.model_validate(data)
 
 
-def _engine(tmp_path: Path, tasks: FakeTaskProvider, harness: QuotaHarness, clock: Clock, execs: Any) -> StepEngine:
+def _engine(
+    tmp_path: Path,
+    tasks: FakeTaskProvider,
+    harness: QuotaHarness,
+    clock: Clock,
+    execs: Any,
+    wait_min: int = 20,
+) -> StepEngine:
     return StepEngine(
         _workflow(),
         runs_dir=tmp_path / "runs",
-        router=PolicyRouter(_policy(), clock=clock),
+        router=PolicyRouter(_policy(wait_min), clock=clock),
         tasks=tasks,
         workspace=FakeWorkspaceProvider(tmp_path / "lanes", shared=False),
         harness_factory=lambda name: harness,
@@ -179,3 +186,16 @@ def test_a_reset_beyond_the_wait_starts_no_further_unit_lets_the_running_ones_en
     assert tasks.get_task("T-1").status == "in_progress"
     assert tasks.get_task("T-3").status == "ready"
     assert [j.run_id for j in interrupted_waves(tmp_path / "runs")] == [outcome.run_id]
+
+
+def test_a_wait_of_zero_minutes_holds_a_parked_unit_run_instead_of_waiting_for_its_reset(tmp_path: Path) -> None:
+    clock = Clock()
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "tier": "a"})
+    harness = QuotaHarness(clock, limited="T-1", reset_in=4 * 86400)
+    outcome = _wave(_engine(tmp_path, tasks, harness, clock, Execs(), wait_min=0))
+
+    assert outcome.parked and outcome.parked_account == "acct-a", outcome.error
+    assert clock.slept == []
+    assert harness.sessions() == [("T-1", None)]
+    events = _events(outcome.events_path)
+    assert [(e.unit, e.waits) for e in events if isinstance(e, UnitRunParkedEvent)] == [("T-1", False)]

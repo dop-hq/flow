@@ -12,6 +12,7 @@ from dopflow.engine.host import EngineHost
 from dopflow.journal import EventJournal, NodeWaitingEvent, RouteFallbackEvent, StickyRoute
 from dopflow.live_usage import split_session_cost
 from dopflow.protocols import RouteDecision, RouteRequest, SessionResult, Task, Workspace
+from dopflow.routing import RESET_MARGIN_SECONDS
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +70,9 @@ class RoutingMixin(EngineHost):
         max_wait_s = policy.wait_for_reset_up_to_min * 60
         blocked, wait_s, _ = self.router.block_of(route.account)
         w = (wait_s or 0) if blocked else 0
-        reset = resets_at if resets_at is not None else int(self.router.now()) + w
+        blocked_until = int(self.router.now()) + w
+        # the account can stay blocked beyond the reset the session reported
+        reset = resets_at if resets_at is not None and blocked_until <= resets_at + RESET_MARGIN_SECONDS else blocked_until
         too_long = w > max_wait_s
         mode: HarnessSwitchMode = self.on_harness_switch or "takeover"
         counted = f"limit retry {retry}/{policy.limit_retries}"

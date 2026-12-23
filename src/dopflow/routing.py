@@ -536,7 +536,9 @@ class PolicyRouter:
     def _block_and_rate(
         self, account_name: str, now_s: float, *, allow_opt_in: bool = False, probe: bool = True
     ) -> tuple[_BlockInfo, RateWindow | None]:
-        """The account's block and the window it was judged by; no window for a block that needs none."""
+        """The account's block and the window it was judged by; no window for a block that needs none.
+
+        A limit cooldown and a spent window both block; the one that ends later is the account's block."""
         account = self.spec.accounts.get(account_name)
         st = self._state.get(account_name)
         if account is None or st is None:
@@ -551,14 +553,15 @@ class PolicyRouter:
                 until=now_s + FALLBACK_COOLDOWN_SECONDS,
                 reason=f"opt_in account, and the run does not allow its harness (--allow-harness {account.harness})",
             ), None
-        if st.cooldown_until > now_s:
-            return _BlockInfo(
+        rate = self.rate_of(account_name, probe=probe)
+        block = evaluate_rate_block(rate, account, now_s)
+        if st.cooldown_until > now_s and not (block.blocked and block.until > st.cooldown_until):
+            block = _BlockInfo(
                 blocked=True,
                 until=st.cooldown_until,
                 reason=st.cooldown_reason or "limit cooldown",
-            ), None
-        rate = self.rate_of(account_name, probe=probe)
-        return evaluate_rate_block(rate, account, now_s), rate
+            )
+        return block, rate
 
     def experiment_for(
         self, req: RouteRequest
@@ -906,6 +909,19 @@ class PolicyRouter:
         st = self._state.get(account)
         if st is not None:
             st.rate = window
+
+    def limit_reset(self, account_name: str, window: RateWindow | None) -> int | None:
+        """The reset (epoch seconds) of the window that blocks an account whose session ended on a
+        limit, judged from `window`, else from the account's window (`rate_of`). With no window
+        blocking by it, the first reset it names; None when it names none."""
+        account = self.spec.accounts.get(account_name)
+        window = window or self.rate_of(account_name)
+        if account is None or window is None:
+            return None
+        block = evaluate_rate_block(window, account, self._clock(), margin_s=0)
+        if block.blocked:
+            return int(block.until)
+        return window.five_hour_resets_at or window.seven_day_resets_at
 
     def report_limit(self, account: str, resets_at: int | None = None) -> None:
         st = self._state.get(account)

@@ -1537,15 +1537,15 @@ class WaveMixin(EngineHost):
 
     def _reset_wait(self, result: UnitEnd, waited_for: int | None) -> int | None:
         """The seconds a pool waits for the reset of the account `result`'s unit run parked on, or
-        None when that reset lies beyond `policy.wait_for_reset_up_to_min` (0 waits for any
-        reset), is unknown, or is the one the pool already waited for."""
+        None when that reset lies beyond `policy.wait_for_reset_up_to_min` (with 0, any reset
+        ahead does), is unknown, or is the one the pool already waited for."""
         wait_s = self._until_s(result.parked_until)
         if self.router is None or wait_s is None or result.parked_until is None:
             return None
         if waited_for is not None and result.parked_until <= waited_for:
             return None
         max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
-        return None if max_wait_s > 0 and wait_s > max_wait_s else wait_s
+        return None if wait_s > max_wait_s else wait_s
 
     def _pool_parked(self, step: StepSpec, held: dict[str, UnitEnd], pending: list[str]) -> _RunParked:
         """The park of the wave run whose pool holds parked unit runs: for quota parks it names

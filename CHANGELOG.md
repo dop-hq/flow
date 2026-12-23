@@ -26,6 +26,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A node whose session ends on an account limit decides by the reset of the window that blocks the account, so a spent weekly limit hands over (or parks until the weekly reset) instead of waiting for the five-hour window.
+  A resume with `--harness <other> --on-harness-switch park` waits for the node's account and reserves a slot, so `max_concurrent` holds.
+  With `policy.wait_for_reset_up_to_min: 0` the pool of a wave holds a parked unit run instead of waiting for any reset.
+  Migration: none for workflows and journals; a policy that relies on `0` to wait for any reset in a wave sets the longest wait it accepts in minutes.
 - A resumed session on a `billing: subscription` account books only the cost it added, where each attempt booked the session's whole cumulative cost again; `dop report` counts both the measured and the estimated part of a session.
   Existing journals keep the figures they recorded.
 - A run resolves its base once, at its first start, and journals it (`run_started.run_base`: `name`, `commit`, `branch`, `ref`); a resume and the landing read it from there, and `{{base.ref}}` of `scheduler.land_branch` renders the same on resume.

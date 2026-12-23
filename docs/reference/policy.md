@@ -374,7 +374,7 @@ An experiment here and an `experiment.<name>` output of the same name fail `dop 
 
 - `prefer` (default `least-busy`): the preference of every route that sets none, one of `order`, `least-busy`, `least-headroom` and `most-headroom` ([Routes](#routes)).
   `spread_across_subscriptions` is its deprecated name: `true` reads as `prefer: least-busy`, `false` as `prefer: order`, and `dop validate` and `dop plan` warn about it.
-- `wait_for_reset_up_to_min` (default 20, at least 0): how long a node waits for an account's reset before it parks or switches ([scheduler.md](scheduler.md)); with 0 it waits for no reset.
+- `wait_for_reset_up_to_min` (default 20, at least 0): how long a node waits for an account's reset before it parks or switches ([scheduler.md](scheduler.md)); with 0 no node, scheduler or wave pool waits for a reset.
 - `limit_retries` (default 3, at least 1): how often one node attempt continues after its session ended on an account limit.
 
 ## Locks

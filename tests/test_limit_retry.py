@@ -206,6 +206,62 @@ def test_limit_beyond_the_wait_limit_takes_over_on_another_account(tmp_path: Pat
     assert "Previous session log:" in reqs[1].prompt
 
 
+def _weekly_spent() -> RateWindow:
+    """The weekly window is spent for four days; the five-hour one resets within the wait."""
+    return RateWindow(
+        status="rejected",
+        five_hour_util=0.4,
+        five_hour_resets_at=int(T0) + 30 * 60,
+        seven_day_util=1.0,
+        seven_day_resets_at=int(T0) + 4 * 86400,
+    )
+
+
+@pytest.mark.parametrize("reported", ["on the result", "during the session"])
+def test_a_spent_weekly_window_hands_over_although_the_five_hour_window_resets_within_the_wait(
+    tmp_path: Path, reported: str
+) -> None:
+    clock = Clock()
+
+    async def handler(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        if len(reqs) > 1:
+            return SessionResult(ok=True, session_id="sess-b", text="done")
+        if reported == "during the session":
+            assert on_event is not None
+            on_event({"type": "rate", "rate": _weekly_spent().model_dump()})
+        return SessionResult(
+            ok=False,
+            session_id="sess-a",
+            end_kind="limit",
+            error="usage limit reached",
+            rate=_weekly_spent() if reported == "on the result" else None,
+        )
+
+    engine, reqs = _engine(tmp_path, clock, handler, wait_for_reset_up_to_min=60)
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert outcome.ok is True, outcome.error
+    assert clock.slept == []
+    starts = [e for e in _events(outcome) if e.event == "node_started"]
+    assert [(s.account, s.switch_mode) for s in starts] == [("acct-a", None), ("acct-b", "takeover")]
+    (wait,) = [e for e in _events(outcome) if isinstance(e, NodeWaitingEvent)]
+    assert wait.resets_at == int(T0) + 4 * 86400
+
+
+def test_a_spent_weekly_window_parks_until_its_own_reset(tmp_path: Path) -> None:
+    clock = Clock()
+
+    async def handler(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        return SessionResult(ok=False, session_id="sess-a", end_kind="limit", rate=_weekly_spent())
+
+    engine, _ = _engine(tmp_path, clock, handler, on_harness_switch="park", wait_for_reset_up_to_min=60)
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert outcome.parked is True, outcome.error
+    assert outcome.parked_until == int(T0) + 4 * 86400
+    assert clock.slept == []
+
+
 def test_limit_retries_are_bounded_then_the_node_fails(tmp_path: Path) -> None:
     clock = Clock()
     execs: list[str] = []

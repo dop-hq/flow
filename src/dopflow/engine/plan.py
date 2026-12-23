@@ -143,7 +143,7 @@ def _describe_resume_plan(
                         old_harness=old_h,
                         new_harness=old_h,
                         action="park",
-                        reason=f"parked on {old_h} (waiting for quota instead of switching to {harness_override})",
+                        reason=f"stays on {old_h}, waiting for its account instead of switching to {harness_override}",
                         old_log_path=rec.log_path,
                     )
                 )

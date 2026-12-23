@@ -305,6 +305,7 @@ Their tasks keep the board status their `start` transition gave them (`in_progre
 
 `--on-harness-switch` (`park`, `takeover`, `restart`) applies whenever a node's account is out of quota beyond `policy.wait_for_reset_up_to_min`: after a session that ended on an account limit, and before a resumed node's session starts because its sticky account is blocked that long.
 `park` ends the run interrupted.
+On a resume with `--harness <name>` naming another harness, `park` keeps the node on its own account: it waits for that account, holds one of its slots and continues its session, and the run ends interrupted only when the account is blocked beyond the wait.
 `takeover` and `restart` start the node on another free account of its route, with a fresh session, and journal `switch_mode` and `takeover_from` on `node_started`; `restart` first brings the workspace of a writing node back to the state the node started on ([scheduler.md](scheduler.md#restarting-a-node)).
 The run parks instead when no other account frees within the wait ([scheduler.md](scheduler.md#accounts-quotas-and-limits)).
 

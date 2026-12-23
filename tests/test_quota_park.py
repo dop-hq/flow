@@ -243,6 +243,20 @@ def test_a_limit_of_zero_minutes_parks_at_any_wait(tmp_path: Path) -> None:
     assert "> limit 0s" in wait.reason
 
 
+def test_a_limit_of_zero_minutes_stops_the_scheduler_instead_of_waiting_for_a_reset(tmp_path: Path) -> None:
+    clock = Clock()
+    engine = _engine(tmp_path, clock, Sessions(clock), FakeTasks(), wait_min=0)
+    assert engine.router is not None
+    for name in engine.router.spec.accounts:
+        engine.router.report_limit(name, resets_at=int(clock.now) + 60)
+    scheduler = Scheduler(engine, tasks=engine.tasks, sleep_fn=clock.sleep)
+
+    outcome = asyncio.run(scheduler.run())
+
+    assert outcome.units == [] and "out of quota" in outcome.stop_reason
+    assert clock.slept == []
+
+
 def test_an_experiment_on_a_bare_kind_keeps_its_arm_accounts_usable_for_a_tiered_request(tmp_path: Path) -> None:
     clock = Clock()
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})

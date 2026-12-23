@@ -71,7 +71,7 @@ A wave step that fails fails the wave run; the wave then does not land, and its 
 
 A unit run that parks on an account limit ([Accounts, quotas and limits](#accounts-quotas-and-limits)) is resumable, and its pool decides what follows:
 
-- When the account's reset lies within `policy.wait_for_reset_up_to_min` (`0` waits for any reset), the pool waits for it inside the wave and then continues the same unit run, which resumes its node with its route and session.
+- When the account's reset lies within `policy.wait_for_reset_up_to_min`, the pool waits for it inside the wave and then continues the same unit run, which resumes its node with its route and session.
   The pool's other units go on meanwhile, and the waiting unit keeps its place in the pool's `concurrency`.
 - When the reset lies beyond that wait, the pool holds the unit: it starts no further unit and lets the running unit runs end.
   Each time a unit run ends, the pool checks the held units again and waits for any whose reset has come within the wait by then.
@@ -110,6 +110,7 @@ It stops when the intake admits no further task and no unit runs, or when every 
 
 A session that ends on an account limit (`end_kind: limit`) is no failed attempt.
 The node journals `node_waiting` with the reason and reset time, waits for the account's reset, and continues its own session on the same account.
+The reset is the one of the window that blocks the account: with the weekly limit spent it is the weekly reset, also when the five-hour window resets sooner.
 It does so at most `policy.limit_retries` times (default 3, at least 1) per node attempt; after that the node fails.
 
 When the reset is further away than `policy.wait_for_reset_up_to_min` (default 20 minutes), `--on-harness-switch` decides:
@@ -119,6 +120,8 @@ When the reset is further away than `policy.wait_for_reset_up_to_min` (default 2
 - `park` ends the run interrupted (no task transition), so `dop resume` continues it.
 
 `takeover` and `restart` park too when no other account is free within the wait.
+With `wait_for_reset_up_to_min: 0` dopflow waits for no reset: a node parks or switches, the scheduler stops instead of waiting when every account is out of quota, and a wave's pool holds a parked unit run whose reset lies ahead.
+A wait for a free slot of an account at `max_concurrent` is no wait for a reset, and happens with `0` too.
 Inside a git repository dopflow requires the `git-worktree` workspace provider (`dopflow[git-worktree]`), and stops before its first node naming the extra when it is not installed rather than falling back to `dir`.
 That holds when `dop` runs from a subdirectory of a working tree or with `--repo` pointing at one, and a bare repository is refused before the first node.
 
@@ -140,7 +143,7 @@ That holds for a node that an interruption or a quota park stopped, and for a no
 It waits while its account is full or out of quota.
 When the reset lies beyond `policy.wait_for_reset_up_to_min`, `--on-harness-switch` decides as for a session that ended on a limit: `park` parks the run, `takeover` and `restart` start the node on another account of its route (waiting for one that frees within the limit), and park the run when none does.
 When the policy no longer defines that account, the run stops before the node starts, journals the account name as the reason, and points to restoring it in the policy or resuming with `--harness <name>` naming another harness to hand the node over.
-Only `dop run` or `dop resume` with `--harness <name>` naming another harness moves it, and `--on-harness-switch` decides how, as above.
+Only `dop run` or `dop resume` with `--harness <name>` naming another harness moves it, and `--on-harness-switch` decides how: `takeover` (the default) and `restart` start the node on an account of that harness, and `park` keeps it on its route, waiting for its account and holding one of its slots as any continued session does.
 
 ### Restarting a node
 

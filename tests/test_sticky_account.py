@@ -58,6 +58,7 @@ def _seed_interrupted_run(
     model: str = "opus",
     session_id: str = "sess-1",
     head: str | None = None,
+    prompt_kind: Any = None,
 ) -> EventJournal:
     journal = EventJournal(runs_dir / run_id)
     journal.append(RunStartedEvent(run_id=run_id, workflow="sticky", entry="build", only_task=task_id))
@@ -75,6 +76,7 @@ def _seed_interrupted_run(
             model=model,
             head=head,
             dirty=False if head else None,
+            prompt_kind=prompt_kind,
         )
     )
     journal.append(SessionBoundEvent(node_id="build/impl", task_id=task_id, session_id=session_id))
@@ -370,3 +372,92 @@ def test_session_resume_edge_takes_over_when_the_sticky_account_is_blocked_beyon
         ("acct-b", "takeover", "claude"),
     ]
     assert [r.resume_session_id for r in requests if r.prompt != "review"] == [None, None]
+
+
+def _full_account_with_park_switch(
+    tmp_path: Path, clock: Clock
+) -> tuple[StepEngine, list[SessionRequest], PolicyRouter]:
+    """An interrupted node on acct-a, whose one slot another lane holds, resumed with another
+    harness and `park`."""
+    _seed_interrupted_run(tmp_path / "runs", account="acct-a", harness="claude", session_id="sess-1")
+    policy = _policy(
+        {
+            "acct-a": {"harness": "claude", "models": {"task": "opus"}, "max_concurrent": 1},
+            "agy-sub": {"harness": "agy", "models": {"task": "gemini"}},
+        },
+        wait_for_reset_up_to_min=10,
+    )
+    router = PolicyRouter(policy, clock=clock)
+    assert router.try_reserve("acct-a")  # the other lane
+    engine, requests = _engine(tmp_path, clock, router, harness_override="agy")
+    engine.on_harness_switch = "park"
+    return engine, requests, router
+
+
+def _active(router: PolicyRouter, name: str) -> int:
+    return next(a.active for a in router.account_statuses() if a.name == name)
+
+
+def test_park_switch_waits_for_the_blocked_account_and_holds_one_of_its_slots(tmp_path: Path) -> None:
+    clock = Clock()
+    engine, requests, router = _full_account_with_park_switch(tmp_path, clock)
+    router.report_limit("acct-a", resets_at=int(clock.now) + 300)
+    during: list[tuple[int, bool]] = []
+    harness_factory = engine.harness_factory
+
+    def factory(name: str) -> Any:
+        during.append((_active(router, "acct-a"), router.try_reserve("acct-a")))
+        return harness_factory(name)
+
+    engine.harness_factory = factory
+
+    async def scenario() -> Any:
+        run = asyncio.ensure_future(engine.run(only_task="TASK-1"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        # past the reset, the node queues for the slot the other lane holds
+        assert requests == [] and not run.done()
+        router.release("acct-a")  # the other lane ends
+        return await run
+
+    outcome = asyncio.run(scenario())
+
+    assert outcome.ok is True, outcome.error
+    assert clock.slept == [300 + RESET_MARGIN_SECONDS]
+    assert [r.resume_session_id for r in requests] == ["sess-1"]
+    # max_concurrent holds while the node runs and afterwards
+    assert during == [(1, False)]
+    assert _active(router, "acct-a") == 0
+    starts = [e for e in EventJournal(outcome.events_path.parent).read_events() if isinstance(e, NodeStartedEvent)]
+    assert [(s.account, s.switch_mode) for s in starts] == [("acct-a", None), ("acct-a", "park")]
+
+
+def test_park_switch_parks_on_a_long_block_and_leaves_the_other_lanes_slot(tmp_path: Path) -> None:
+    clock = Clock()
+    engine, requests, router = _full_account_with_park_switch(tmp_path, clock)
+    router.report_limit("acct-a", resets_at=int(clock.now) + 7200)
+
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert outcome.parked is True and outcome.parked_account == "acct-a", outcome.error
+    assert requests == []
+    assert _active(router, "acct-a") == 1
+
+
+def test_park_switch_continues_the_session_with_the_follow_up_it_was_sent(tmp_path: Path) -> None:
+    _seed_interrupted_run(tmp_path / "runs", account="acct-a", prompt_kind="resume")
+    policy = _policy(
+        {
+            "acct-a": {"harness": "claude", "models": {"task": "opus"}},
+            "agy-sub": {"harness": "agy", "models": {"task": "gemini"}},
+        }
+    )
+    clock = Clock()
+    engine, requests = _engine(tmp_path, clock, PolicyRouter(policy, clock=clock), harness_override="agy")
+    engine.on_harness_switch = "park"
+    engine.workflow.modules["impl"].resume_prompt = "follow up"
+
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert outcome.ok is True, outcome.error
+    assert [(r.prompt, r.resume_session_id) for r in requests] == [("follow up", "sess-1")]

@@ -186,6 +186,8 @@ class AgentMixin(EngineHost):
                 switch_mode = "park"
                 route = prev_route
                 resume_session_id = prev_session
+                if self.router is not None and route.account:
+                    await self._wait_for_sticky_account(route.account, nid=nid, task_id=task.id, journal=journal)
             elif mode == "restart":
                 switch_mode = "restart"
                 takeover_from = prev_route.harness
@@ -240,7 +242,7 @@ class AgentMixin(EngineHost):
         # `session: resume` re-entered the node, or `dop resume` continues an attempt that sent it.
         # A takeover, a restart and a fresh start already left `resume_session_id` or `switch_mode` unset.
         prompt_kind: Literal["resume"] | None = None
-        continues = switch_mode == "continue" and resume_session_id is not None
+        continues = switch_mode in ("continue", "park") and resume_session_id is not None
         sent_follow_up = interrupted_rec.prompt_kind == "resume" if interrupted_rec is not None else want_resume_session
         if mod.resume_prompt and continues and sent_follow_up:
             prompt = self._resolve_prompt(mod, ctx, ws.path, resume=True)
@@ -444,11 +446,7 @@ class AgentMixin(EngineHost):
                     self.router.report_rate(route.account, res.rate)
                 if res.end_kind != "limit" or self.router is None or not route.account:
                     break
-                resets_at = (
-                    res.rate.five_hour_resets_at or res.rate.seven_day_resets_at
-                    if res.rate is not None
-                    else None
-                )
+                resets_at = self.router.limit_reset(route.account, res.rate)
                 self.router.report_limit(route.account, resets_at=resets_at)
                 if limit_waits >= limit_retries:
                     break
