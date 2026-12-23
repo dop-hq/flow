@@ -110,7 +110,7 @@ When a dependency ID is absent from the active board list, dopflow looks it up t
 - if found with status `done`, it counts as met and dopflow logs an `INFO` message (naming archived tasks);
 - if found with any other status, it blocks the task as usual;
 - if `get_task` raises any error but `KeyError`, such as for a task file of the board that does not parse, the task waits and the reason names the error;
-- if `get_task` raises `KeyError` or no provider lookup is available, it counts as met and dopflow logs a `WARNING` so typos or deleted IDs remain visible without blocking.
+- if `get_task` raises `KeyError`, such as for a draft, a mistyped or a deleted ID, the task waits with the reason `dependency <ID> not found on the board`, until the dependency is on the board and `done` or is removed from the task.
 
 Two paths overlap when they are equal, one is a directory prefix of the other, or a glob matches the other.
 A task without paths never waits for paths, and conflicts beyond declared paths go to the merge and rebase.
