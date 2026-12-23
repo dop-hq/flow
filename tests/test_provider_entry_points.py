@@ -236,3 +236,176 @@ def test_dop_run_in_git_repo_without_git_worktree_stops_before_first_node_and_na
     assert "dopflow[git-worktree]" in res.output
     assert not (repo / "first-node-ran").exists()
     assert not list(runs_dir.glob("*/events.jsonl"))
+
+
+def _init_committed_repo(repo: Path) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    sub = repo / "src" / "pkg"
+    sub.mkdir(parents=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    (sub / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    return sub
+
+
+def _write_touch_workflow(folder: Path) -> tuple[Path, Path]:
+    wf = folder / "workflow.yaml"
+    wf.write_text(
+        "version: 1\nname: t\nentry: build\ntasks:\n  provider: yaml\n"
+        "modules:\n  first:\n    type: exec\n    cmd: touch first-node-ran\n"
+        "flows:\n  build:\n    - use: first\n",
+        encoding="utf-8",
+    )
+    tasks_file = folder / "tasks.yaml"
+    tasks_file.write_text("tasks:\n  - id: T-1\n    title: T-1\n    status: ready\n", encoding="utf-8")
+    return wf, tasks_file
+
+
+def test_workspace_choice_selects_git_worktree_in_subdirectory_and_refuses_bare(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sub = _init_committed_repo(repo)
+    assert workspace_provider_name(sub) == "git-worktree"
+    provider = build_workspace_provider(sub)
+    assert provider.name == "git-worktree"
+    assert provider.repo == repo.resolve()  # type: ignore[attr-defined]
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert workspace_provider_name(plain) == "dir"
+
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    with pytest.raises(ValueError, match="bare"):
+        workspace_provider_name(bare)
+    with pytest.raises(ValueError, match="bare"):
+        build_workspace_provider(bare)
+
+
+def test_dop_run_from_subdirectory_uses_git_worktree_and_leaves_checkout_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    sub = _init_committed_repo(repo)
+    wf, tasks_file = _write_touch_workflow(tmp_path)
+    runs_dir = tmp_path / "runs"
+
+    monkeypatch.chdir(sub)
+    res = CliRunner().invoke(
+        app,
+        ["run", str(wf), "--only", "T-1", "--tasks", str(tasks_file), "--runs-dir", str(runs_dir)],
+        env={"COLUMNS": "300"},
+    )
+    assert res.exit_code == 0, res.output
+    assert not (repo / "first-node-ran").exists()
+    assert not (sub / "first-node-ran").exists()
+    worktrees = list((repo / ".dopflow" / "worktrees").iterdir())
+    assert len(worktrees) == 1
+    assert (worktrees[0] / "first-node-ran").exists()
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"], check=True, capture_output=True, text=True
+    )
+    assert status.stdout.strip() == ""
+
+
+def test_dop_run_with_repo_subdirectory_uses_git_worktree_and_leaves_checkout_untouched(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    sub = _init_committed_repo(repo)
+    wf, tasks_file = _write_touch_workflow(tmp_path)
+    runs_dir = tmp_path / "runs"
+
+    res = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(wf),
+            "--only",
+            "T-1",
+            "--tasks",
+            str(tasks_file),
+            "--repo",
+            str(sub),
+            "--runs-dir",
+            str(runs_dir),
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert res.exit_code == 0, res.output
+    assert not (repo / "first-node-ran").exists()
+    assert not (sub / "first-node-ran").exists()
+    worktrees = list((repo / ".dopflow" / "worktrees").iterdir())
+    assert len(worktrees) == 1
+    assert (worktrees[0] / "first-node-ran").exists()
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"], check=True, capture_output=True, text=True
+    )
+    assert status.stdout.strip() == ""
+
+
+def test_dop_run_outside_git_repo_uses_dir_provider(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    wf, tasks_file = _write_touch_workflow(tmp_path)
+    runs_dir = tmp_path / "runs"
+
+    res = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(wf),
+            "--only",
+            "T-1",
+            "--tasks",
+            str(tasks_file),
+            "--repo",
+            str(plain),
+            "--runs-dir",
+            str(runs_dir),
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert res.exit_code == 0, res.output
+    assert (plain / "first-node-ran").exists()
+
+
+def test_dop_run_in_bare_repo_is_refused_with_clear_message(tmp_path: Path) -> None:
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    wf, tasks_file = _write_touch_workflow(tmp_path)
+    runs_dir = tmp_path / "runs"
+
+    res = CliRunner().invoke(
+        app,
+        [
+            "run",
+            str(wf),
+            "--only",
+            "T-1",
+            "--tasks",
+            str(tasks_file),
+            "--repo",
+            str(bare),
+            "--runs-dir",
+            str(runs_dir),
+        ],
+        env={"COLUMNS": "300"},
+    )
+    assert res.exit_code == 1, res.output
+    assert "run setup failed" in res.output
+    assert "bare" in res.output.lower()
+    assert not (bare / "first-node-ran").exists()
+
+    # Without --runs-dir, the refusal still reports run setup failed rather than policy invalid.
+    res_no_runs = CliRunner().invoke(
+        app,
+        ["run", str(wf), "--only", "T-1", "--tasks", str(tasks_file), "--repo", str(bare)],
+        env={"COLUMNS": "300"},
+    )
+    assert res_no_runs.exit_code == 1, res_no_runs.output
+    assert "run setup failed" in res_no_runs.output
+    assert "bare" in res_no_runs.output.lower()

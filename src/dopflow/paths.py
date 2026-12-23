@@ -22,7 +22,8 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from dopflow.plugins import build_workspace_provider
+from dopflow.plugins import BareRepositoryError, build_workspace_provider
+from dopflow.plugins import checkout_root as checkout_root  # noqa: PLC0414
 from dopflow.schema import CHECKOUT_PLACEHOLDER, REPO_PLACEHOLDER, AuditSpec, PathsSpec
 
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
@@ -59,23 +60,11 @@ def main_checkout(repo: Path) -> Path:
     root = checkout_root(repo)
     try:
         provider = build_workspace_provider(root)
-    except KeyError:
+    except (KeyError, BareRepositoryError):
         return repo
     name = getattr(provider, "main_checkout", None)
     named = name() if callable(name) else None
     return named.resolve() if named is not None else repo
-
-
-def checkout_root(repo: Path) -> Path:
-    """What `{checkout}` names for `repo`: the root of the git checkout (worktree) `repo` lies in
-    (the nearest ancestor holding a `.git` entry), else `repo` itself."""
-    target = repo.resolve()
-    cwd = target if target.is_dir() else target.parent
-    if ".git" not in cwd.parts:
-        for parent in (cwd, *cwd.parents):
-            if (parent / ".git").exists():
-                return parent
-    return target
 
 
 def expand(template: str, repo: Path) -> Path:

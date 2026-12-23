@@ -15,6 +15,7 @@ Every registry (these two, the harnesses and the sandboxes) passes what it loads
 
 from __future__ import annotations
 
+import configparser
 import inspect
 from collections.abc import Sequence
 from importlib.metadata import EntryPoint, PackageNotFoundError, entry_points, metadata
@@ -39,6 +40,10 @@ DIR_WORKSPACE = "dir"
 
 class ContractMismatch(RuntimeError):
     """An adapter declares no contract version, or one this dopflow core cannot run."""
+
+
+class BareRepositoryError(ValueError):
+    """A bare git repository has no working tree for dopflow to create lanes in."""
 
 
 # (kind, name) -> the contract version of each adapter this process loaded, in load order
@@ -147,15 +152,68 @@ def build_task_provider(
     )
 
 
+def checkout_root(repo: Path) -> Path:
+    """The root of the git checkout (worktree) `repo` lies in (the nearest ancestor holding a
+    `.git` entry), else `repo` itself."""
+    target = repo.resolve()
+    cwd = target if target.is_dir() else target.parent
+    if ".git" not in cwd.parts:
+        for parent in (cwd, *cwd.parents):
+            if (parent / ".git").exists():
+                return parent
+    return target
+
+
+def _is_bare_git_dir(path: Path) -> bool:
+    """True when `path` is itself a bare git repository directory (`HEAD`, `objects/`, `refs/`,
+    and `core.bare = true` in `config`)."""
+    config = path / "config"
+    if not (path / "HEAD").is_file() or not (path / "objects").is_dir() or not (path / "refs").is_dir():
+        return False
+    if not config.is_file():
+        return False
+    parser = configparser.ConfigParser(strict=False)
+    try:
+        parser.read_string(config.read_text(encoding="utf-8", errors="ignore"))
+        return parser.getboolean("core", "bare", fallback=False)
+    except (configparser.Error, ValueError, OSError):
+        return False
+
+
+def _is_bare_repo(repo: Path) -> bool:
+    """True when `repo` lies inside a bare git repository (without crossing a `.git` worktree)."""
+    target = repo.resolve()
+    cwd = target if target.is_dir() else target.parent
+    if not cwd.is_dir():
+        return False
+    for parent in (cwd, *cwd.parents):
+        if (parent / ".git").exists():
+            return False
+        if _is_bare_git_dir(parent):
+            return True
+    return False
+
+
 def workspace_provider_name(repo: Path) -> str:
-    """`git-worktree` inside a git repository, `dir` otherwise."""
-    return GIT_WORKSPACE if (repo / ".git").exists() else DIR_WORKSPACE
+    """`git-worktree` inside a git checkout (root or subdirectory), `dir` outside any repository.
+
+    Raises:
+        BareRepositoryError: `repo` lies inside a bare git repository.
+    """
+    if _is_bare_repo(repo):
+        raise BareRepositoryError(
+            f"{repo.resolve()} is a bare git repository; run dop from a working tree"
+        )
+    return GIT_WORKSPACE if (checkout_root(repo) / ".git").exists() else DIR_WORKSPACE
 
 
 def build_workspace_provider(repo: Path, *, worktrees_root: Path | None = None) -> WorkspaceProvider:
-    """The workspace provider for `repo` (see `workspace_provider_name`). `worktrees_root` is the
-    directory its lanes live in; a provider whose `from_repo` takes no `worktrees_root` keeps its own."""
-    cls = _load(WORKSPACE_PROVIDER_GROUP, workspace_provider_name(repo), "workspace provider")
+    """The workspace provider for `repo` (see `workspace_provider_name`). For `git-worktree`, passes
+    the checkout root (`checkout_root(repo)`) to `from_repo`. `worktrees_root` is the directory its
+    lanes live in; a provider whose `from_repo` takes no `worktrees_root` keeps its own."""
+    provider_name = workspace_provider_name(repo)
+    cls = _load(WORKSPACE_PROVIDER_GROUP, provider_name, "workspace provider")
+    target = checkout_root(repo) if provider_name == GIT_WORKSPACE else repo.resolve()
     if worktrees_root is not None and "worktrees_root" in inspect.signature(cls.from_repo).parameters:
-        return cast("WorkspaceProvider", cls.from_repo(repo, worktrees_root=worktrees_root))
-    return cast("WorkspaceProvider", cls.from_repo(repo))
+        return cast("WorkspaceProvider", cls.from_repo(target, worktrees_root=worktrees_root))
+    return cast("WorkspaceProvider", cls.from_repo(target))

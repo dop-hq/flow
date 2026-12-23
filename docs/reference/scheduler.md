@@ -123,6 +123,7 @@ Before the reset, the git-worktree provider keeps the lane's commits beyond its 
 Keeping comes first: when it fails, nothing is reset.
 The dir provider resets nothing, so `restart` starts the fresh session on the directory as it is.
 Inside a git repository dopflow requires the `git-worktree` workspace provider (`dopflow[git-worktree]`), and stops before its first node naming the extra when it is not installed rather than falling back to `dir`.
+That holds when `dop` runs from a subdirectory of a working tree or with `--repo` pointing at one, and a bare repository is refused before the first node.
 
 A node that finds no account free waits for the soonest reset.
 When that reset is further away than `policy.wait_for_reset_up_to_min`, it parks the run the same way.
