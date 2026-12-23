@@ -760,6 +760,8 @@ class StepEngine(
                 self._journal_pass_ended(run, landed=landed)
             residual_error = self._pass_residual_note(run, journal)
 
+        if ok and landed:
+            self._warn_landed_dirty(run)
         # the run's duration sums its segments: the ones before this start come from the journal
         prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
         elapsed_ms = prior_ms + int((time.monotonic() - started_monotonic) * 1000)

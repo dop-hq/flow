@@ -88,7 +88,7 @@ modules:
         '🦾 Signed-off-by: a state machine' \
         '☕ Coffee-consumed: 0 l' \
         | awk -v n="$(printf %s "$task" | cksum | cut -d' ' -f1)" '{l[NR]=$0} END {print l[n % NR + 1]}')
-      git commit -am {{task.id}} \
+      git add -A && git commit -m {{task.id}} \
         --trailer "Dopflow: $task | $run | $joke"
 ```
 
@@ -101,6 +101,10 @@ Dopflow: TASK-0092 | 20261211-1138-6260 | 🤖 Reviewed-by: an agent who read th
 - The third field is a dry joke from the list, picked by the task id's checksum, so a task always gets the same one.
 
 The joke is optional: drop ` | $joke` to leave it out.
+
+`git add -A` stages every change the lane holds, new files included; `git commit -a` alone stages only files git already tracks, so a new file stays behind in the lane.
+Files the repository ignores are not staged.
+A lane that lands while it holds uncommitted changes warns ([scheduler.md](scheduler.md#lane-release)).
 
 Module keys:
 
@@ -520,7 +524,7 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
       when: "fix.created"
       concurrency: 3
       items: "fix.created"
-      run: unit-controller-flow
+      run: task-steps
 ```
 
 ### What each side of a wave reads
@@ -535,7 +539,7 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 
 - `task.*`, `unit.*`, `leaf.*` and `package.*` read outside a pool's flow: in a wave step's `when:`, edge condition, `items`, or a `file-tasks` step's `from` or `labels`, in the `cmd`, `requires` or `prompt` value of a module a wave step or the land flow runs, or in the prompt file of a module a wave step outside the land flow runs;
 - `task.park` declared by such a module;
-- a pool's flow that reads an output only a wave step after the pool delivers (a module's output or a `file-tasks` step's `into`), in the same places, naming that step;
+- a pool's flow that reads an output only a wave step after the pool delivers (a module's output or a `file-tasks` step's `into`), in the same places, naming that step; a module output that a module of the pool's flow or of the land flow declares too is read from the unit run and passes;
 - a pool inside a pool's flow;
 - a pool's `items` other than `wave.units` or one output an earlier wave step delivers;
 - a pool's `split` that names no module, or a module that does not declare `unit.packages` as a required output or declares `task.park`;
@@ -814,7 +818,8 @@ It warns about:
 - a `when:` or edge condition that reads a declared output directly when no step before it, and no edge looping back to it or before it, runs a module that declares the output.
   A flow run as a subflow, pool or `call:` sees the modules that may run before its caller; the `scheduler.land` flow sees the entry flow's; an edge condition sees its own step's module.
 - a `description:` that holds a `{{...}}` placeholder, since a description is never rendered ([Descriptions](#descriptions)).
-- a `switch` step's `default` that no enum value can reach because `cases` already covers every value of `by`.
+- a `switch` step's `default` that no enum value can reach because `cases` already covers every value of `by`;
+- a flow that is never run: no step of the entry flow or of `scheduler.land` leads to it through a `subflow`, `pool`, `switch` or `call`, and no arm of an enabled experiment in the `--policy` file names it.
 With `--policy` it also loads the policy file.
 
 ### Commands that leave the worktree

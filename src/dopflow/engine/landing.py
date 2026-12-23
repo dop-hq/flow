@@ -16,6 +16,7 @@ from dopflow.journal import (
     AttemptCommentEvent,
     BoardTransitionEvent,
     EventJournal,
+    LandedDirtyEvent,
     LaneReleaseEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
@@ -309,6 +310,26 @@ class LandingMixin(EngineHost):
             self._guarded_notify(journal, build_end)
         if ok and landed:
             self._guarded_notify(journal, build_landed)
+
+    def _warn_landed_dirty(self, run: LiveRun) -> None:
+        """Journal `landed_dirty` when the landed lane holds uncommitted changes, read through the
+        workspace provider's optional `dirty`; a provider that cannot tell journals nothing."""
+        dirty = getattr(self.workspace, "dirty", None)
+        if dirty is None:
+            return
+        try:
+            if not dirty(run.ws):
+                return
+        except Exception:  # noqa: BLE001 - a warning that cannot be read must not undo a landing
+            return
+        run.journal.append(
+            LandedDirtyEvent(
+                task_id=run.task.id,
+                lane=run.ws.lane,
+                path=str(run.ws.path),
+                base=run.ws.base_name or self.base_ref,
+            )
+        )
 
     def _release_lane(
         self, task: Task, ws: Workspace, journal: EventJournal, *, ok: bool, landed: bool, parked: bool = False

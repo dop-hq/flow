@@ -922,6 +922,10 @@ class WorkflowSpec(BaseModel):
             order += [f for f in self._flows_from(self.scheduler.land, into_pools=True) if f not in order]
         return order
 
+    def flows_of(self, start: str) -> list[str]:
+        """The flows a run of flow `start` walks, `start` first; none when there is no such flow."""
+        return self._flows_from(start, into_pools=True)
+
     def flow_order(self) -> list[str]:
         """Every flow: those a run reaches in `reached_flows` order, then those it never reaches (a
         flow only an experiment arm's `flow:` runs, or none), in workflow order."""
@@ -1276,7 +1280,8 @@ class WorkflowSpec(BaseModel):
         self, pools: list[tuple[str, StepSpec]], prompts: Mapping[str, str | None] | None
     ) -> list[ReadIssue]:
         """A unit run reads the outputs of the wave steps that ended before its pool: each read of a
-        pool's flow of an output only a later wave step delivers, naming the step."""
+        pool's flow of an output only a later wave step delivers, naming the step. An output a module
+        of the pool's flow or the land flow declares too is no such read."""
         problems: list[ReadIssue] = []
         land = self._flows_from(self.scheduler.land, into_pools=False) if self.scheduler.land else []
         order = self._wave_order()
@@ -1286,6 +1291,8 @@ class WorkflowSpec(BaseModel):
             after = self._flow_modules_of([s for _, s in order[index + 1 :]])
             unit_side = set(self._flow_modules([*self.unit_flows(pool), *land]))
             before_into = {s.into for _, s in order[:index] if s.type == "file-tasks"}
+            # an output the unit run delivers itself is read from there, whoever else delivers it
+            own = {key for name in unit_side for key in self.modules[name].outputs}
             after_into = {
                 s.into: s.step_id
                 for _, s in order[index + 1 :]
@@ -1308,7 +1315,7 @@ class WorkflowSpec(BaseModel):
                     if name in unit_side or name in before:
                         continue
                     for key in self.modules[name].outputs:
-                        if key in ENGINE_DEFINED_OUTPUTS:
+                        if key in ENGINE_DEFINED_OUTPUTS or key in own:
                             continue
                         if any(reads_output(names, alias) for alias in output_aliases(key)):
                             problems.append(

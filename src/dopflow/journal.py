@@ -985,6 +985,23 @@ class ResumeChangesAcceptedEvent(_BaseEvent):
     actor: Actor | None = None
 
 
+class LandedDirtyEvent(_BaseEvent):
+    """A lane landed while it held uncommitted changes, so its base lacks them."""
+
+    event: Literal["landed_dirty"] = "landed_dirty"
+    task_id: str
+    lane: str
+    path: str
+    base: str
+
+    @property
+    def warning(self) -> str:
+        return (
+            f"lane '{self.lane}' landed with uncommitted changes: they are not on {self.base} "
+            f"and stay in {self.path}"
+        )
+
+
 # The events whose `warning` a run's reader sees
 WarningEvent = (
     WorkflowChangedEvent
@@ -993,6 +1010,7 @@ WarningEvent = (
     | WorkDiscardedEvent
     | NodeSkippedEvent
     | RouteFallbackEvent
+    | LandedDirtyEvent
 )
 
 
@@ -1023,6 +1041,7 @@ JournalEvent = Annotated[
     | BoardTransitionEvent
     | SnapshotTakenEvent
     | LaneReleaseEvent
+    | LandedDirtyEvent
     | RunCompletedEvent
     | RunClosedEvent
     | LaneMergedEvent
@@ -1283,6 +1302,8 @@ def format_event(
             what += " · written" if ev.ok else f" · write failed: {ev.error}"
         case SnapshotTakenEvent():
             what = f"{ev.node_id} attempt {ev.attempt} -> {ev.ref}"
+        case LandedDirtyEvent():
+            what = ev.warning
         case LaneReleaseEvent():
             what = f"{ev.lane} {'released' if ev.released else 'kept'} · {ev.reason}"
         case RunCompletedEvent():

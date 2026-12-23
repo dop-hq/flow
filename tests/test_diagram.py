@@ -13,7 +13,7 @@ def test_mermaid_and_html_render_example_workflow() -> None:
     assert mmd.startswith("flowchart LR\n")
     assert 'subgraph build["Flow: build"]' in mmd
     assert 'subgraph task_steps["Flow: task-steps"]' in mmd
-    assert 'runs unit-controller-flow' in mmd
+    assert 'runs task-steps' in mmd
     assert 'findings (max 2)' in mmd
 
     page = to_html(wf)

@@ -40,6 +40,7 @@ def _loop_workflow(review_outputs: list[str] | None = None) -> dict[str, Any]:
                 {"use": "impl"},
                 {"use": "gate"},
                 {"use": "rev", "on_findings": {"goto": "impl", "max": 2}},
+                {"id": "more", "type": "subflow", "run": "resolve"},
             ],
             "resolve": [
                 {"use": "fix"},
@@ -374,6 +375,7 @@ def test_an_earlier_step_or_a_looping_edge_produces_the_output(tmp_path: Path) -
 def test_a_subflow_sees_the_outputs_of_the_steps_before_its_call(tmp_path: Path) -> None:
     data = _loop_workflow(["rev.findings", "rev.ok"])
     data["flows"]["resolve"] = [{"use": "fix", "when": "rev.ok"}]
+    data["flows"]["build"].pop()  # the call under test is the only one
     data["flows"]["build"].append({"type": "subflow", "run": "resolve"})
     wf = _write(tmp_path, _PROMPTS, data)
     report = validate_workflow(load_workflow(wf), wf.parent)

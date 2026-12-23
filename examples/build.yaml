@@ -80,7 +80,7 @@ modules:
         '🦾 Signed-off-by: a state machine' \
         '☕ Coffee-consumed: 0 l' \
         | awk -v n="$(printf %s "$task" | cksum | cut -d' ' -f1)" '{l[NR]=$0} END {print l[n % NR + 1]}')
-      git commit -am fixme --allow-empty \
+      git add -A && git commit -m fixme --allow-empty \
         --trailer "Dopflow: $task | $run | $joke"
 
   finish:
@@ -97,19 +97,11 @@ modules:
     prompt: "prompts/unit-split.md"
     outputs: [unit.packages]
 
-  unit-controller:
-    type: agent
-    requires: "llm(task:{{task.tier}})"
-    access: worktree-write
-    prompt: "prompts/unit-controller.md"
-    outputs: [controller.handback]
-
   implementer:
     type: agent
     requires: "llm(task:{{task.tier}})"
     access: worktree-write
     prompt: "prompts/implementer.md"
-    outputs: [implementer.manifest]
 
   task-reviewer:
     type: agent
@@ -135,7 +127,7 @@ modules:
         '🦾 Signed-off-by: a state machine' \
         '☕ Coffee-consumed: 0 l' \
         | awk -v n="$(printf %s "$task" | cksum | cut -d' ' -f1)" '{l[NR]=$0} END {print l[n % NR + 1]}')
-      git commit -am {{task.id}} \
+      git add -A && git commit -m {{task.id}} \
         --trailer "Dopflow: $task | $run | $joke"
 
   # a review is a role: an agent or exec module whose declared output is review.findings
@@ -172,9 +164,6 @@ flows:
   land:
     - use: merge
 
-  unit-controller-flow:
-    - use: unit-controller
-
   task-steps:
     - use: implementer
     - use: task-reviewer
@@ -197,7 +186,7 @@ flows:
       items: "wave.units"
       land_per: unit
       split: unit-split
-      run: unit-controller-flow
+      run: task-steps
     - use: lanes-verify
       on_fail: { call: verify-repair, when: "verify.has_new_reds", max: 1 }
     - use: fixme-commit
@@ -217,7 +206,7 @@ flows:
       items: "fix.created"
       land_per: unit
       split: unit-split
-      run: unit-controller-flow
+      run: task-steps
     - use: final-verify
       on_fail: { call: verify-repair, when: "verify.has_new_reds", max: 1 }
     - use: finish

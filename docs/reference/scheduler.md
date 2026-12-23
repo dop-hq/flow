@@ -372,5 +372,10 @@ The dir provider keeps its directories.
 Every completed run journals `lane_release` with whether the lane was released and why it stayed or what was removed.
 Snapshot and keep refs under `refs/dop/` stay.
 
+A run that ends ok after its land flow, while the lane holds uncommitted changes (staged, unstaged or untracked, ignored files aside), journals `landed_dirty`: landing merges commits, so those changes are not on the base.
+The run stays ok and landed, and `dop run`, `dop status` and `dop report` show a warning that names the lane, the base and the worktree.
+This holds for a unit lane and for the wave lane, also with `release_landed: false`.
+A workspace provider without `dirty` ([api.md](api.md)) warns about nothing.
+
 The release is on by default, since lanes are dopflow's own, under `.dopflow/`.
 `scheduler.release_landed: false` keeps landed lanes, and `dop validate` rejects a value that is not a boolean.

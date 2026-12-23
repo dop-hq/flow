@@ -736,6 +736,8 @@ class WaveMixin(EngineHost):
                 events_path=journal.events_path,
                 state=journal.reconstruct(),
             )
+        if ok and landed:
+            self._warn_landed_dirty(run)
         # the wave's duration sums its segments: the ones before this start come from the journal
         prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
         journal.append(

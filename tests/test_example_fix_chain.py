@@ -72,3 +72,9 @@ def test_dop_validate_passes_the_build_example_without_a_warning_on_the_chain() 
     assert report.errors == []
     chain = ["review.findings", "fix.tasks", "fix.created", "integration-review", "fix-triage", "file-fixes"]
     assert [w for w in report.warnings if any(name in w for name in chain)] == []
+
+
+def test_the_build_examples_pools_run_the_flow_with_the_reviews_and_every_flow_is_reached() -> None:
+    wf = load_workflow(EXAMPLE)
+    assert [s.run for _, s in wf.wave_pools()] == ["task-steps", "task-steps"]
+    assert [f for f in wf.flows if f not in wf.reached_flows()] == []

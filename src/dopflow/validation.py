@@ -6,6 +6,7 @@ or template reads exists, and a condition reads only outputs an earlier step can
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -104,6 +105,22 @@ class ValidationReport:
         """Record a warning at its place."""
         self.warnings.append(message)
         self.issues.append(Issue("warning", message, flow, step, module))
+
+
+def arm_flows(policy: PolicySpec) -> set[str]:
+    """The flows the arms of `policy`'s enabled experiments name."""
+    return {arm.flow for exp in policy.experiments.values() if exp.enabled for arm in exp.arms.values() if arm.flow}
+
+
+def _check_unreached_flows(wf: WorkflowSpec, arms: Collection[str], report: ValidationReport) -> None:
+    reached = set(wf.reached_flows()).union(*(wf.flows_of(flow) for flow in arms))
+    for flow in wf.flows:
+        if flow not in reached:
+            report.warning(
+                f"flow '{flow}' is never run: no step of the entry flow or of scheduler.land leads to it, "
+                f"and no experiment arm of a policy given with --policy names it",
+                flow=flow,
+            )
 
 
 RESUME_KEY = ":resume"
@@ -319,18 +336,22 @@ def _check_worktree_escapes(wf: WorkflowSpec, paths: PathsSpec, report: Validati
             )
 
 
-def validate_workflow(wf: WorkflowSpec, workflow_dir: Path, paths: PathsSpec | None = None) -> ValidationReport:
+def validate_workflow(
+    wf: WorkflowSpec, workflow_dir: Path, paths: PathsSpec | None = None, *, arm_flows: Collection[str] = ()
+) -> ValidationReport:
     """Errors: a `read-only` or `worktree-write` `exec` cmd leaves its worktree; an `on_findings` edge goes back to an agent module whose prompt does not reference the
     looping module's findings output; a `when:` or edge condition reads an unknown name; in a wave
     workflow, a wave step's prompt file reads the task, or a pool flow's prompt file reads an output
     of a wave step after the pool (`WorkflowSpec.wave_read_problems`). Warnings: a declared output
     nothing reads; a template reads an unknown placeholder; a condition reads an output only a later
-    step produces."""
+    step produces; neither the entry flow, `scheduler.land` nor an experiment arm (`arm_flows`)
+    reaches a flow."""
     report = ValidationReport()
     prompts = all_prompt_texts(wf, workflow_dir)
     _check_unknown_names(wf, prompts, report)
     _check_output_order(wf, report)
     _check_worktree_escapes(wf, paths or PathsSpec(), report)
+    _check_unreached_flows(wf, arm_flows, report)
 
     for flow_name, steps in wf.flows.items():
         step_modules = {s.step_id: s.use for s in steps if s.use}

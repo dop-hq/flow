@@ -23,6 +23,7 @@ from dopflow.harnesses import harness_log_decoder
 from dopflow.journal import (
     EdgeTakenEvent,
     EventJournal,
+    LandedDirtyEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeRecord,
@@ -732,6 +733,11 @@ def render_status(
                 f"\nparked: unit {unit_id} · run {info.get('run_id') or '—'} · {reason}",
                 style="bold yellow",
             )
+    # a landed lane is in no list below, so its warning stands in the header
+    for run_state in {**run_states, wave_run_id: wave_state}.values():
+        for ev in run_state.warning_events if run_state is not None else ():
+            if isinstance(ev, LandedDirtyEvent):
+                header.append(f"\nwarning: {ev.warning}", style="bold yellow")
     if alive and soft_stop_state(runs_dir, state):
         header.append(
             "\nstopping: running units finish and land, no further unit starts · dop stop --undo starts units again",

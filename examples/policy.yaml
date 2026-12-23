@@ -76,8 +76,8 @@ experiments:
       - rework_rate
     on_limit: fallback
     arms:
-      agy-solo: { account: agy-gemini, flow: unit-controller-flow, weight: 50 }
-      claude-seats: { account: claude-sub, flow: unit-controller-flow, weight: 50 }
+      agy-solo: { account: agy-gemini, flow: task-steps, weight: 50 }
+      claude-seats: { account: claude-sub, flow: task-steps, weight: 50 }
 
 # where runs and lanes live on this machine; {repo} is the repository's main checkout (these are the defaults)
 paths:

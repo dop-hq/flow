@@ -136,6 +136,9 @@ An `on_fail` edge with `park: true` parks the same way, with `parks_step: true` 
 An `interactive: true` module with `on_detached: skip` that runs without an attached terminal journals `node_skipped` (`node_id`, `flow`, `step_id`, `module`, `task_id`, `reason`) instead of `node_started`, and the run goes on as if the node had completed ([workflow.md](workflow.md#modules)).
 `dop resume` or the next `dop run` continues the run at that node without repeating finished nodes.
 
+A run that ends ok with a landed lane that holds uncommitted changes journals `landed_dirty` (`task_id`, `lane`, `path`, `base`) before `run_completed` ([scheduler.md](scheduler.md#lane-release)).
+`dop run` prints it as a warning, `dop report` lists it under `warnings`, and `dop status` shows it, also for the other unit runs of the last scheduler or wave.
+
 A `file-tasks` step journals as a node of type `file-tasks`: `node_started`, then one `task_created` per task it creates (`node_id`, `attempt`, the draft's `index`, the `created` task ID and the `labels_dropped` by the board), then `node_completed` with its `into` output.
 A resumed run continues an interrupted step and creates only the drafts no `task_created` names.
 
@@ -476,7 +479,7 @@ Each task has an outcome of its own, from its own events:
 
 A task carries the run's `error` when its outcome is the run's, and `criteria_checked` only when it is `completed`.
 A wave run's `Wave steps` entry and the tasks its journal names that did not land have the wave run's outcome.
-A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
+A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`, `landed_dirty`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
 Each task's `attempts`, `review_rounds`, `loop_decisions` and `agents` carry `run_id` beside the attempt, and the plain-text report names `(run <run-id>)` beside each attempt and review round.
 Each attempt in `duration_ms.attempts` carries `head`, `dirty`, `cmd` and `exit_code` when journaled, and the plain-text report prints `head <sha12> (clean|dirty)` and, for `exec` attempts, `exit <code>` and `cmd <command>` on the attempt's line.
 Each task's `commit` carries `size`, the `commit_size` its commit node journaled (`files`, `added`, `deleted`), or `null` when the journal holds none; the plain-text report appends `· <files> files +<added> -<deleted>` to the commit line.

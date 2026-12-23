@@ -16,7 +16,7 @@ def test_example_workflow_and_policy_load() -> None:
     assert "build" in wf.flows
     assert "task-steps" in wf.flows
 
-    assert wf.modules["unit-controller"].type == "agent"
+    assert wf.modules["implementer"].type == "agent"
 
     pol = load_policy(EXAMPLES / "policy.yaml")
     assert pol.accounts["claude-sub"].stop_at.five_hour == 0.80

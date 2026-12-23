@@ -1121,7 +1121,7 @@ def _read_workflow_file(
     path: Path, workflow_dir: Path, policy_path: Path | None, *, run_id: str | None = None, source: Path | None = None
 ) -> WorkflowFileRead:
     # dopflow.validation and dopflow.routing import the engine, which imports this module
-    from dopflow.validation import all_prompt_texts, validate_policy, validate_workflow
+    from dopflow.validation import all_prompt_texts, arm_flows, validate_policy, validate_workflow
 
     raw = path.read_bytes()
     try:
@@ -1168,7 +1168,14 @@ def _read_workflow_file(
             )
         )
     read.board = _board_read(wf.tasks, wf.intake, wf.units)
-    report = validate_workflow(wf, workflow_dir)
+    policy: PolicySpec | None = None
+    policy_error: str | None = None
+    if policy_path is not None:
+        try:
+            policy = load_policy(policy_path, unchecked_plugins=True)
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            policy_error = str(exc)
+    report = validate_workflow(wf, workflow_dir, arm_flows=arm_flows(policy) if policy else ())
     read.issues += [IssueRead(**vars(issue)) for issue in report.issues]
     read.modules = _modules_read(wf.modules, lenient.flows, workflow_dir)
     read.outputs = _outputs_read(wf, all_prompt_texts(wf, workflow_dir))
@@ -1178,10 +1185,8 @@ def _read_workflow_file(
     if policy_path is None:
         return read
     read.policy = str(policy_path)
-    try:
-        policy = load_policy(policy_path, unchecked_plugins=True)
-    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
-        read.policy_error = str(exc)
+    if policy is None:
+        read.policy_error = policy_error
         return read
     read.experiments = {name: _experiment(name, spec) for name, spec in policy.experiments.items()}
     read.routes = _routes_read(wf, policy)

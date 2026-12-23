@@ -34,6 +34,15 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- A run whose landed lane holds uncommitted changes journals `landed_dirty`, and `dop run`, `dop status` and `dop report` warn about it.
+  An older dopflow cannot read a journal that holds `landed_dirty`.
+  Nothing needs migrating.
+
+- `dop validate` warns about a flow that nothing runs, and accepts a pool's flow that reads an output it delivers itself although a later wave step delivers it too.
+
+- `examples/build.yaml` commits new files (`git add -A`), and its pools run the flow `task-steps` with its reviews.
+  Migration: a copy of the example takes `git add -A && git commit -m …` in its commit modules; a `policy.yaml` experiment arm with `flow: unit-controller-flow` names `task-steps` instead.
+
 - Every decision of a step's or an edge's `when:` is journaled as `when_evaluated`, and a resumed run reads it back. A module step that has not passed (failed, or its findings sent back) runs when the flow comes back to it, whatever its `when:` says.
   An older dopflow cannot read a journal that holds `when_evaluated`.
   Nothing needs migrating.

@@ -120,6 +120,7 @@ from dopflow.journal import (
     DeprecatedTermEvent,
     EventJournal,
     JournalEvent,
+    LandedDirtyEvent,
     NodeSkippedEvent,
     PolicyChangedEvent,
     PoolEndedEvent,
@@ -231,7 +232,7 @@ from dopflow.stops import request_stop, stop_requested
 from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
 from dopflow.terminal import attached_terminal
 from dopflow.unit_plan import describe as describe_packages
-from dopflow.validation import validate_policy, validate_workflow
+from dopflow.validation import arm_flows, validate_policy, validate_workflow
 from dopflow.wave_commands import (
     WaveAddCommand,
     WaveDropCommand,
@@ -242,7 +243,7 @@ from dopflow.wave_commands import (
     units_to_load,
     units_to_take_back,
 )
-from dopflow.wave_view import build_wave_view, running_or_latest_wave
+from dopflow.wave_view import build_wave_view, running_or_latest_wave, unit_run_journals
 
 app = typer.Typer(
     name="dop",
@@ -681,7 +682,12 @@ def validate(
     except (ValueError, TypeError, yaml.YAMLError) as exc:
         err_console.print(f"[red]policy invalid:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
-    report = validate_workflow(wf, workflow.resolve().parent, paths)
+    arms: set[str] = set()
+    if policy is not None:
+        # a policy that does not load is reported below
+        with contextlib.suppress(Exception):
+            arms = arm_flows(load_policy(policy))
+    report = validate_workflow(wf, workflow.resolve().parent, paths, arm_flows=arms)
     for warning in report.warnings:
         err_console.print(f"[yellow]warning:[/yellow] {escape(warning)}", soft_wrap=True)
     if report.errors:
@@ -1763,7 +1769,8 @@ def _log_printer(
             | ResumeConfigChangedEvent
             | WorkDiscardedEvent
             | NodeSkippedEvent
-            | RouteFallbackEvent,
+            | RouteFallbackEvent
+            | LandedDirtyEvent,
         ):
             err_console.print(f"[yellow]warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
 
@@ -3064,6 +3071,25 @@ def _status_context(runs_dir: Path, policy_path: Path | None = None) -> dict[str
     return {"stages": stages, "next": " · ".join(summary_parts)}
 
 
+def _other_landed_dirty(
+    runs_dir: Path, sched: dict[str, Any] | None, wave_journal: EventJournal | None, *, shown: str
+) -> list[str]:
+    """The `landed_dirty` warnings of the last scheduler's units and of the wave, apart from run
+    `shown`, whose warnings `dop status` prints itself."""
+    units: dict[str, dict[str, Any]] = (sched or {}).get("units") or {}
+    journals = {str(u["run_id"]): EventJournal(runs_dir / str(u["run_id"])) for u in units.values() if u.get("run_id")}
+    if wave_journal is not None:
+        for journal in (wave_journal, *unit_run_journals(runs_dir, wave_journal.run_id)):
+            journals[journal.run_id] = journal
+    return [
+        ev.warning
+        for run_id, journal in sorted(journals.items())
+        if run_id != shown
+        for ev in journal.reconstruct().warning_events
+        if isinstance(ev, LandedDirtyEvent)
+    ]
+
+
 @app.command()
 def status(
     runs_dir: Annotated[
@@ -3198,6 +3224,9 @@ def status(
             console.print(f"[dim]{escape(ev.summary)}[/dim]", highlight=False, soft_wrap=True)
         else:
             console.print(f"[yellow]Warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
+
+    for warning in _other_landed_dirty(runs_dir, sched, wave_journal, shown=state.run_id):
+        console.print(f"[yellow]Warning:[/yellow] {escape(warning)}", highlight=False, soft_wrap=True)
 
     table = Table(title="Nodes", title_justify="left", box=box.SIMPLE_HEAD, padding=(0, 1))
     table.add_column("Attempt")

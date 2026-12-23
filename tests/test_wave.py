@@ -466,6 +466,14 @@ def test_validate_refuses_a_pool_flow_reading_an_output_of_a_wave_step_after_the
         WorkflowSpec.model_validate(data)
 
 
+def test_validate_takes_a_pool_flow_reading_an_output_it_delivers_that_a_later_wave_step_delivers_too() -> None:
+    data = _data()
+    data["modules"]["finish"]["outputs"] = ["shared.note"]
+    data["modules"]["commit"]["cmd"] = "commit {{shared.note}}"
+    data["modules"]["impl"]["outputs"] = ["shared.note"]
+    WorkflowSpec.model_validate(data)
+
+
 def test_validate_refuses_a_pool_flow_file_tasks_step_reading_an_output_of_a_wave_step_after_the_pool() -> None:
     data = _data()
     data["modules"]["finish"]["outputs"] = ["finish.note"]
