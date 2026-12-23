@@ -10,6 +10,7 @@ Invariants:
 - never `git stash` (the stash list is shared across worktrees);
 - keeping only ever *creates* refs (`git update-ref <ref> <sha> ""` fails on an existing ref);
 - a reset (`reset --hard` + `clean -fd`) happens only after keeping succeeded;
+- a restore changes the lane only after keeping succeeded, as a reset does;
 - a release removes only a clean worktree whose HEAD the base contains, and deletes its branch with
   `git branch -d`; snapshot and keep refs stay.
 """
@@ -93,7 +94,7 @@ class GitWorktreeProvider:
     """`WorkspaceProvider` creating one git worktree per lane under `<repo>/.dopflow/worktrees/`."""
 
     name = "git-worktree"
-    contract_version = "4.2"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.3"  # dopflow.plugin contract this adapter is built against
 
     def __init__(
         self,
@@ -254,11 +255,13 @@ class GitWorktreeProvider:
 
     def acquire_branch(self, branch: str, base_ref: str) -> Workspace:
         """Return a worktree checked out on `branch`, creating the branch from `base_ref` when
-        absent and reusing an existing worktree of `branch`. Refuses when `branch` is checked out
-        in the base checkout (`self.repo`), so landing never touches the base checkout."""
+        absent and reusing an existing worktree of `branch`. An existing branch needs no `base_ref`
+        that resolves. Refuses when `branch` is checked out in the base checkout (`self.repo`), so
+        landing never touches the base checkout."""
         self.check_branch_target(branch)
         base_sha = self.rev_parse(base_ref)
-        if base_sha is None:
+        exists = self._ref_sha(f"refs/heads/{branch}") is not None
+        if base_sha is None and not exists:
             raise GitError(f"base ref '{base_ref}' does not resolve to a commit")
         base_name = self.base_name(base_ref)
         lane = f"branch-{_safe(branch)}"
@@ -277,10 +280,10 @@ class GitWorktreeProvider:
         self._ensure_excluded()
         self._run(["worktree", "prune"])
         path.parent.mkdir(parents=True, exist_ok=True)
-        if self._ref_sha(f"refs/heads/{branch}"):
+        if exists:
             self._must(["worktree", "add", str(path), branch])
         else:
-            self._must(["worktree", "add", "-b", branch, str(path), base_sha])
+            self._must(["worktree", "add", "-b", branch, str(path), str(base_sha)])
         return Workspace(
             lane=lane,
             path=path,
@@ -404,13 +407,21 @@ class GitWorktreeProvider:
             return None
         return _numstat(out)
 
+    def _index_path(self, ws: Workspace) -> Path:
+        return Path(self._must(["rev-parse", "--path-format=absolute", "--git-path", "index"], ws.path))
+
+    def _saved_index(self, snapshot: str) -> Path:
+        """Where the index of snapshot commit `snapshot` is kept, under the repository's git directory."""
+        common = self._must(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        return Path(common) / "dop" / "index" / snapshot
+
     def _work_tree(self, ws: Workspace) -> str:
         """Tree of the lane's files, tracked and untracked, built in a copy of its index (which keeps
         the stat data, so unchanged files are not hashed again); no commit object is written."""
-        index = self._must(["rev-parse", "--path-format=absolute", "--git-path", "index"], ws.path)
+        index = self._index_path(ws)
         with tempfile.TemporaryDirectory(prefix="dop-idx-") as tmp:
             copy = Path(tmp) / "index"
-            if Path(index).is_file():
+            if index.is_file():
                 shutil.copyfile(index, copy)
             env = {"GIT_INDEX_FILE": str(copy)}
             self._must(["add", "-A"], ws.path, env)
@@ -438,9 +449,14 @@ class GitWorktreeProvider:
         """
         parts = [_safe(p) for p in label.split("/") if p]
         try:
-            commit, _ = self._state_commit(ws, f"dop: snapshot {label}")
+            commit, _ = self._state_commit(ws, f"dop: snapshot {label}\n\n{_CHECKOUT_KEY}: {self._checkout_state(ws)}")
+            # unmerged entries live in the index only, no tree holds them: `restore` needs the file
+            if self._out(["ls-files", "--unmerged"], ws.path):
+                saved = self._saved_index(commit)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self._index_path(ws), saved)
             return self.create_keep_ref(f"{SNAPSHOT_PREFIX}/{'/'.join(parts)}", commit, ws.path)
-        except (GitError, KeepError):
+        except (GitError, KeepError, OSError):
             return None
 
     def checkout_copy(self, ws: Workspace, label: str) -> Workspace:
@@ -537,6 +553,66 @@ class GitWorktreeProvider:
         self._must(["clean", "-fd"], ws.path)
         return refs
 
+    def _checkout_state(self, ws: Workspace) -> str:
+        """What the lane's HEAD is on (its branch, or `detached`), and the merge, cherry-pick,
+        revert or rebase step in progress: what `restore` cannot bring back once it changed."""
+        state = [self._out(["symbolic-ref", "-q", "HEAD"], ws.path) or "detached"]
+        for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            if sha := self._ref_sha(ref, ws.path):
+                state.append(f"{ref}={sha}")
+        for name in ("rebase-merge/onto", "rebase-merge/msgnum", "rebase-apply/next"):
+            at = self._out(["rev-parse", "--path-format=absolute", "--git-path", name], ws.path)
+            if at and Path(at).is_file():
+                state.append(f"{name}={Path(at).read_text(encoding='utf-8').strip()}")
+        return " ".join(state)
+
+    def restore(self, ws: Workspace, ref: str, label: str) -> list[str]:
+        """Keep, then bring the lane back to the state snapshot `ref` holds: HEAD on the commit it
+        was taken on, its uncommitted and untracked work as such again (nothing staged, except
+        where it was taken with unmerged entries: then the index comes back as it was). Refuses,
+        changing nothing, when the lane stands on another branch than then or a merge or rebase
+        began, moved on or ended since. If keeping fails, nothing changes either."""
+        snap = self.rev_parse(ref, ws.path)
+        head = self.rev_parse(f"{ref}^1", ws.path)
+        if snap is None or head is None:
+            raise GitError(f"snapshot '{ref}' does not resolve to a commit with a parent")
+        message = self._must(["log", "-1", "--format=%B", snap], ws.path)
+        then = next(
+            (line.split(": ", 1)[1] for line in message.splitlines() if line.startswith(f"{_CHECKOUT_KEY}: ")),
+            None,
+        )
+        now = self._checkout_state(ws)
+        if then != now:
+            raise GitError(f"the lane {ws.path} is on '{now}', the snapshot was taken on '{then}'")
+        refs = self.keep(ws, label)  # raises KeepError -> nothing changes
+        self._must(["update-ref", "HEAD", head], ws.path)
+        self._must(["read-tree", "--reset", "-u", snap], ws.path)
+        self._must(["clean", "-fd"], ws.path)
+        saved = self._saved_index(snap)
+        if saved.is_file():
+            shutil.copyfile(saved, self._index_path(ws))
+        else:
+            self._must(["read-tree", head], ws.path)
+        return refs
+
+    def landing_branch(self, base_name: str) -> str | None:
+        """The branch of the base checkout a landing on `base_name` writes: `base_name` itself when
+        it is a local branch, else (`HEAD`, a tag, a commit) the branch the base checkout is on;
+        None for a detached HEAD."""
+        for name in (base_name, "HEAD"):
+            full = self._out(["rev-parse", "--symbolic-full-name", name]) or ""
+            if full.startswith("refs/heads/"):
+                return full.removeprefix("refs/heads/")
+        return None
+
+    def landing_checkout(self, branch: str | None) -> Path | None:
+        """The checkout a landing on `branch` writes: the worktree that has it checked out; for
+        None, a detached base, the base checkout while its HEAD is detached. None when there is none."""
+        if branch is None:
+            return None if self._out(["symbolic-ref", "-q", "HEAD"]) else self.repo
+        checkout = self._checkout_of(branch)
+        return self.repo if checkout is not None and checkout.resolve() == self.repo else checkout
+
     def release(self, ws: Workspace) -> LaneRelease:
         """Remove the lane's worktree and branch when the worktree is clean, stands on the lane's
         branch and the base (`ws.base_name`) contains its HEAD; otherwise keep both and say why.
@@ -583,6 +659,9 @@ class GitWorktreeProvider:
             )
         return LaneRelease(released=True, reason=f"removed worktree {path} and branch {branch}, merged into {base}")
 
+
+_CHECKOUT_KEY = "Dop-Checkout"
+"""The trailer of a snapshot's message that holds `_checkout_state` when it was taken."""
 
 _IDENTITY = {
     "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "dopflow"),

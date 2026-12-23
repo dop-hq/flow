@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from dopflow.engine.errors import _FlowFailure, _RunParked
 from dopflow.engine.host import EngineHost
@@ -19,6 +19,15 @@ HarnessSwitchMode = Literal["park", "takeover", "restart"]
 
 
 SleepFn = Callable[[float], Awaitable[None]]
+
+
+class NodeStart(NamedTuple):
+    """The workspace as a node's attempt started on it: its HEAD, whether it held uncommitted
+    changes, and the snapshot of both for a writing agent node."""
+
+    head: str | None = None
+    dirty: bool | None = None
+    state: str | None = None
 
 
 class RoutingMixin(EngineHost):
@@ -48,13 +57,13 @@ class RoutingMixin(EngineHost):
         duration_ms: int,
         nid: str,
         task: Task,
-        ws: Workspace,
+        restart: Callable[[StickyRoute], None],
         journal: EventJournal,
     ) -> tuple[Literal["continue", "takeover", "restart"], StickyRoute]:
         """After a session ended on an account limit: journal the wait, then wait for the account's
         reset and keep the route (`continue`). A reset beyond `policy.wait_for_reset_up_to_min`
         applies the harness-switch mode: `park` ends the run interrupted, `takeover` and `restart`
-        return a new route (`restart` resets the workspace first)."""
+        return a new route (`restart` calls `restart` with it first)."""
         assert self.router is not None and route.account
         policy = self.router.spec.policy
         max_wait_s = policy.wait_for_reset_up_to_min * 60
@@ -107,8 +116,8 @@ class RoutingMixin(EngineHost):
                 until=reset,
             ) from exc
         # reset only once a route is found, so a parked node keeps its work in progress
-        if mode == "restart" and self.workspace is not None:
-            self.workspace.reset(ws, self.base_ref, f"{journal.run_id}-{ws.lane}-{task.id}")
+        if mode == "restart":
+            restart(new_route)
         return mode, new_route
 
     async def _switch_blocked_sticky(
@@ -118,12 +127,12 @@ class RoutingMixin(EngineHost):
         *,
         nid: str,
         task: Task,
-        ws: Workspace,
+        restart: Callable[[StickyRoute], None],
         journal: EventJournal,
     ) -> tuple[Literal["takeover", "restart"], StickyRoute] | None:
         """A resumed node whose sticky account is blocked beyond `policy.wait_for_reset_up_to_min`
         applies the harness-switch mode, as a session that ended on the limit does. `takeover` and
-        `restart` return a new route (`restart` resets the workspace first). `None`: the account is
+        `restart` return a new route (`restart` calls `restart` with it first). `None`: the account is
         not blocked that long, or the mode is `park`; the caller then waits for the account, which parks
         the run when the wait is too long. With no account free within the wait, the run parks."""
         if self.router is None or not route.account or not self.router.has_account(route.account):
@@ -158,9 +167,47 @@ class RoutingMixin(EngineHost):
                 until=int(self.router.now()) + w,
             ) from exc
         # reset only once a route is found, so a parked node keeps its work in progress
-        if mode == "restart" and self.workspace is not None:
-            self.workspace.reset(ws, self.base_ref, f"{journal.run_id}-{ws.lane}-{task.id}")
+        if mode == "restart":
+            restart(new_route)
         return mode, new_route
+
+    def _restart_workspace(
+        self,
+        route: StickyRoute,
+        start: NodeStart,
+        *,
+        access: str,
+        nid: str,
+        task_id: str,
+        ws: Workspace,
+        journal: EventJournal,
+    ) -> None:
+        """Before a node restarts on `route`, bring the workspace it writes back to `start`, keeping
+        what it holds beyond that first; earlier commits of the lane stay. A read-only node's
+        workspace stays as it is. A workspace that cannot go back parks the run, releasing the slot
+        `route` reserved."""
+        if access == "read-only" or self.workspace is None:
+            return
+        label = f"{journal.run_id}-{ws.lane}-{task_id}"
+        restore = getattr(self.workspace, "restore", None)
+        try:
+            if restore is not None and start.state is not None:
+                restore(ws, start.state, label)
+            elif self.workspace.head(ws) is None:
+                return  # a provider without commits resets nothing
+            elif start.head is not None and start.dirty is False:
+                self.workspace.reset(ws, start.head, label)
+            else:
+                raise RuntimeError("neither the journal nor the workspace provider holds the state the node started on")
+        except Exception as exc:
+            if self.router is not None and route.account:
+                self.router.release(route.account)
+            reason = (
+                f"node {nid} parked: cannot restart it from the state it started on: {exc}; "
+                "dop resume --on-harness-switch takeover continues it"
+            )
+            journal.append(NodeWaitingEvent(node_id=nid, task_id=task_id, reason=reason))
+            raise _RunParked(reason) from exc
 
     async def _wait_for_sticky_account(
         self,

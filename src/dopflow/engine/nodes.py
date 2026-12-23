@@ -270,6 +270,10 @@ class NodeMixin(EngineHost):
         else:
             held = contextlib.nullcontext()
         async with held:
+            # a `base-write` node writes the base checkout, and so may a land flow node that names it
+            writes = mod.access == "base-write" or (run.landing and "base.dir" in (mod.cmd or mod.prompt or ""))
+            if run.landing_base is not None and (writes or run.landing):
+                self._require_landing_target(run, nid, writes=writes)
             result = await self._dispatch_module(
                 run,
                 flow_name=flow_name,

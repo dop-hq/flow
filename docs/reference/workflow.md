@@ -602,12 +602,13 @@ A prompt or command can also read:
 - `{{attempt.ref}}`, `{{attempt.node}}` and `{{attempt.number}}`: its own attempt ([runs.md](runs.md)).
 - `{{attempt.start_head}}`: the lane's HEAD when its own node first started since it last completed in this run, empty when the workspace provider resolves none.
   An attempt that a resume repeats, or that follows a failed one, reads the HEAD from before the earlier try, so a command can tell what moved although dopflow died before journaling the end of the command that moved it.
-- `{{base.ref}}`: the base the lane was cut from, to diff against (`--base-ref`; `HEAD` reads as the branch the base checkout is on).
-- `{{base.dir}}`: the base checkout.
+- `{{base.ref}}`: the base the lane was cut from, to diff against (`--base-ref`; `HEAD` reads as the branch the base checkout is on when the run starts, and a resumed run keeps it).
+- `{{base.dir}}`: the base checkout; for a `base-write` node and a land flow command that names it, the checkout that has the run's target branch checked out ([scheduler.md](scheduler.md#the-base-of-a-run)).
 - `{{lane.branch}}`: the lane's branch.
 - `{{snapshots.<module>}}`: a git ref per earlier attempt of that module, holding the workspace at the end of that attempt.
 
 Only modules a placeholder asks for are snapshotted, under `refs/dop/snapshots/`.
+The start of a writing agent node is snapshotted there too, for `--on-harness-switch restart` ([scheduler.md](scheduler.md#restarting-a-node)).
 A workspace provider without snapshots leaves the list empty.
 After a node that moved the lane onto a new base (a rebase), git-worktree carries each module's last snapshot onto that base (`git merge-tree`) and appends the carried ref.
 So a diff against the last snapshot shows the lane's own change and not the base's.

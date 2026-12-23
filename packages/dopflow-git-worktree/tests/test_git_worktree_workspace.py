@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
+from dopflow.plugin import Workspace
 from dopflow_git_worktree.workspace import (
+    GitError,
     GitResult,
     GitWorktreeProvider,
     KeepError,
@@ -432,3 +435,121 @@ def test_from_repo_takes_the_worktrees_root(tmp_path: Path) -> None:
     provider = GitWorktreeProvider.from_repo(repo, worktrees_root=root)
     assert provider.lane_path("a") == root.resolve() / "a"
     assert GitWorktreeProvider.from_repo(repo).worktrees_root == repo.resolve() / ".dopflow" / "worktrees"
+
+
+def _lane(tmp_path: Path) -> tuple[GitWorktreeProvider, Path]:
+    repo = _init_repo(tmp_path / "repo")
+    return GitWorktreeProvider(repo), repo
+
+
+def test_restore_brings_back_head_and_uncommitted_work_of_a_snapshot(tmp_path: Path) -> None:
+    provider, _ = _lane(tmp_path)
+    ws = provider.acquire("lane", "main")
+    (ws.path / "README.md").write_text("edited\n", encoding="utf-8")
+    (ws.path / "untracked.txt").write_text("new\n", encoding="utf-8")
+    head = provider.head(ws)
+    snap = provider.snapshot(ws, "run/T/start")
+    assert snap is not None
+    status = _git(ws.path, "status", "--porcelain")
+
+    (ws.path / "README.md").write_text("half done\n", encoding="utf-8")
+    (ws.path / "untracked.txt").unlink()
+    _git(ws.path, "add", "-A")
+    _git(ws.path, "commit", "-qm", "half done")
+    (ws.path / "stray.txt").write_text("stray\n", encoding="utf-8")
+
+    kept = provider.restore(ws, snap, "run-lane-T")
+
+    assert provider.head(ws) == head
+    assert _git(ws.path, "status", "--porcelain") == status
+    assert (ws.path / "README.md").read_text(encoding="utf-8") == "edited\n"
+    assert (ws.path / "untracked.txt").read_text(encoding="utf-8") == "new\n"
+    assert kept, "what the lane held beyond the snapshot stays on keep refs"
+
+
+def _conflicting_rebase(provider: GitWorktreeProvider, repo: Path) -> Workspace:
+    """A lane stopped in a rebase with `README.md` in conflict."""
+    ws = provider.acquire("lane", "main")
+    for name in ("one", "two"):
+        (ws.path / "README.md").write_text(f"lane {name}\n", encoding="utf-8")
+        _git(ws.path, "commit", "-qam", f"lane {name}")
+    (repo / "README.md").write_text("main\n", encoding="utf-8")
+    _git(repo, "commit", "-qam", "main moves")
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(ws.path, "rebase", "main")
+    return ws
+
+
+def test_restore_brings_back_the_conflicts_of_a_stopped_rebase(tmp_path: Path) -> None:
+    provider, repo = _lane(tmp_path)
+    ws = _conflicting_rebase(provider, repo)
+    status = _git(ws.path, "status", "--porcelain")
+    assert status.startswith("UU")
+    snap = provider.snapshot(ws, "run/T/start")
+    assert snap is not None
+
+    (ws.path / "README.md").write_text("half resolved\n", encoding="utf-8")
+    _git(ws.path, "add", "README.md")
+    provider.restore(ws, snap, "run-lane-T")
+
+    assert _git(ws.path, "status", "--porcelain") == status
+    assert "<<<<<<<" in (ws.path / "README.md").read_text(encoding="utf-8")
+
+
+def test_restore_refuses_once_the_rebase_moved_on(tmp_path: Path) -> None:
+    provider, repo = _lane(tmp_path)
+    ws = _conflicting_rebase(provider, repo)
+    snap = provider.snapshot(ws, "run/T/start")
+    assert snap is not None
+    (ws.path / "README.md").write_text("resolved one\n", encoding="utf-8")
+    _git(ws.path, "add", "README.md")
+    stopped_at = provider.head(ws)
+    # `GIT_EDITOR` of the environment wins over `core.editor`, so the editor is set there
+    onward = subprocess.run(
+        ["git", "rebase", "--continue"],
+        cwd=ws.path,
+        capture_output=True,
+        check=False,
+        env={**os.environ, "GIT_EDITOR": "true"},
+    )
+    assert onward.returncode != 0  # it stops again, on the second commit
+    head = provider.head(ws)
+    assert head != stopped_at
+
+    with pytest.raises(GitError, match="rebase-merge"):
+        provider.restore(ws, snap, "run-lane-T")
+
+    assert provider.head(ws) == head
+
+
+def test_landing_names_the_target_branch_and_the_checkout_that_has_it(tmp_path: Path) -> None:
+    provider, repo = _lane(tmp_path)
+    _git(repo, "tag", "v1")
+    assert provider.landing_branch("main") == "main"
+    assert provider.landing_branch("v1") == "main"
+    assert provider.landing_checkout("main") == repo.resolve()
+    assert provider.landing_checkout(None) is None
+
+    _git(repo, "checkout", "-q", "-b", "feature")
+    assert provider.landing_checkout("main") is None
+    other = tmp_path / "other"
+    _git(repo, "worktree", "add", "-q", str(other), "main")
+    checkout = provider.landing_checkout("main")
+    assert checkout is not None and checkout.resolve() == other.resolve()
+
+    _git(repo, "checkout", "-q", "--detach")
+    assert provider.landing_branch("v1") is None
+    assert provider.landing_checkout(None) == repo.resolve()
+
+
+def test_an_existing_branch_is_acquired_without_a_base_ref_that_resolves(tmp_path: Path) -> None:
+    provider, repo = _lane(tmp_path)
+    _git(repo, "branch", "integration")
+
+    ws = provider.acquire_branch("integration", "gone")
+
+    assert ws.branch == "integration" and ws.base_ref is None
+    assert provider.head(ws) == _git(repo, "rev-parse", "integration").strip()
+    assert provider.acquire_branch("integration", "gone").path == ws.path
+    with pytest.raises(GitError, match="'gone' does not resolve"):
+        provider.acquire_branch("integration-2", "gone")

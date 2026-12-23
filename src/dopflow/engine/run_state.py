@@ -13,6 +13,7 @@ from dopflow.journal import (
     ExecutionRecord,
     MetCriteria,
     ReplayLog,
+    RunBase,
     StickyRoute,
     SwitchTakenEvent,
     WhenEvaluatedEvent,
@@ -153,6 +154,11 @@ class LiveRun:
     """`(kind, account)` of each agent node that ran or replayed in this run, in execution order."""
     wave: WaveInfo | None = None
     """The wave of a wave run or a unit run; None in scheduler mode."""
+    landing_base: RunBase | None = None
+    """The base of a run that lands into the base checkout itself; None for a run that lands on a
+    branch of dopflow's own (a wave lane, an integration branch)."""
+    landing: bool = False
+    """True while the walk is in the `scheduler.land` flow."""
     package: list[Task] = field(default_factory=list)
     """Every task of the pass's package, lead first; empty outside a unit run's pass."""
     pool_passes: dict[str, int] = field(default_factory=dict)

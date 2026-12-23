@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.2"
+CONTRACT_VERSION = "4.3"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -419,7 +419,19 @@ class WorkspaceProvider(Protocol):
     whether `commit` is reachable from the workspace's `HEAD` (still in the lane); a provider
     without commits omits it. `dirty(ws)` (optional) returns whether the workspace at `ws.path`
     holds uncommitted changes (staged, unstaged or untracked), or None when the provider cannot
-    tell; a provider without commits omits it. `main_checkout()` (optional) returns the
+    tell; a provider without commits omits it. `restore(ws, ref, label)` (optional) keeps the
+    lane's work as `reset` does, then brings the lane back to the state its `snapshot` `ref` holds,
+    commit and uncommitted work, and returns the kept refs; it raises, changing nothing, when it
+    cannot. `--on-harness-switch restart` uses it to take a writing node back to its start; without
+    it the engine calls `reset` to the node's start HEAD when the node started on a clean
+    workspace, and parks the run when it did not. `landing_branch(base_name)` and
+    `landing_checkout(branch)` (optional, together) keep a landing on its target:
+    `landing_branch` returns the branch of the base checkout a landing on `base_name` writes
+    (`base_name` when it is a branch, else the branch the base checkout is on, None when detached),
+    `landing_checkout` the checkout that has `branch` checked out (for None, the base checkout
+    while detached), or None. The engine reads the target once as a run starts, and parks a run
+    that lands into the base checkout when no checkout has it; a provider without them lands
+    wherever the base checkout stands. `main_checkout()` (optional) returns the
     repository's main checkout, the same for the main checkout and every linked worktree of it, or
     None when it names none; `{repo}` in the policy's `paths` is that directory, else the directory
     `dop` runs from. A provider whose `from_repo(repo)` also takes the keyword `worktrees_root` is

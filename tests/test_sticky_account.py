@@ -57,6 +57,7 @@ def _seed_interrupted_run(
     harness: str = "claude",
     model: str = "opus",
     session_id: str = "sess-1",
+    head: str | None = None,
 ) -> EventJournal:
     journal = EventJournal(runs_dir / run_id)
     journal.append(RunStartedEvent(run_id=run_id, workflow="sticky", entry="build", only_task=task_id))
@@ -72,6 +73,8 @@ def _seed_interrupted_run(
             account=account,
             harness=harness,
             model=model,
+            head=head,
+            dirty=False if head else None,
         )
     )
     journal.append(SessionBoundEvent(node_id="build/impl", task_id=task_id, session_id=session_id))
@@ -215,18 +218,18 @@ def _two_account_policy() -> PolicySpec:
 
 class _RecordingWorkspace(FakeWorkspaceProvider):
     def __init__(self, root: Path) -> None:
-        super().__init__(root)
+        super().__init__(root, commits=True)
         self.resets: list[str] = []
 
     def reset(self, ws: Any, base_ref: str, label: str) -> list[str]:
-        self.resets.append(label)
+        self.resets.append(base_ref)
         return []
 
 
 def _blocked_sticky_engine(
     tmp_path: Path, clock: Clock, mode: str, *, block_other: bool = False
 ) -> tuple[StepEngine, list[SessionRequest], _RecordingWorkspace]:
-    _seed_interrupted_run(tmp_path / "runs", account="acct-a", harness="claude", session_id="sess-1")
+    _seed_interrupted_run(tmp_path / "runs", account="acct-a", harness="claude", session_id="sess-1", head="sha-start")
     router = PolicyRouter(_two_account_policy(), clock=clock)
     router.report_limit("acct-a", resets_at=int(clock.now) + 3600)
     if block_other:
@@ -253,7 +256,8 @@ def test_sticky_account_blocked_beyond_the_limit_starts_on_another_account(tmp_p
         ("acct-a", None, None),
         ("acct-b", mode, "claude"),
     ]
-    assert len(workspace.resets) == (1 if mode == "restart" else 0)
+    # a restart goes back to the commit the node started on
+    assert workspace.resets == (["sha-start"] if mode == "restart" else [])
 
 
 def test_sticky_account_blocked_beyond_the_limit_parks_with_park_mode(tmp_path: Path) -> None:

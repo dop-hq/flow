@@ -169,6 +169,19 @@ class SourceFile(BaseModel):
     copy_path: str
 
 
+class RunBase(BaseModel):
+    """The base a run lands on, resolved once at its first start: the name that follows it as it
+    moves (`--base-ref`, `HEAD` read as the branch the base checkout was on), its commit then, the
+    branch of the base checkout a landing writes (None for a detached HEAD, or a workspace
+    provider that cannot tell), and the `--base-ref` value itself, which `{{base.ref}}` of
+    `scheduler.land_branch` reads."""
+
+    name: str
+    commit: str | None = None
+    branch: str | None = None
+    ref: str | None = None
+
+
 class RunStartedEvent(_BaseEvent):
     """A run starts or resumes. Every start journals what the run was given at that moment: the
     task as read, the workflow the engine parsed and the policy file (hashed and copied), the
@@ -179,7 +192,10 @@ class RunStartedEvent(_BaseEvent):
     started; a unit run journals `wave_run`, the wave run that started it, and `wave_outputs`, the
     outputs of the wave steps that ended before its pool, which it reads as its own. `wave_unit_tasks`
     lists the tasks of each wave unit, and `unit_tasks` the tasks of a unit run, in the order its
-    passes run them; both are absent for units of one task (the unit's id is its task's id)."""
+    passes run them; both are absent for units of one task (the unit's id is its task's id).
+
+    `run_base` is the base of a wave run or a run outside a wave: the first start resolves it and
+    every later one journals it again. A unit run has none, as it lands on its wave lane."""
 
     event: Literal["run_started"] = "run_started"
     run_id: str
@@ -197,6 +213,7 @@ class RunStartedEvent(_BaseEvent):
     dopflow_dirty: bool | None = None
     base_commit: str | None = None
     base_name: str | None = None
+    run_base: RunBase | None = None
     wave_units: list[str] | None = None
     wave_unit_tasks: dict[str, list[str]] | None = None
     # the task `dop run --only` started this wave for; its pools take in no other unit
@@ -430,6 +447,9 @@ class NodeStartedEvent(_BaseEvent):
     # the workspace's HEAD and uncommitted-changes flag when the attempt started
     head: str | None = None
     dirty: bool | None = None
+    # the snapshot of the workspace a writing agent node's attempt started on, which a restart of the
+    # attempt goes back to; None for any other node and a provider that restores no snapshot
+    start_state: str | None = None
 
 
 class SessionBoundEvent(_BaseEvent):
@@ -1848,6 +1868,12 @@ class ExecutionRecord(BaseModel):
     log_path: str | None = None
     prompt_kind: Literal["resume"] | None = None
     """`resume` when the execution's latest start sent the follow-up `resume_prompt`."""
+    start_head: str | None = None
+    """The workspace's HEAD when the execution first started."""
+    start_dirty: bool | None = None
+    """Whether the workspace held uncommitted changes then."""
+    start_state: str | None = None
+    """The snapshot of the workspace then, for a writing agent node."""
     terminal: Literal["completed", "failed"] | None = None
     outputs: dict[str, Any] = Field(default_factory=dict)
     absent: list[str] = Field(default_factory=list)  # declared optional outputs the attempt left out
@@ -1871,6 +1897,10 @@ class ExecutionRecord(BaseModel):
         rerun = self.model_copy(update={"created": dict(self.created), "board_writes": list(self.board_writes)})
         rerun.reopen()
         return rerun
+
+    def start_from(self, ev: NodeStartedEvent) -> None:
+        """Take the workspace state the execution starts on from its first `node_started`."""
+        self.start_head, self.start_dirty, self.start_state = ev.head, ev.dirty, ev.start_state
 
     def reopen(self) -> None:
         """Take this execution's end back."""
@@ -2047,6 +2077,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
             if execs and execs[-1].retried:
                 if ev.attempt > len(execs):
                     execs.append(execs[-1].retry())
+                    execs[-1].start_from(ev)
                     started.append(execs[-1])
                 else:
                     execs[-1].reopen()
@@ -2070,6 +2101,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     prompt_kind=ev.prompt_kind,
                 )
             )
+            execs[-1].start_from(ev)
             started.append(execs[-1])
         elif isinstance(ev, SessionBoundEvent):
             bound = log.executions.get(node_key(ev.node_id, ev.task_id))

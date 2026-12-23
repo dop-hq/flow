@@ -97,6 +97,7 @@ Every `run_started` (the first start and each resume) carries:
 - the `--prefer`, `--route` and `--allow-harness` the run was started with (`route_override`: `prefer`, `routes`, a mapping of route key to its `accounts` and `prefer`, and `allow_harnesses`, a list of harness names), absent without them ([policy.md](policy.md#overriding-routes-for-one-run));
 - the commit the lane was cut from (`base_commit`, as the workspace provider resolved it, never a ref name), absent when it resolves none, as with the local-dir workspace;
 - the name that follows the base (`base_name`, such as `main`);
+- for a wave run and a run outside a wave, the base of the run (`run_base`: `name`, `commit`, `branch`, the branch a landing writes, and `ref`, the `--base-ref` value), resolved at the first start and repeated by every resume ([scheduler.md](scheduler.md#the-base-of-a-run));
 - the workflow's outputs declared with `record: true` (`recorded_outputs`), absent when it declares none ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
 
 A wave run's `run_started` carries `wave_units`, the units of the wave as the intake admitted them, `wave_unit_tasks`, the task IDs of each unit that is not its own one task, and no task.
@@ -120,6 +121,7 @@ When the policy file at run start differs from the policy the scheduler parsed, 
 
 Every `node_started` carries the enforcement the node runs under: its `access` level, the `sandbox` provider that confines it (or `none`) and whether its credentials are withheld (`credentials_withheld`).
 Every `node_started` also carries the workspace `head` the attempt starts on (absent when the workspace provider resolves none) and `dirty`, whether the worktree held uncommitted changes (staged, unstaged or untracked; absent when the workspace provider cannot tell).
+A writing agent node's `node_started` also carries `start_state`, the snapshot of the workspace its attempt started on, which `--on-harness-switch restart` goes back to; it is absent with a workspace provider that restores no snapshot ([scheduler.md](scheduler.md#restarting-a-node)).
 Every module `node_started` also carries `fingerprint`, a sha256 digest of the module's definition and its prompt file's content.
 A `node_started` of an agent node that the router chose an account for also records the key of the route that chose it as `route` (or `<key> (after <account>)` when an `after` branch matched; absent when no route matched and every account was a candidate) and the route's preference as `prefer` (`order`, `least-busy`, `least-headroom` or `most-headroom`), as `--route` and `--prefer` replaced them; a node that resumes its account repeats the route and preference that first chose it, and an experiment arm records none.
 An interactive `exec` node's `node_started` also records its `stdin`: `terminal` when it ran on `dop run`'s terminal, `closed` when it ran without one.
@@ -298,7 +300,7 @@ Their tasks keep the board status their `start` transition gave them (`in_progre
 
 `--on-harness-switch` (`park`, `takeover`, `restart`) applies whenever a node's account is out of quota beyond `policy.wait_for_reset_up_to_min`: after a session that ended on an account limit, and before a resumed node's session starts because its sticky account is blocked that long.
 `park` ends the run interrupted.
-`takeover` and `restart` start the node on another free account of its route, with a fresh session, and journal `switch_mode` and `takeover_from` on `node_started`; `restart` resets the workspace first.
+`takeover` and `restart` start the node on another free account of its route, with a fresh session, and journal `switch_mode` and `takeover_from` on `node_started`; `restart` first brings the workspace of a writing node back to the state the node started on ([scheduler.md](scheduler.md#restarting-a-node)).
 The run parks instead when no other account frees within the wait ([scheduler.md](scheduler.md#accounts-quotas-and-limits)).
 
 ## Wave resume

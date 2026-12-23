@@ -12,7 +12,7 @@ The `scheduler` key of `workflow.yaml` holds `land`, `land_branch`, `release_lan
 ## Waves
 
 A wave is the set of units one wave run integrates on its wave lane and lands together.
-`dop run` on a wave workflow starts one wave run, on a wave lane `wave-<run-id>` cut from the base (`--base-ref`).
+`dop run` on a wave workflow starts one wave run, on a wave lane `wave-<run-id>` cut from the [base of the run](#the-base-of-a-run).
 Its pool steps start a unit run per unit, each on its own unit lane cut from the wave lane's head, and each unit run that ends ok lands on the wave lane.
 After its entry flow ends ok, the wave lands once on its base.
 The wave for `examples/build.yaml`:
@@ -115,14 +115,10 @@ It does so at most `policy.limit_retries` times (default 3, at least 1) per node
 When the reset is further away than `policy.wait_for_reset_up_to_min` (default 20 minutes), `--on-harness-switch` decides:
 
 - `takeover` (the default) hands the node to another account with the old log;
-- `restart` resets the workspace and starts fresh;
+- `restart` brings the workspace back to the state the node started on and starts fresh ([Restarting a node](#restarting-a-node));
 - `park` ends the run interrupted (no task transition), so `dop resume` continues it.
 
 `takeover` and `restart` park too when no other account is free within the wait.
-`restart` resets the workspace only once it has a new account.
-Before the reset, the git-worktree provider keeps the lane's commits beyond its base on `refs/dop/kept/<run-id>-<lane>-<task-id>` and its uncommitted work, untracked files included, on the same ref with `-wip` appended.
-Keeping comes first: when it fails, nothing is reset.
-The dir provider resets nothing, so `restart` starts the fresh session on the directory as it is.
 Inside a git repository dopflow requires the `git-worktree` workspace provider (`dopflow[git-worktree]`), and stops before its first node naming the extra when it is not installed rather than falling back to `dir`.
 That holds when `dop` runs from a subdirectory of a working tree or with `--repo` pointing at one, and a bare repository is refused before the first node.
 
@@ -145,6 +141,49 @@ It waits while its account is full or out of quota.
 When the reset lies beyond `policy.wait_for_reset_up_to_min`, `--on-harness-switch` decides as for a session that ended on a limit: `park` parks the run, `takeover` and `restart` start the node on another account of its route (waiting for one that frees within the limit), and park the run when none does.
 When the policy no longer defines that account, the run stops before the node starts, journals the account name as the reason, and points to restoring it in the policy or resuming with `--harness <name>` naming another harness to hand the node over.
 Only `dop run` or `dop resume` with `--harness <name>` naming another harness moves it, and `--on-harness-switch` decides how, as above.
+
+### Restarting a node
+
+`restart` undoes what the node's attempt did to its workspace, and only that.
+
+- A writing node (`access` other than `read-only`) goes back to the HEAD and the uncommitted and untracked work it started on, so the commits of earlier nodes and of earlier tasks of the unit stay.
+  The state is the one of the attempt's first start, journaled as `start_state`, so a restart after `dop resume` goes back to it as well.
+- A `read-only` node resets nothing, and the fresh session sees the same diff as the first one.
+
+`restart` changes the workspace only once it has a new account.
+Before the change, the git-worktree provider keeps the lane's commits beyond its base on `refs/dop/kept/<run-id>-<lane>-<task-id>` and its uncommitted work, untracked files included, on the same ref with `-wip` appended.
+Keeping comes first: when it fails, nothing changes.
+Changes that were staged when the node started come back unstaged, except in a lane with unmerged files, whose index comes back as it was.
+The run parks, and leaves the workspace as it is, when the workspace cannot go back: the lane stands on another branch than when the node started, a merge or rebase began, moved on or ended since, or neither the journal nor the workspace provider holds that state.
+`dop resume --on-harness-switch takeover` then continues the node on the workspace as it is.
+The dir provider has no commits and resets nothing, so `restart` starts the fresh session on the directory as it is.
+
+## The base of a run
+
+The base of a run is what its lanes are cut from and what it lands on.
+The first start of a run resolves `--base-ref` once and journals it as `run_base`; every resume reads it from the journal, whatever `--base-ref` says then and whatever the base checkout is on.
+
+- `name`: the name that follows the base as it moves; the default `HEAD` reads as the branch the base checkout is on, or as its commit when detached.
+- `commit`: the commit of the base at that start.
+- `branch`: the branch a landing into the base checkout writes: `name` when it is a local branch, else the branch the base checkout is on.
+
+```mermaid
+flowchart TB
+    S["first start resolves --base-ref"] --> J["run_started: run_base"]
+    J --> R["dop resume reads it"]
+    J --> L{"land flow or base-write node:<br/>does a checkout have the branch?"}
+    L -->|"yes"| W["base.dir is that checkout"]
+    L -->|"no, or the branch is gone"| P["run parks"]
+    P -->|"check it out, dop resume"| L
+```
+
+A run that lands into the base checkout, one without `scheduler.land_branch` outside a unit lane, never lands on another branch than `run_base.branch`.
+Before a `base-write` node, and before a land flow node whose command names `{{base.dir}}`, the engine takes the checkout that has that branch checked out, the base checkout or another worktree, as `{{base.dir}}`.
+It parks the run when no checkout has the branch, and before any land flow node when the branch no longer exists; `dop resume` continues it once the branch is checked out again.
+A run started on a detached HEAD lands into the base checkout while its HEAD is detached and holds `run_base.commit`, and parks otherwise.
+
+Each run resolves its own base, so a unit the scheduler starts after you switched the base checkout takes the branch it is on then.
+A unit run of a wave lands on its wave lane and journals no `run_base`.
 
 ## Landing
 
@@ -178,9 +217,12 @@ In a wave, unit landings onto a shared target branch serialize the entire `sched
 `scheduler.land_branch` names an integration branch for the land flow so landing runs in a worktree of that branch and never touches the base checkout.
 The value is a branch name such as `integration` or, in a wave workflow, a template such as `wave/{{wave.id}}`.
 It requires `scheduler.land`, must not be blank, and a non-wave workflow may not reference `{{wave.*}}` in it.
+In a non-wave workflow, `{{base.ref}}` in it is the `--base-ref` value of the run's first start, so `dop resume` names the same branch.
 
-The `git-worktree` workspace provider acquires a worktree for that branch under `paths.worktrees` of the policy (`{repo}/.dopflow/worktrees/` by default), creating the branch from `--base-ref` when absent or reusing an existing worktree of that branch.
+The `git-worktree` workspace provider acquires a worktree for that branch under `paths.worktrees` of the policy (`{repo}/.dopflow/worktrees/` by default), creating the branch when absent from the `name` of the [base of the run](#the-base-of-a-run) as it stands then, or reusing an existing worktree of that branch.
 It refuses a branch that is checked out in the base checkout, so landing never writes to the base checkout even when it holds uncommitted edits.
+A wave whose base branch no longer exists when it lands still lands on an existing integration branch; when that branch is still to be created, the wave parks until you restore the base branch and `dop resume`.
+A wave that finds its integration branch checked out there when it lands parks; switch that checkout to another branch, then `dop resume`.
 
 - In scheduler mode and `dop run --only`, each lane is cut from `scheduler.land_branch`, and `{{base.ref}}` and `{{base.dir}}` point to that branch and its worktree for the whole run.
 - In a wave workflow, `{{wave.land_branch}}` holds the rendered branch name throughout the wave while `{{base.ref}}` stays the base branch during the entry flow; unit runs land on the wave lane as usual, and the wave's own `scheduler.land` flow targets the integration branch's worktree.

@@ -24,6 +24,14 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   `StatusRule.canonical_status` widens its `status_map` parameter from `Mapping[str, str]` to `Mapping[str, str | Sequence[str]]`, and `Task.meta` requires JSON-serialisable values because `run_started` journals it whole.
   Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.
 
+### Fixed
+
+- A run resolves its base once, at its first start, and journals it (`run_started.run_base`: `name`, `commit`, `branch`, `ref`); a resume and the landing read it from there, and `{{base.ref}}` of `scheduler.land_branch` renders the same on resume.
+  Switching the branch in the main checkout during a run or before `dop resume` no longer changes where the run lands: a run without `scheduler.land_branch` writes the checkout that has its target branch, and parks when none does.
+  A wave with `scheduler.land_branch` whose base branch is gone when it lands lands on the existing integration branch, or parks when that branch is still to be created.
+- `--on-harness-switch restart` takes a writing node back to the state it started on, journaled as `node_started.start_state`, instead of resetting the lane to the base; a restarted `read-only` node resets nothing.
+  Migration: none for journals and workflows; an interrupted node without a journaled start restarts only when it started on a clean workspace, and otherwise parks until `dop resume --on-harness-switch takeover`.
+
 ### Added
 
 - Every decision of a step's or an edge's `when:` is journaled as `when_evaluated`, and a resumed run reads it back. A module step that has not passed (failed, or its findings sent back) runs when the flow comes back to it, whatever its `when:` says.
@@ -32,6 +40,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 - `{{attempt.start_head}}` names the lane's HEAD from when the node first started since it last completed. `dopflow.yaml`'s `rebase` compares against it, so a rebase repeated after a crash still triggers the land gate.
   Migration: a copy of that `rebase` command takes `before={{attempt.start_head}}`, falling back to `git rev-parse HEAD`.
+
+- `WorkspaceProvider` gains the optional methods `restore(ws, ref, label)`, `landing_branch(base_name)` and `landing_checkout(branch)`, and the contract kit checks them.
+  `CONTRACT_VERSION` is `4.3` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.2` keep loading.
+  Nothing needs migrating: a provider without them keeps its landing as it is.
 
 - A route in `policy.yaml` takes `fallback:` (last-resort accounts), and so does each of its `after:` branches; a task label `impl-model:<account or model>` selects the `after:` branch when no earlier agent node ran in the pass.
   `TierRouteRead` gains `fallback` and `after`, and `dopflow.plugin` exports `AfterRouteRead`.

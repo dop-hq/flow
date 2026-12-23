@@ -445,6 +445,11 @@ class StepEngine(
 
         lane = f"lane-{only_task}"
         base = self.base_ref if unit is None else unit.wave_ws.branch or unit.wave_ws.base_name or self.base_ref
+        # a resumed run keeps the base its first start resolved, whatever the base checkout is on now
+        first_start = next((e for e in events_before if isinstance(e, RunStartedEvent)), None) if resumed else None
+        run_base = self._journaled_base(first_start) if unit is None else None
+        if run_base is not None:
+            base = run_base.commit or run_base.name
         if resumed and state_before is not None and journal is not None:
             resume_changes = self._resume_changes(events_before, task=task, lane=lane, base=base)
             unaccepted = unaccepted_changes(events_before, resume_changes)
@@ -482,16 +487,31 @@ class StepEngine(
 
         journal.listener = self._journal_listener()
         land_ws: Workspace | None = None
+        land_branch: str | None = None
+        land_problem: str | None = None
         if unit is None:
-            land_branch = self._render_land_branch({"run": {"id": journal.run_id}, "base": {"ref": self.base_ref}})
+            # rendered from the journaled `--base-ref`, so a resume names the same integration branch
+            ref = self.base_ref if run_base is None or run_base.ref is None else run_base.ref
+            land_branch = self._render_land_branch({"run": {"id": journal.run_id}, "base": {"ref": ref}})
             if land_branch is not None:
-                land_ws = self._acquire_land_branch(land_branch, self.base_ref)
-                base = land_ws.branch or land_branch
+                try:
+                    land_ws = self._acquire_land_branch(land_branch, base)
+                    base = land_ws.branch or land_branch
+                except Exception as exc:
+                    if run_base is None:
+                        raise
+                    land_problem = f"cannot acquire integration branch '{land_branch}': {exc}"
         ws = (
             self.workspace.acquire(lane, base)
             if self.workspace is not None
             else Workspace(lane=lane, path=self.workflow_dir, base_name=base)
         )
+        if first_start is not None and first_start.base_commit is not None:
+            ws = ws.model_copy(update={"base_ref": first_start.base_commit})
+        if unit is None:
+            if run_base is None:
+                run_base = self._resolved_base(land_ws or ws)
+            ws = ws.model_copy(update={"base_name": run_base.name})
         if land_ws is not None:
             # base.* points at the integration branch worktree, never the base checkout
             ws = ws.model_copy(update={"base_dir": land_ws.path, "base_name": land_ws.branch or base})
@@ -548,6 +568,7 @@ class StepEngine(
                 route_override=self.router.route_override if self.router is not None else None,
                 base_commit=ws.base_ref,
                 base_name=ws.base_name,
+                run_base=run_base,
                 wave_run=unit.wave.id if unit is not None else None,
                 wave_outputs=dict(unit.outputs) if unit is not None else None,
                 actor=actor,
@@ -615,6 +636,8 @@ class StepEngine(
             fresh=not resumed,
             wave=unit.wave if unit else None,
         )
+        # a run that lands into the base checkout itself checks what that checkout is on
+        landing_base = run_base if land_branch is None else None
         if unit is not None:
             run.outputs.update(unit.outputs)
         outputs = run.outputs
@@ -657,6 +680,7 @@ class StepEngine(
                 edge_counts=initial_edge_counts,
                 wave=unit.wave if unit else None,
                 package=members if len(members) > 1 else [],
+                landing_base=landing_base,
             )
             outputs = run.outputs
             if unit is not None:
@@ -666,8 +690,11 @@ class StepEngine(
             if land and (last or land_each):
                 flows.append(land)
             try:
+                if land_problem is not None:
+                    raise _RunParked(land_problem)
                 for flow_name in flows:
                     if flow_name == land:
+                        run.landing = True
                         held_land: Any = self._land_lock(run.ws) if unit is not None else contextlib.nullcontext()
                         async with held_land:
                             tip = self._land_tip(run)  # what the land flow rebases and merges

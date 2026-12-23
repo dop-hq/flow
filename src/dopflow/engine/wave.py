@@ -600,11 +600,20 @@ class WaveMixin(EngineHost):
         state_file.run_id = journal.run_id
         self._wave_state = state_file
         lane = wave_lane(journal.run_id)
+        # a continued wave keeps the base its first start resolved, whatever the base checkout is on now
+        first_start = next((e for e in events_before if isinstance(e, RunStartedEvent)), None) if resumed else None
+        run_base = self._journaled_base(first_start)
+        base = self.base_ref if run_base is None else run_base.commit or run_base.name
         ws = (
-            self.workspace.acquire(lane, self.base_ref)
+            self.workspace.acquire(lane, base)
             if self.workspace is not None
-            else Workspace(lane=lane, path=self.workflow_dir, base_name=self.base_ref)
+            else Workspace(lane=lane, path=self.workflow_dir, base_name=base)
         )
+        if first_start is not None and first_start.base_commit is not None:
+            ws = ws.model_copy(update={"base_ref": first_start.base_commit})
+        if run_base is None:
+            run_base = self._resolved_base(ws)
+        ws = ws.model_copy(update={"base_name": run_base.name})
         # the wave's stand-in task: it keys the wave's nodes and is no board task
         task = Task(id=journal.run_id, title=f"wave {journal.run_id}")
         workflow_file = (
@@ -631,6 +640,7 @@ class WaveMixin(EngineHost):
                 route_override=self.router.route_override if self.router is not None else None,
                 base_commit=ws.base_ref,
                 base_name=ws.base_name,
+                run_base=run_base,
                 resumed=resumed,
                 wave_units=units,
                 wave_unit_tasks=unit_tasks or None,
@@ -654,7 +664,15 @@ class WaveMixin(EngineHost):
                 )
         state_file.write()
         # read after this start is journaled: a failed wave run's last failed node runs again
-        run = LiveRun(task=task, ws=ws, journal=journal, replay=journal.replay_log(), fresh=not resumed, wave=wave)
+        run = LiveRun(
+            task=task,
+            ws=ws,
+            journal=journal,
+            replay=journal.replay_log(),
+            fresh=not resumed,
+            wave=wave,
+            landing_base=None if wave.land_branch else run_base,
+        )
         if not resumed:
             self._notify_round_started(journal, units)
         run_units: list[UnitEnd] = []
@@ -668,11 +686,23 @@ class WaveMixin(EngineHost):
         refresher = asyncio.create_task(state_file.keep_current(self.wave_state_refresh_s))
         try:
             for flow_name in (self.workflow.entry, *([land] if land else [])):
+                run.landing = flow_name == land
                 if flow_name == land and wave.land_branch:
+                    check_target = getattr(self.workspace, "check_branch_target", None)
+                    if check_target is not None:
+                        try:
+                            check_target(wave.land_branch)
+                        except Exception as exc:  # noqa: BLE001 - the operator's checkout holds the target
+                            raise _RunParked(f"{exc}; then dop resume continues the wave") from None
                     try:
-                        land_ws = self._acquire_land_branch(wave.land_branch, self.base_ref)
+                        land_ws = self._acquire_land_branch(wave.land_branch, run_base.name)
                     except Exception as exc:  # noqa: BLE001 - workspace provider failure must end the wave cleanly
-                        raise _FlowFailure(f"cannot acquire integration branch '{wave.land_branch}': {exc}") from None
+                        problem = f"cannot acquire integration branch '{wave.land_branch}': {exc}"
+                        if self._base_gone(run_base):
+                            raise _RunParked(
+                                f"{problem}; restore branch {run_base.branch}, then dop resume continues the wave"
+                            ) from None
+                        raise _FlowFailure(problem) from None
                     run.ws = run.ws.model_copy(
                         update={"base_dir": land_ws.path, "base_name": land_ws.branch or wave.land_branch}
                     )

@@ -1472,7 +1472,11 @@ def run(
         Path, typer.Option("--repo", help="Repository root")
     ] = Path("."),
     base_ref: Annotated[
-        str, typer.Option("--base-ref", help="Git base ref for worktree creation")
+        str,
+        typer.Option(
+            "--base-ref",
+            help="Git base ref a new run starts from; a resumed run keeps the base it journaled at its start",
+        ),
     ] = "HEAD",
     no_land: Annotated[
         bool,
@@ -2311,7 +2315,11 @@ def resume(
         Path, typer.Option("--repo", help="Repository root")
     ] = Path("."),
     base_ref: Annotated[
-        str, typer.Option("--base-ref", help="Git base ref for worktree creation")
+        str,
+        typer.Option(
+            "--base-ref",
+            help="Git base ref a new run starts from; a resumed run keeps the base it journaled at its start",
+        ),
     ] = "HEAD",
     log: Annotated[bool, typer.Option("--log", help="Print each journal event live, as dop run --log")] = False,
     log_full: Annotated[

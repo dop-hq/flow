@@ -15,7 +15,7 @@ from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _session_outputs
 from dopflow.engine.nodes import _deprecated_env, _enforcement
-from dopflow.engine.routing import HarnessSwitchMode
+from dopflow.engine.routing import HarnessSwitchMode, NodeStart
 from dopflow.engine.run_files import _node_tmp_dir, _output_dir, _safe_filename, _write_prompt
 from dopflow.engine.run_state import LiveRun
 from dopflow.findings import settle_or_error
@@ -83,6 +83,17 @@ class AgentMixin(EngineHost):
             self._harnesses[name] = self.harness_factory(name)
         return self._harnesses[name]
 
+    def _node_start(self, ws: Workspace, mod: ModuleSpec, *, label: str) -> NodeStart:
+        """The state a writing node's attempt starts on, with a snapshot of it when the workspace
+        provider can go back to one (`restore`); empty for a read-only node, which no restart
+        resets."""
+        if mod.access == "read-only":
+            return NodeStart()
+        state = None
+        if self.workspace is not None and hasattr(self.workspace, "restore"):
+            state = self.workspace.snapshot(ws, label)
+        return NodeStart(**self._workspace_state(ws), state=state)
+
     async def _run_agent(
         self,
         run: LiveRun,
@@ -136,6 +147,21 @@ class AgentMixin(EngineHost):
         want_resume_session = nkey in run.force_resume_nodes
         run.force_resume_nodes.discard(nkey)
 
+        # what a restart of this attempt goes back to: a resumed attempt's is journaled
+        start = (
+            NodeStart(interrupted_rec.start_head, interrupted_rec.start_dirty, interrupted_rec.start_state)
+            if interrupted_rec is not None
+            else self._node_start(ws, mod, label=f"{journal.run_id}/{task.id}/{nid}-{attempt}-start")
+        )
+
+        def restart(new_route: StickyRoute) -> None:
+            nonlocal heads
+            self._restart_workspace(
+                new_route, start, access=mod.access, nid=nid, task_id=task.id, ws=ws, journal=journal
+            )
+            # the node's commits count from the restored head, not from one the restart discards
+            heads = self._heads(lane_ws or ws, mod)
+
         prev_route = (
             interrupted_rec.route
             if interrupted_rec is not None and interrupted_rec.route is not None
@@ -163,9 +189,8 @@ class AgentMixin(EngineHost):
             elif mode == "restart":
                 switch_mode = "restart"
                 takeover_from = prev_route.harness
-                if self.workspace is not None:
-                    self.workspace.reset(ws, self.base_ref, f"{journal.run_id}-{ws.lane}-{task.id}")
                 route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
+                restart(route)
                 resume_session_id = None
             else:
                 switch_mode = "takeover"
@@ -186,7 +211,7 @@ class AgentMixin(EngineHost):
             resume_session_id = prev_session
             if self.router is not None and route.account:
                 switched = await self._switch_blocked_sticky(
-                    route, route_req, nid=nid, task=task, ws=ws, journal=journal
+                    route, route_req, nid=nid, task=task, restart=restart, journal=journal
                 )
                 if switched is None:
                     await self._wait_for_sticky_account(route.account, nid=nid, task_id=task.id, journal=journal)
@@ -253,6 +278,7 @@ class AgentMixin(EngineHost):
                     switch_mode=switch_mode,
                     takeover_from=takeover_from,
                     fingerprint=fingerprint,
+                    start_state=start.state,
                     **self._workspace_state(lane_ws or ws),
                     **_enforcement(mod, sandbox, withheld, lane_ws),
                 )
@@ -437,7 +463,7 @@ class AgentMixin(EngineHost):
                     duration_ms=int((time.monotonic() - t0) * 1000),
                     nid=nid,
                     task=task,
-                    ws=ws,
+                    restart=restart,
                     journal=journal,
                 )
                 if switch_mode == "continue":

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from dopflow.engine.context import _nested, render_template
+from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
 from dopflow.engine.run_state import LiveRun
 from dopflow.journal import (
@@ -17,8 +18,11 @@ from dopflow.journal import (
     EventJournal,
     LaneReleaseEvent,
     NodeStartedEvent,
+    NodeWaitingEvent,
     NotifierFailedEvent,
     ResidualNotePostedEvent,
+    RunBase,
+    RunStartedEvent,
     RunSummaryNoteEvent,
     agent_route_text,
     attempt_ref,
@@ -108,6 +112,69 @@ class LandingMixin(EngineHost):
     def _head_of(self, ws: Workspace) -> str | None:
         head = getattr(self.workspace, "head", None)
         return head(ws) if head is not None else None
+
+    def _resolved_base(self, ws: Workspace) -> RunBase:
+        """The base of a starting run, as `ws`, the first workspace cut from it, resolved it."""
+        name = ws.base_name or self.base_ref
+        branch_of = getattr(self.workspace, "landing_branch", None)
+        branch = branch_of(name) if branch_of is not None else None
+        return RunBase(name=name, commit=ws.base_ref, branch=branch, ref=self.base_ref)
+
+    def _journaled_base(self, first: RunStartedEvent | None) -> RunBase | None:
+        """The base the run's first start `first` journaled; a `run_started` without `run_base`
+        gives it through `base_name` and `base_commit`. None when neither is there."""
+        if first is None:
+            return None
+        if first.run_base is not None:
+            return first.run_base
+        if first.base_name is None:
+            return None
+        branch_of = getattr(self.workspace, "landing_branch", None)
+        return RunBase(
+            name=first.base_name,
+            commit=first.base_commit,
+            branch=branch_of(first.base_name) if branch_of is not None else None,
+        )
+
+    def _base_gone(self, base: RunBase) -> bool:
+        """Whether the branch of the base checkout that `base` names no longer exists."""
+        branch_of = getattr(self.workspace, "landing_branch", None)
+        # `landing_branch` names a local branch itself, so another answer means the branch is gone
+        return branch_of is not None and base.branch is not None and branch_of(base.branch) != base.branch
+
+    def _require_landing_target(self, run: LiveRun, nid: str, *, writes: bool) -> None:
+        """Park the run before node `nid` of a run that lands into the base checkout when its
+        target (`run.landing_base`) cannot be reached: its branch is gone, or `nid` writes the base
+        checkout and no checkout has that branch checked out. A node that writes gets the checkout
+        that has it as `base.dir`."""
+        base = run.landing_base
+        branch_of = getattr(self.workspace, "landing_branch", None)
+        checkout_of = getattr(self.workspace, "landing_checkout", None)
+        if base is None or branch_of is None or checkout_of is None:
+            return
+        target = base.branch or f"the detached HEAD at {(base.commit or base.name)[:12]}"
+        if self._base_gone(base):
+            problem = "which no longer exists; restore it and check it out"
+        elif not writes:
+            return
+        else:
+            checkout = checkout_of(base.branch)
+            if checkout is not None and self._holds_base(run.ws, checkout, base):
+                run.ws = run.ws.model_copy(update={"base_dir": checkout})
+                return
+            on = branch_of("HEAD") or "a detached HEAD"
+            problem = f"and the base checkout is on {on}; check out {target}"
+        reason = f"node {nid} parked: the run lands on {target}, {problem}, then dop resume continues it"
+        run.journal.append(NodeWaitingEvent(node_id=nid, task_id=run.task.id, reason=reason))
+        raise _RunParked(reason)
+
+    def _holds_base(self, ws: Workspace, checkout: Path, base: RunBase) -> bool:
+        """Whether `checkout` is the run's: a branch names it, a detached HEAD only while it holds
+        the commit the run started on."""
+        contains = getattr(self.workspace, "contains", None)
+        if base.branch is not None or base.commit is None or contains is None:
+            return True
+        return bool(contains(ws.model_copy(update={"path": checkout}), base.commit))
 
     def _land_lock(self, ws: Workspace) -> asyncio.Lock:
         """Per-target-branch lock serializing concurrent unit `scheduler.land` runs onto the same

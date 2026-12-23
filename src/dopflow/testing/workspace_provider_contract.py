@@ -117,6 +117,50 @@ def check_keeps_and_resets_without_losing_work(case: WorkspaceProviderContractCa
         assert isinstance(reset_refs, list)
 
 
+def check_restore_returns_to_a_snapshot_when_supported(case: WorkspaceProviderContractCase, tmp_path: Path) -> None:
+    """Optional `restore` keeps the lane's work, then brings its files back to a `snapshot` of it."""
+    provider, base_ref = case.make_provider(_fresh(tmp_path, "restore"))
+    restore = getattr(provider, "restore", None)
+    if restore is None:
+        return
+    ws = provider.acquire("lane-restore", base_ref)
+    before = ws.path / "contract-before.txt"
+    before.write_text("v1\n", encoding="utf-8")
+    head = provider.head(ws)
+    snap = provider.snapshot(ws, "contract/restore-start")
+    assert snap, "a provider with restore takes snapshots"
+    before.write_text("v2\n", encoding="utf-8")
+    after = ws.path / "contract-after.txt"
+    after.write_text("new\n", encoding="utf-8")
+    refs = restore(ws, snap, "contract-restore")
+    assert isinstance(refs, list) and refs, "restore keeps the lane's work first"
+    assert before.read_text(encoding="utf-8") == "v1\n", "restore brings back uncommitted work"
+    assert not after.exists(), "restore removes what the snapshot does not hold"
+    assert provider.head(ws) == head
+
+
+def check_landing_checkout_has_the_landing_branch_when_supported(
+    case: WorkspaceProviderContractCase, tmp_path: Path
+) -> None:
+    """Optional `landing_branch` and `landing_checkout` come together: the branch a landing on the
+    base writes is checked out where `landing_checkout` says."""
+    provider, base_ref = case.make_provider(_fresh(tmp_path, "landing"))
+    branch_of = getattr(provider, "landing_branch", None)
+    checkout_of = getattr(provider, "landing_checkout", None)
+    if branch_of is None and checkout_of is None:
+        return
+    assert branch_of is not None and checkout_of is not None, (
+        "landing_branch and landing_checkout must be provided together"
+    )
+    ws = provider.acquire("lane-landing", base_ref)
+    branch = branch_of(ws.base_name or base_ref)
+    if branch is None:
+        return
+    checkout = checkout_of(branch)
+    assert isinstance(checkout, Path) and checkout.is_dir(), "the landing branch is checked out somewhere"
+    assert checkout_of("contract-no-such-branch") is None
+
+
 def check_release_reports_a_lane_release_when_supported(case: WorkspaceProviderContractCase, tmp_path: Path) -> None:
     """An optional `release` returns a `LaneRelease` with a boolean `released` and a non-empty `reason`."""
     provider, base_ref = case.make_provider(_fresh(tmp_path, "release"))
@@ -181,6 +225,8 @@ WORKSPACE_PROVIDER_CONTRACT_CHECKS: list[Callable[[WorkspaceProviderContractCase
     check_acquires_and_reuses_a_lane,
     check_reports_head_and_snapshot,
     check_keeps_and_resets_without_losing_work,
+    check_restore_returns_to_a_snapshot_when_supported,
+    check_landing_checkout_has_the_landing_branch_when_supported,
     check_release_reports_a_lane_release_when_supported,
     check_disposable_copy_isolates_writes_when_supported,
     check_diff_stats_shape_when_supported,

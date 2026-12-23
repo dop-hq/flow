@@ -143,7 +143,7 @@ dop run [OPTIONS] [workflow]
 - `--run-id`: Explicit run ID to start or resume
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
-- `--base-ref`: Git base ref for worktree creation
+- `--base-ref`: Git base ref a new run starts from; a resumed run keeps the base it journaled at its start
 - `--no-land`: Do not run the scheduler.land flow in this run; the lane stays as it is
 - `--accept-changes`: Accept configuration changes since an interrupted run started when resuming under resume.on_change: stop
 - `--log`: Print each journal event live, one line each: node start with runner, model and session log path; completion with duration, tokens, cost and outputs; failures, denials, edges taken. The runner's own stream stays in the session log file named on the node's start line. Outputs print as summaries, paths relative to the run directory, lines cut to the terminal width.
@@ -171,7 +171,7 @@ dop resume [OPTIONS] [workflow]
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
-- `--base-ref`: Git base ref for worktree creation
+- `--base-ref`: Git base ref a new run starts from; a resumed run keeps the base it journaled at its start
 - `--log`: Print each journal event live, as dop run --log
 - `--log-full`: Like --log, with outputs whole, as dop run --log-full
 - `--no-land`: Do not run the scheduler.land flow in this run; the lane stays as it is

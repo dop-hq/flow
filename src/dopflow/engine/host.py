@@ -11,20 +11,22 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     import asyncio
     import threading
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from dopflow.actor import Actor
     from dopflow.engine.agent import HarnessFactory
     from dopflow.engine.core import RunOutcome
     from dopflow.engine.nodes import ExecRunner, MovedHeads, WorkspaceState
-    from dopflow.engine.routing import HarnessSwitchMode, SleepFn
+    from dopflow.engine.routing import HarnessSwitchMode, NodeStart, SleepFn
     from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo
     from dopflow.journal import (
         ConfigChange,
         EventJournal,
         ExecutionRecord,
         JournalEvent,
+        RunBase,
+        RunStartedEvent,
         StickyRoute,
     )
     from dopflow.protocols import (
@@ -138,7 +140,7 @@ class EngineHost:
             duration_ms: int,
             nid: str,
             task: Task,
-            ws: Workspace,
+            restart: Callable[[StickyRoute], None],
             journal: EventJournal,
         ) -> tuple[Literal["continue", "takeover", "restart"], StickyRoute]: ...
 
@@ -149,9 +151,21 @@ class EngineHost:
             *,
             nid: str,
             task: Task,
-            ws: Workspace,
+            restart: Callable[[StickyRoute], None],
             journal: EventJournal,
         ) -> tuple[Literal["takeover", "restart"], StickyRoute] | None: ...
+
+        def _restart_workspace(
+            self,
+            route: StickyRoute,
+            start: NodeStart,
+            *,
+            access: str,
+            nid: str,
+            task_id: str,
+            ws: Workspace,
+            journal: EventJournal,
+        ) -> None: ...
 
         async def _wait_for_sticky_account(
             self,
@@ -232,6 +246,14 @@ class EngineHost:
         def _render_land_branch(self, ctx: dict[str, Any]) -> str | None: ...
 
         def _acquire_land_branch(self, branch: str, base_ref: str) -> Workspace: ...
+
+        def _resolved_base(self, ws: Workspace) -> RunBase: ...
+
+        def _journaled_base(self, first: RunStartedEvent | None) -> RunBase | None: ...
+
+        def _base_gone(self, base: RunBase) -> bool: ...
+
+        def _require_landing_target(self, run: LiveRun, nid: str, *, writes: bool) -> None: ...
 
         def _land_tip(self, run: LiveRun) -> str | None: ...
 
