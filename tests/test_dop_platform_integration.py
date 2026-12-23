@@ -192,6 +192,60 @@ def test_mount_plugin_commands_mounts_single_command_typer_without_nesting(
     assert res_status.output.strip() == "builtin-status"
 
 
+def test_mount_plugin_commands_single_command_without_help(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare_app = typer.Typer(name="bare")
+
+    @bare_app.command()
+    def bare() -> None:
+        typer.echo("bare-ran")
+
+    doc_app = typer.Typer(name="doccmd")
+
+    @doc_app.command()
+    def doccmd() -> None:
+        """Helpful plugin docstring."""
+        typer.echo("doccmd-ran")
+
+    root = typer.Typer(name="dop")
+
+    @root.command("status")
+    def builtin_status() -> None:
+        typer.echo("builtin-status")
+
+    fake_eps = [
+        SimpleNamespace(name="bare", load=lambda: bare_app),
+        SimpleNamespace(name="doccmd", load=lambda: doc_app),
+    ]
+    monkeypatch.setattr(cli_mod, "entry_points", lambda *, group: fake_eps if group == "dop.commands" else [])
+
+    cli_mod._mount_plugin_commands(root)
+    runner = CliRunner()
+
+    res_help = runner.invoke(root, ["--help"])
+    assert res_help.exit_code == 0, res_help.exception or res_help.output
+    assert "bare" in res_help.output
+    assert "doccmd" in res_help.output
+    assert "Helpful plugin docstring." in res_help.output
+
+    res_status = runner.invoke(root, ["status"])
+    assert res_status.exit_code == 0, res_status.exception or res_status.output
+    assert res_status.output.strip() == "builtin-status"
+
+    res_bare = runner.invoke(root, ["bare"])
+    assert res_bare.exit_code == 0, res_bare.exception or res_bare.output
+    assert res_bare.output.strip() == "bare-ran"
+
+    res_doc = runner.invoke(root, ["doccmd"])
+    assert res_doc.exit_code == 0, res_doc.exception or res_doc.output
+    assert res_doc.output.strip() == "doccmd-ran"
+
+    res_doc_help = runner.invoke(root, ["doccmd", "--help"])
+    assert res_doc_help.exit_code == 0, res_doc_help.exception or res_doc_help.output
+    assert "Helpful plugin docstring." in res_doc_help.output
+
+
 def test_gen_reference_excludes_external_dop_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

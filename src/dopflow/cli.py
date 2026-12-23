@@ -4232,10 +4232,12 @@ def _mount_plugin_commands(target: typer.Typer) -> None:
             if len(loaded.registered_commands) == 1 and not loaded.registered_groups:
                 cmd_info = loaded.registered_commands[0]
                 if cmd_info.callback is not None:
+                    raw_help = cmd_info.help if isinstance(cmd_info.help, str) and cmd_info.help else loaded.info.help
+                    cmd_help = raw_help if isinstance(raw_help, str) and raw_help else None
                     target.command(
                         ep.name,
                         context_settings=cmd_info.context_settings,
-                        help=cmd_info.help or loaded.info.help,
+                        help=cmd_help,
                     )(cmd_info.callback)
                     existing.add(ep.name)
             else:
