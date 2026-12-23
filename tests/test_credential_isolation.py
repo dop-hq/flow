@@ -27,7 +27,7 @@ from dopflow.testing import (
     fake_runner_lines,
 )
 
-ACCOUNTS = {"main": {"harness": "claude", "model": "sonnet"}}
+ACCOUNTS = {"main": {"harness": "claude"}}
 DEFAULTS = ["SSH_AUTH_SOCK", "SSH_ASKPASS", "GIT_ASKPASS", "GH_TOKEN", "GITHUB_TOKEN"]
 CREDENTIALS = {name: f"secret-{name.lower()}" for name in DEFAULTS}
 QUERY = "printf 'protocol=https\\nhost=example.com\\n\\n' | git credential fill"

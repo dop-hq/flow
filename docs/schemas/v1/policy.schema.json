@@ -3,6 +3,7 @@
   "$id": "https://dop-hq.github.io/flow/schemas/v1/policy.schema.json",
   "$defs": {
     "AccountSpec": {
+      "additionalProperties": false,
       "description": "Billable access to a runner (a subscription or an API key): its models, concurrency and quotas.",
       "properties": {
         "harness": {
@@ -167,6 +168,7 @@
       "type": "object"
     },
     "ExperimentArmSpec": {
+      "additionalProperties": false,
       "properties": {
         "account": {
           "default": "",
@@ -220,6 +222,7 @@
       "type": "object"
     },
     "ExperimentSpec": {
+      "additionalProperties": false,
       "properties": {
         "enabled": {
           "default": true,
@@ -420,6 +423,7 @@
       "type": "object"
     },
     "PolicyOptions": {
+      "additionalProperties": false,
       "properties": {
         "prefer": {
           "default": "least-busy",
@@ -564,6 +568,7 @@
       "type": "object"
     },
     "StopThresholds": {
+      "additionalProperties": false,
       "properties": {
         "five_hour": {
           "default": 0.92,
@@ -580,6 +585,7 @@
       "type": "object"
     }
   },
+  "additionalProperties": false,
   "description": "Root schema of ~/.config/dop/policy.yaml (falling back to ~/.config/dopflow/policy.yaml).",
   "properties": {
     "version": {

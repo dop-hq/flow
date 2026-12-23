@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+from dopflow.conditions import condition_names
 from dopflow.harnesses import adapter_for
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.paths import runtime_suffixes
@@ -69,9 +70,6 @@ CONTEXT_ROOTS: frozenset[str] = frozenset(
 )
 """Top-level names of the engine's context in every prompt, `exec` cmd, `when:` and edge condition;
 `tasks.comments` templates add `output`, `tasks.transitions` comments add `transition`."""
-
-_LITERALS = frozenset({"and", "or", "not", "in", "true", "false", "none"})
-"""Words of a condition that are operators or literals, not names (compared case-insensitively)."""
 
 
 @dataclass(frozen=True)
@@ -162,10 +160,6 @@ def _conditions(step: StepSpec) -> list[tuple[str, str | None, EdgeSpec | None]]
     return out
 
 
-def _condition_names(expr: str | None) -> set[str]:
-    return {n for n in expression_names(expr) if n.lower() not in _LITERALS}
-
-
 def _names_output(name: str, declared: set[str]) -> bool:
     """Whether `name` is a declared output (any name the context reads it by), a value below one,
     or a section holding one."""
@@ -245,7 +239,7 @@ def _check_unknown_names(wf: WorkflowSpec, prompts: dict[str, str | None], repor
     for flow_name, steps in wf.flows.items():
         for step in steps:
             for what, expr, _ in _conditions(step):
-                for name in sorted(_condition_names(expr)):
+                for name in sorted(condition_names(expr)):
                     if not _known(name, declared):
                         report.error(
                             f"flow '{flow_name}' step '{step.step_id}': {what} reads unknown name '{name}', "
@@ -282,7 +276,7 @@ def _check_output_order(wf: WorkflowSpec, report: ValidationReport) -> None:
         for i, step in enumerate(steps):
             prior = start | order.in_flow(flow_name, i)
             for what, expr, edge in _conditions(step):
-                names = _condition_names(expr)
+                names = condition_names(expr)
                 seen = prior | order.step_modules(step, edges=False) if edge is not None else prior
                 for key, mods in sorted(producers.items()):
                     if mods & seen or not any(

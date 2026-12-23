@@ -8,6 +8,15 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Breaking
 
+- `workflow.yaml` and `policy.yaml` refuse keys the format does not declare; `burst:` and `pm:` of the policy stay free sections.
+  Migration: fix or remove each key the error names, such as `on_finding:`, `opt-in:` or an account's `model:`, and put YAML anchors under a declared key.
+- A `when:` or edge condition outside the documented grammar fails validation, such as `'x' not in task.labels`, `diff.lines > 400` or `a && b`.
+  Migration: write `not 'x' in task.labels`, and let an `exec` node declare the answer to a comparison the grammar lacks.
+- Two steps of a flow with one step ID fail validation, also when neither sets `id:`.
+  Migration: give one of them an `id:`.
+- `on_findings` on a module that declares no findings output, and `on_fail` or `on_findings` on a `subflow` or `pool` step, fail validation.
+  Migration: declare `outputs: [review.findings]` on the review module, and move an edge of a `subflow` or `pool` step to a step of the flow it runs.
+
 - `dop init` writes a manifest for yard-tui, the new name of the pult console: `yard-tui.toml` with a `[yard-tui]` table. The flags `--pult` and `--no-pult` are `--yard-tui` and `--no-yard-tui`.
   Migration: rename the `[pult]` table of an existing manifest to `[yard-tui]`.
 

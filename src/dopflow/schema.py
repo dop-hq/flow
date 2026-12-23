@@ -14,11 +14,13 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
+from dopflow.conditions import ConditionError, parse_condition
 from dopflow.outputs import (
     PARK_KEY,
     TASK_DRAFTS,
@@ -88,6 +90,8 @@ class TaskTransitions(BaseModel):
     and failed the run; `parked`: a node delivered `task.park`, which ends the run without failing
     it (`transition.reason` and `transition.kind` carry the park's). An event set to null, and
     `failure`, `exhausted` and `parked` by default, write nothing."""
+
+    model_config = ConfigDict(extra="forbid")
 
     start: TaskTransition | None = Field(default_factory=lambda: TaskTransition(to="in_progress"))
     success: TaskTransition | None = Field(default_factory=lambda: TaskTransition(to="in_review"))
@@ -197,7 +201,6 @@ class TaskConfig(BaseModel):
 
     @model_validator(mode="after")
     def _provider_validates_options(self, info: ValidationInfo) -> TaskConfig:
-        from pydantic import ValidationError
 
         from dopflow.plugins import available_task_providers, task_provider_options_model
 
@@ -442,6 +445,8 @@ class EdgeSpec(BaseModel):
     times, the run parks on the failing step instead of failing, and a resume runs that step again.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     goto: str | None = None
     call: str | None = None
     then: str | None = None
@@ -499,42 +504,6 @@ def expression_names(expr: str | None) -> set[str]:
     return set(_NAME.findall(_QUOTED.sub(" ", expr)))
 
 
-def when_clauses(expr: str | None) -> list[list[tuple[bool, str]]]:
-    """A `when:` or edge condition split the way the engine evaluates it: its `or` parts, each a list
-    of `and` clauses as `(negated, clause)`, with the leading `not`s taken off and empty clauses left
-    out. An empty condition has no parts."""
-    parts: list[list[tuple[bool, str]]] = []
-    if not expr or not expr.strip():
-        return parts
-    for or_part in re.split(r"\bor\b", expr):
-        clauses: list[tuple[bool, str]] = []
-        for part in re.split(r"\band\b", or_part):
-            clause = part.strip()
-            if not clause:
-                continue
-            neg = False
-            while clause.startswith("not "):
-                neg = not neg
-                clause = clause[4:].strip()
-            clauses.append((neg, clause))
-        parts.append(clauses)
-    return parts
-
-
-def condition_comparisons(expr: str | None) -> list[tuple[str, str, str]]:
-    """The `==` and `!=` comparisons of a `when:` or edge condition as `(lhs, op, rhs)`, both sides
-    stripped, split into clauses the way the engine evaluates them (`or`, `and`, leading `not`)."""
-    out: list[tuple[str, str, str]] = []
-    for clauses in when_clauses(expr):
-        for _neg, clause in clauses:
-            for op in ("==", "!="):
-                if op in clause:
-                    lhs, rhs = clause.split(op, 1)
-                    out.append((lhs.strip(), op, rhs.strip()))
-                    break
-    return out
-
-
 def enum_outputs(modules: Mapping[str, ModuleSpec]) -> dict[str, list[str]]:
     """Every output the modules declare with an enum, with its values in declared order; an output
     some module declares without an enum is left out, since it can hold any value."""
@@ -547,13 +516,6 @@ def enum_outputs(modules: Mapping[str, ModuleSpec]) -> dict[str, list[str]]:
             else:
                 free.add(key)
     return {key: list(values) for key, values in enums.items() if key not in free}
-
-
-def _string_literal(token: str) -> str | None:
-    """The value of a quoted string literal, else None."""
-    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
-        return token[1:-1]
-    return None
 
 
 def reads_output(names: set[str], key: str) -> bool:
@@ -587,7 +549,7 @@ class StepSpec(BaseModel):
     task provider, and delivers the created task IDs, in draft order, as the output `into:` names;
     `labels:` are templates rendered and added to every created task."""
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: str | None = None
     use: str | None = None
@@ -681,6 +643,11 @@ class StepSpec(BaseModel):
             raise ValueError("intake: only a pool step takes it")
         if self.intake == "live" and (self.items or "").strip() != "wave.units":
             raise ValueError("intake: live needs items: wave.units; a pool over an output runs the tasks it lists")
+        if self.type in {"pool", "subflow"} and (edges := sorted({"on_fail", "on_findings"} & given)):
+            raise ValueError(
+                f"{self.type} step '{self.step_id}' takes no {', '.join(edges)}: "
+                f"set it on a step of the flow it runs"
+            )
         if self.type == "pool":
             if not self.id or not self.run or not self.items:
                 raise ValueError("pool step requires 'id', 'items', and 'run'")
@@ -892,6 +859,8 @@ class RoundsConfig(BaseModel):
 class WorkflowSpec(BaseModel):
     """Root schema of workflow.yaml."""
 
+    model_config = ConfigDict(extra="forbid")
+
     version: int = 1
     name: str
     description: DescriptionText | None = None
@@ -1083,8 +1052,10 @@ class WorkflowSpec(BaseModel):
             step_ids = {s.step_id for s in steps}
             for step in steps:
                 sid = step.step_id
-                if step.id and step.id in seen_ids:
-                    raise ValueError(f"duplicate step id '{step.id}' in flow '{flow_name}'")
+                if sid in seen_ids:
+                    raise ValueError(
+                        f"duplicate step id '{sid}' in flow '{flow_name}': give one of the steps an id: of its own"
+                    )
                 seen_ids.add(sid)
                 if step.use and step.use not in self.modules:
                     raise ValueError(
@@ -1130,6 +1101,8 @@ class WorkflowSpec(BaseModel):
                             f"flow '{flow_name}' step '{sid}' {edge_name}.then '{edge.then}' "
                             f"is unknown"
                         )
+        self._check_conditions()
+        self._check_findings_edges()
         self._check_comment_nodes()
         self._check_wave()
         self._check_output_names()
@@ -1137,7 +1110,6 @@ class WorkflowSpec(BaseModel):
         self._check_optional_outputs_never_steer()
         self._check_switches()
         self._check_enum_comparisons()
-        self._check_condition_grouping()
         return self
 
     def _flow_modules(self, flows: list[str]) -> dict[str, str]:
@@ -1470,22 +1442,24 @@ class WorkflowSpec(BaseModel):
                     if edge is not None
                 ]
                 for what, expr in conds:
-                    for lhs, op, rhs in condition_comparisons(expr):
-                        for name, other in ((lhs, rhs), (rhs, lhs)):
-                            literal = _string_literal(other)
-                            if name not in allowed or literal is None:
+                    for clause in (c for part in parse_condition(expr) for c in part):
+                        if clause.op not in ("==", "!=") or clause.right is None:
+                            continue
+                        for side, other in ((clause.left, clause.right), (clause.right, clause.left)):
+                            literal = other.literal
+                            if side.name not in allowed or other.name is not None or not isinstance(literal, str):
                                 continue
-                            key, values = allowed[name]
+                            key, values = allowed[side.name]
                             if literal not in values:
                                 shown = ", ".join(values)
                                 raise ValueError(
                                     f"flow '{flow_name}' step '{step.step_id}': {what} compares enum output "
-                                    f"'{key}' {op} '{literal}', which is not among its values: {shown}"
+                                    f"'{key}' {clause.op} '{literal}', which is not among its values: {shown}"
                                 )
 
-    def _check_condition_grouping(self) -> None:
-        """No `when:` or edge condition holds a parenthesis outside a quoted literal: `eval_when` has no
-        grouping, so `a and (b or c)` would read the names `(b` and `c)` and be false for every run."""
+    def _check_conditions(self) -> None:
+        """Every `when:` and edge condition is within the grammar the engine evaluates
+        (`dopflow.conditions`)."""
         for flow_name, steps in self.flows.items():
             for step in steps:
                 conds = [("when", step.when)]
@@ -1495,12 +1469,12 @@ class WorkflowSpec(BaseModel):
                     if edge is not None
                 ]
                 for what, expr in conds:
-                    if expr and re.search(r"[()]", _QUOTED.sub(" ", expr)):
+                    try:
+                        parse_condition(expr)
+                    except ConditionError as exc:
                         raise ValueError(
-                            f"flow '{flow_name}' step '{step.step_id}': {what} '{expr}' holds a parenthesis; "
-                            f"conditions have no grouping, and `and` binds tighter than `or`: "
-                            f"write `a and b or a and c` for `a and (b or c)`"
-                        )
+                            f"flow '{flow_name}' step '{step.step_id}': {what} '{expr}' {exc}"
+                        ) from None
 
     def _check_output_names(self) -> None:
         """Every declared output is readable as `{{<key>}}` and `<key>`: its name is dotted
@@ -1577,6 +1551,19 @@ class WorkflowSpec(BaseModel):
                         f"name an output only this step delivers"
                     )
 
+    def _check_findings_edges(self) -> None:
+        """An `on_findings` loop needs a module that declares a findings output: no other delivers
+        findings."""
+        for flow_name, steps in self.flows.items():
+            for step in steps:
+                if step.on_findings is None or not step.use:
+                    continue
+                if not any(is_findings_key(k) for k in self.modules[step.use].outputs):
+                    raise ValueError(
+                        f"flow '{flow_name}' step '{step.step_id}': on_findings needs a findings output, but "
+                        f"module '{step.use}' declares none; add `outputs: [review.findings]` to it"
+                    )
+
     def _check_comment_nodes(self) -> None:
         nodes = {s.step_id for steps in self.flows.values() for s in steps} | set(self.modules)
         for entry in self.tasks.comments:
@@ -1622,6 +1609,8 @@ class WorkflowSpec(BaseModel):
 
 
 class StopThresholds(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     five_hour: float = 0.92
     seven_day: float = 0.92
 
@@ -1681,15 +1670,22 @@ class ModelEntry(BaseModel):
     effort: str | None = Field(default=None, min_length=1)
 
 
-def _model_entry(value: Any) -> Any:
-    """A mapping with a `model` or `effort` key is one model entry, any other a tier map."""
+def _model_entry(value: Any, *path: str) -> Any:
+    """A mapping with a `model` or `effort` key is one model entry, any other a tier map; `path`
+    is where the entry sits below `models`, so an error names it."""
     if isinstance(value, Mapping) and ("model" in value or "effort" in value):
-        return ModelEntry.model_validate(value)
+        try:
+            return ModelEntry.model_validate(value)
+        except ValidationError as exc:
+            errors: list[Any] = [{**error, "loc": (*path, *error["loc"])} for error in exc.errors()]
+            raise ValidationError.from_exception_data(exc.title, errors) from None
     return value
 
 
 class AccountSpec(BaseModel):
     """Billable access to a runner (a subscription or an API key): its models, concurrency and quotas."""
+
+    model_config = ConfigDict(extra="forbid")
 
     harness: str
     # billing mode: "api" treats a runner-reported dollar cost as measured (`cost_usd`);
@@ -1719,9 +1715,9 @@ class AccountSpec(BaseModel):
             return models
         read: dict[Any, Any] = {}
         for kind, value in models.items():
-            value = _model_entry(value)
+            value = _model_entry(value, str(kind))
             if isinstance(value, Mapping):
-                value = {tier: _model_entry(entry) for tier, entry in value.items()}
+                value = {tier: _model_entry(entry, str(kind), str(tier)) for tier, entry in value.items()}
             read[kind] = value
         return read
 
@@ -1760,6 +1756,8 @@ class AccountSpec(BaseModel):
 
 
 class ExperimentArmSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     account: str = ""
     pool: str | None = Field(default=None, exclude=True)  # deprecated name of `account`
     flow: str | None = None
@@ -1768,6 +1766,8 @@ class ExperimentArmSpec(BaseModel):
 
 
 class ExperimentSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = True
     hypothesis: str | None = None
     applies_to: str
@@ -1975,6 +1975,8 @@ class AuditSpec(BaseModel):
 
 
 class PolicyOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     prefer: Prefer = "least-busy"
     # deprecated: true reads as `prefer: least-busy`, false as `prefer: order`
     spread_across_subscriptions: bool | None = Field(default=None, exclude=True)
@@ -2040,6 +2042,8 @@ def _task_route_key(key: str) -> str:
 
 class PolicySpec(BaseModel):
     """Root schema of ~/.config/dop/policy.yaml (falling back to ~/.config/dopflow/policy.yaml)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     version: int = 1
     accounts: dict[str, AccountSpec] = Field(default_factory=dict)

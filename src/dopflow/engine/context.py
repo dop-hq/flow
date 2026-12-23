@@ -10,13 +10,14 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+from dopflow.conditions import Clause, Value, parse_condition
 from dopflow.engine.edges import _FAILURE_KEYS, _attempt_findings, _findings_key
 from dopflow.engine.errors import _FlowFailure
 from dopflow.engine.host import EngineHost
 from dopflow.journal import EventJournal, attempt_ref
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.protocols import ChecklistItem, Task, Workspace
-from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec, when_clauses
+from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec
 from dopflow.unit_plan import details_of
 
 log = logging.getLogger(__name__)
@@ -113,59 +114,38 @@ class UnproducedOutput(LookupError):
         self.key = key
 
 
-def _eval_atom(token: str, ctx: dict[str, Any], unproduced: Collection[str] = ()) -> Any:
-    t = token.strip()
-    if (len(t) >= 2 and t[0] == t[-1] and t[0] in {"'", '"'}):
-        return t[1:-1]
-    if t.lower() == "true":
-        return True
-    if t.lower() == "false":
-        return False
-    if t.lower() == "none":
-        return None
-    if re.fullmatch(r"-?\d+", t):
-        return int(t)
+def _value(value: Value, ctx: dict[str, Any], unproduced: Collection[str]) -> Any:
+    if value.name is None:
+        return value.literal
     for key in unproduced:
-        if t == key or t.startswith(key + "."):
+        if value.name == key or value.name.startswith(key + "."):
             raise UnproducedOutput(key)
-    return _lookup(ctx, t)
+    return _lookup(ctx, value.name)
 
 
 def eval_when(expr: str | None, ctx: dict[str, Any], *, unproduced: Collection[str] = ()) -> bool:
-    """Safe boolean evaluator for `when:` conditions (`and`, `or`, `not`, `==`, `!=`, `in`, dotted lookups).
+    """Safe boolean evaluator for `when:` conditions, over the grammar of `dopflow.conditions`.
 
     `and` and `or` short-circuit from left to right. Looking up a key of `unproduced` (a declared
     output no node has produced yet) raises `UnproducedOutput`; every other missing name reads as None.
+
+    Raises:
+        ConditionError: `expr` holds text outside the grammar.
     """
-    if not expr or not expr.strip():
-        return True
 
-    def atom(token: str) -> Any:
-        return _eval_atom(token, ctx, unproduced)
+    def holds(clause: Clause) -> bool:
+        left = _value(clause.left, ctx, unproduced)
+        if clause.right is None:
+            result = bool(left)
+        elif clause.op == "in":
+            container = _value(clause.right, ctx, unproduced)
+            result = isinstance(container, list | tuple | set) and left in container
+        else:
+            result = (left == _value(clause.right, ctx, unproduced)) is (clause.op == "==")
+        return result is not clause.negated
 
-    for clauses in when_clauses(expr):
-        and_ok = True
-        for neg, clause in clauses:
-            if "==" in clause:
-                lhs, rhs = clause.split("==", 1)
-                val = atom(lhs) == atom(rhs)
-            elif "!=" in clause:
-                lhs, rhs = clause.split("!=", 1)
-                val = atom(lhs) != atom(rhs)
-            elif " in " in clause:
-                lhs, rhs = clause.split(" in ", 1)
-                container = atom(rhs)
-                val = isinstance(container, list | tuple | set) and atom(lhs) in container
-            else:
-                val = bool(atom(clause))
-            if neg:
-                val = not val
-            if not val:
-                and_ok = False
-                break
-        if and_ok:
-            return True
-    return False
+    parts = parse_condition(expr)
+    return not parts or any(all(holds(clause) for clause in clauses) for clauses in parts)
 
 
 def parse_requires(

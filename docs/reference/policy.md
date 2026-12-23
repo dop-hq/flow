@@ -4,6 +4,7 @@
 It says where and how a node runs and is billed: accounts, routes, experiments, lock counts, and the enforcement of access levels.
 dopflow reads `--policy <path>`, else `$DOP_POLICY`, else `~/.config/dop/policy.yaml`, falling back to `~/.config/dopflow/policy.yaml` when present.
 A shared policy file may also carry a `burst:` section for `dop-burst` and a `pm:` section for `dopflow-pm` ([PM agent setup](../recipes/pm-agent-setup.md)), both of which dopflow ignores.
+Any other key the format does not declare fails loading, and the error names it with its path, such as `accounts.main.opt-in`.
 [examples/policy.yaml](https://github.com/dop-hq/flow/blob/main/examples/policy.yaml) is a complete example.
 
 Commands to see it:

@@ -15,7 +15,7 @@ from collections.abc import Collection, Mapping, Sequence
 from fnmatch import fnmatchcase
 from typing import Literal, Protocol, get_args
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dopflow.protocols import CanonicalStatus, StatusRule, Task, TaskProvider
 
@@ -41,6 +41,8 @@ class IntakeConfig(BaseModel):
     """Which tasks dopflow picks up: a canonical status in `status`, every label in `labels`, and
     no label in `exclude_labels`."""
 
+    model_config = ConfigDict(extra="forbid")
+
     status: list[CanonicalStatus] = Field(default_factory=lambda: ["ready"])  # type: ignore[arg-type]
     labels: list[str] = Field(default_factory=list)
     exclude_labels: list[str] = Field(default_factory=list)
@@ -49,6 +51,8 @@ class IntakeConfig(BaseModel):
 class UnitConfig(BaseModel):
     """Which tasks form a unit: each task alone (`task`), by parent task (`parent`), or by a label
     starting with `label_prefix` (`label`). A task without a parent or such a label is its own unit."""
+
+    model_config = ConfigDict(extra="forbid")
 
     by: UnitBy = "task"
     label_prefix: str | None = None

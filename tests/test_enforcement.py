@@ -20,7 +20,7 @@ from dopflow.protocols import CONTRACT_VERSION, RateWindow, SessionRequest, Sess
 from dopflow.schema import PolicySpec, WorkflowSpec
 from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 
-ACCOUNTS = {"main": {"harness": "claude", "model": "sonnet"}}
+ACCOUNTS = {"main": {"harness": "claude"}}
 
 
 def _workflow() -> WorkflowSpec:

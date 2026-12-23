@@ -19,7 +19,7 @@ from dopflow.protocols import SessionRequest, SessionResult
 from dopflow.schema import PolicySpec, WorkflowSpec
 from dopflow.testing import FakeWorkspaceProvider
 
-ACCOUNTS = {"main": {"harness": "claude", "model": "sonnet"}}
+ACCOUNTS = {"main": {"harness": "claude"}}
 FINDINGS = [{"file": "a.py", "line": 1, "severity": "low", "body": "x"}]
 
 PREPARE = "echo base > base.txt && echo committed > committed.txt && mkdir -p new && echo fresh > new/untracked.txt"

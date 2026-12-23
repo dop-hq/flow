@@ -38,6 +38,7 @@
       "type": "object"
     },
     "EdgeSpec": {
+      "additionalProperties": false,
       "description": "Bounded edge triggered by failure or review findings.\n\n`min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings`\nloop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the\nloop ends once an attempt has at least as many blocking findings as the attempt before; a loop\nthat ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on\n(`exhausted: pass`), except that with `fail_severity` an actionable finding at or above\n`fail_severity` still fails the flow as exhausted.\n\n`park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max`\ntimes, the run parks on the failing step instead of failing, and a resume runs that step again.",
       "properties": {
         "goto": {
@@ -163,6 +164,7 @@
       "type": "object"
     },
     "IntakeConfig": {
+      "additionalProperties": false,
       "description": "Which tasks dopflow picks up: a canonical status in `status`, every label in `labels`, and\nno label in `exclude_labels`.",
       "properties": {
         "status": {
@@ -563,6 +565,7 @@
       "type": "object"
     },
     "StepSpec": {
+      "additionalProperties": false,
       "description": "One node inside a named flow.\n\nA `file-tasks` step creates a board task per task draft of the output `from:` names, through the\ntask provider, and delivers the created task IDs, in draft order, as the output `into:` names;\n`labels:` are templates rendered and added to every created task.",
       "properties": {
         "id": {
@@ -932,6 +935,7 @@
       "type": "object"
     },
     "TaskTransitions": {
+      "additionalProperties": false,
       "description": "Board writes per run event. `start`: a fresh run the intake admitted, before the first node\n(the lane becomes the owner); `success`: the run ends ok without landing (after checking met\ncriteria); `landed`: the run ends ok and its `scheduler.land` flow merged the lane (after checking\nmet criteria), and when `landed` is not configured such a run applies `success`; `failure`: the\nrun fails and no loop ran out (a failed landing included); `exhausted`: a bounded loop ran out\nand failed the run; `parked`: a node delivered `task.park`, which ends the run without failing\nit (`transition.reason` and `transition.kind` carry the park's). An event set to null, and\n`failure`, `exhausted` and `parked` by default, write nothing.",
       "properties": {
         "start": {
@@ -1003,6 +1007,7 @@
       "type": "object"
     },
     "UnitConfig": {
+      "additionalProperties": false,
       "description": "Which tasks form a unit: each task alone (`task`), by parent task (`parent`), or by a label\nstarting with `label_prefix` (`label`). A task without a parent or such a label is its own unit.",
       "properties": {
         "by": {
@@ -1073,6 +1078,7 @@
       "type": "object"
     }
   },
+  "additionalProperties": false,
   "description": "Root schema of workflow.yaml.",
   "properties": {
     "version": {

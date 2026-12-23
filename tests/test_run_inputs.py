@@ -179,7 +179,7 @@ def _dop_run(tmp_path: Path, wf_file: Path, pol_file: Path, runs: Path) -> RunSt
 
 def test_dop_run_copies_and_hashes_the_workflow_and_policy_files(tmp_path: Path) -> None:
     pol_file = tmp_path / "policy.yaml"
-    pol_file.write_text(yaml.safe_dump({"accounts": {"main": {"harness": "claude", "model": "sonnet"}}}), "utf-8")
+    pol_file.write_text(yaml.safe_dump({"accounts": {"main": {"harness": "claude"}}}), "utf-8")
     variants = []
     for n, cmd in enumerate(("true", "echo variant-b")):
         wf_file = tmp_path / f"wf-{n}" / "workflow.yaml"

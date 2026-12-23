@@ -16,6 +16,8 @@ Commands to see a workflow:
 
 ## Top-level keys
 
+A key the format does not declare fails validation, and the error names it with its path, such as `flows.build.0.on_finding`.
+
 - `name`: the workflow's name (required).
 - `description`: what the workflow does, for the people who read it ([Descriptions](#descriptions)).
 - `entry`: the flow a run starts with (default `build`).
@@ -151,11 +153,34 @@ Step keys:
 - `description`: what the step does in its flow, for the people who read the workflow ([Descriptions](#descriptions)).
 - `when`: an expression; the step runs only when it holds.
   A bare name holds when its value is true, a non-empty string or a non-empty list, such as `when: "fix.created"`.
-  A condition has no parentheses: `and` binds tighter than `or`, so `a and (b or c)` is written `a and b or a and c`.
+  The grammar is in [Conditions](#conditions).
 - `lock`: as on a module.
 - `on_fail` and `on_findings`: edges (see [Edges and loops](#edges-and-loops)).
 
 `conflict_rule` is a task setting; on a step it fails validation ([tasks.md](tasks.md)).
+A `subflow` or `pool` step takes no `on_fail` or `on_findings`; an edge belongs on a step of the flow it runs.
+
+### Conditions
+
+A step's `when` and an edge's `when` share one grammar, and `dop validate` and the engine read it with the same parser.
+
+```
+condition := clauses ("or" clauses)*
+clauses   := clause ("and" clause)*
+clause    := "not"* value [("==" | "!=" | "in") value]
+value     := quoted string | integer | true | false | none | name
+```
+
+- A name is a dotted lookup such as `diagnosis.verdict`.
+- A string is quoted with `'` or `"` and has no escapes; what it holds is its value, `and`, `or` and parentheses included.
+- `true`, `false` and `none` are read in any case; `and`, `or`, `not` and `in` are lower case.
+- A clause without an operator holds when its value is true, a non-empty string or list, or a number other than 0.
+- `a in b` holds when `b` is a list that holds `a`; it does not search inside a string.
+- `not` negates the whole clause: `not 'docs' in task.labels` holds for a task without the label.
+- There are no parentheses: `and` binds tighter than `or`, so `a and (b or c)` is written `a and b or a and c`.
+
+Anything else fails validation: `not in`, `<`, `<=`, `>`, `>=`, `=`, `&&`, `||`, `!`, decimals and list literals are no part of the grammar.
+A comparison of a number against a bound is made by an `exec` node that declares its answer as an output.
 
 ### Descriptions
 
@@ -667,6 +692,7 @@ Any node may declare `task.park`, which parks the task and ends the run ([tasks.
 ## Edges and loops
 
 `on_fail` and `on_findings` on a step are bounded edges.
+A module step takes both; `on_findings` needs the module to declare a findings output (`<module>.findings`), since no other module delivers findings.
 Each sets exactly one of `goto: <step>` (a step in the same flow) and `call: <module or flow>`, and `max` (at least 1), how often the edge may be taken.
 An attempt number is the index of a node's execution within one run, used by replay, per-attempt files and snapshot refs.
 A round count belongs to `(task, node, edge kind)` across runs: with `rounds.across_runs: keep` (the default), a new run starts each edge's round count at the cumulative count the task's latest earlier run reached, so `max` holds over a new `dop run`.
@@ -736,12 +762,14 @@ modules:
 `dop validate` loads the workflow and checks, among others:
 
 - the entry flow and the `scheduler.land` flow exist, and the land flow is not the entry flow;
-- every flow has at least one step, step ids are unique per flow, and every `use`, `run`, `goto`, `call` and `then` names something that exists;
+- every key is one the format declares;
+- every flow has at least one step, step ids are unique per flow (a step without `id` takes its module's name, else its flow's), and every `use`, `run`, `goto`, `call` and `then` names something that exists;
 - every `tasks.comments` node is a step or module of the workflow;
 - `rounds.across_runs` is `keep` or `reset`, and `resume.on_change` is `warn` or `stop`;
 - no optional output steers;
 - no `when:` or edge condition compares an enum output to a literal outside its enum;
-- no `when:` or edge condition holds a parenthesis outside a quoted literal, since a condition has no grouping;
+- every `when:` and edge condition is within the grammar of [Conditions](#conditions);
+- a step with `on_findings` runs a module that declares a findings output, and no `subflow` or `pool` step has `on_fail` or `on_findings`;
 - with `--policy`, no policy experiment shares its name with an `experiment.<name>` output ([Recorded outputs and experiment arms](#recorded-outputs-and-experiment-arms));
 - every output name is well formed, stays out of the engine's reserved context names, and does not sit inside another declared output ([Reading outputs](#reading-outputs)); a `file-tasks` step's `into` counts as an output;
 - every `file-tasks` step reads, as `from`, a required output that an earlier step's module declares ([Filing tasks](#filing-tasks));
