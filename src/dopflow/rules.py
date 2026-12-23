@@ -103,7 +103,6 @@ class BuiltinRules:
         self.intake_config = intake or IntakeConfig()
         self.unit_config = units or UnitConfig()
         self.conflict_rule = conflict_rule
-        self._warned_missing_deps: set[tuple[str, str]] = set()
 
     def canonical_status(
         self, board_status: str, labels: Sequence[str], status_map: Mapping[str, str | Sequence[str]]
@@ -157,44 +156,21 @@ class BuiltinRules:
         for dep in task.dependencies:
             other = by_id.get(dep)
             if other is None:
-                if provider is not None:
-                    try:
-                        other = provider.get_task(dep)
-                    except KeyError:
-                        if (task.id, dep) not in self._warned_missing_deps:
-                            self._warned_missing_deps.add((task.id, dep))
-                            log.warning(
-                                "task %s: dependency %s not found on board or via provider; treating as met",
-                                task.id,
-                                dep,
-                            )
-                        continue
-                    except Exception as exc:  # noqa: BLE001 - whether the dependency is met is unknown
-                        return f"dependency {dep} cannot be read: {exc}"
-                    if other.status == "done":
-                        if other.meta.get("archived"):
-                            log.info(
-                                "task %s: dependency %s resolved as archived (done); treating as met",
-                                task.id,
-                                dep,
-                            )
-                        else:
-                            log.info(
-                                "task %s: dependency %s resolved via provider (done); treating as met",
-                                task.id,
-                                dep,
-                            )
-                        continue
-                    return f"dependency {dep} is {other.status}, not done"
-                if (task.id, dep) not in self._warned_missing_deps:
-                    self._warned_missing_deps.add((task.id, dep))
-                    log.warning(
-                        "task %s: dependency %s is not on the active board and no provider lookup is available; "
-                        "treating as met",
+                if provider is None:
+                    return f"dependency {dep} not found on the board"
+                try:
+                    other = provider.get_task(dep)
+                except KeyError:
+                    return f"dependency {dep} not found on the board"
+                except Exception as exc:  # noqa: BLE001 - whether the dependency is met is unknown
+                    return f"dependency {dep} cannot be read: {exc}"
+                if other.status == "done":
+                    log.info(
+                        "task %s: dependency %s resolved %s (done); treating as met",
                         task.id,
                         dep,
+                        "as archived" if other.meta.get("archived") else "via provider",
                     )
-                continue
             if other.status != "done":
                 return f"dependency {dep} is {other.status}, not done"
         if self.conflict_rule == "hard-paths":

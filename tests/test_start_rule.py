@@ -65,19 +65,21 @@ def test_archived_non_done_dependency_blocks_as_usual() -> None:
     assert BuiltinRules().start(task, [task], [], provider=provider) == "dependency TASK-10 is in_review, not done"
 
 
-def test_missing_dependency_via_provider_keyerror_is_met_with_warning(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("with_provider", [True, False])
+def test_a_dependency_that_is_not_found_holds_the_task(with_provider: bool) -> None:
     task = _t("C", deps=["TASK-404"])
-    provider = _LookupProvider([task])
-    with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
-        assert BuiltinRules().start(task, [task], [], provider=provider) is None
-    assert any(r.levelno == logging.WARNING and "TASK-404" in r.message for r in caplog.records)
+    provider = _LookupProvider([task]) if with_provider else None
+    assert BuiltinRules().start(task, [task], [], provider=provider) == "dependency TASK-404 not found on the board"
 
 
-def test_missing_dependency_without_provider_is_met_with_warning(caplog: pytest.LogCaptureFixture) -> None:
-    task = _t("C", deps=["TASK-404"])
-    with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
-        assert BuiltinRules().start(task, [task], []) is None
-    assert any(r.levelno == logging.WARNING and "TASK-404" in r.message for r in caplog.records)
+def test_a_dependency_the_board_cannot_read_holds_the_task() -> None:
+    class _Unreadable(FakeTaskProvider):
+        def get_task(self, task_id: str) -> Task:
+            raise RuntimeError("disk on fire")
+
+    task = _t("C", deps=["TASK-1"])
+    reason = BuiltinRules().start(task, [task], [], provider=_Unreadable([task]))
+    assert reason == "dependency TASK-1 cannot be read: disk on fire"
 
 
 def test_start_order_passes_provider_for_absent_dependencies() -> None:
@@ -92,20 +94,11 @@ def test_start_order_passes_provider_for_absent_dependencies() -> None:
     assert [(t.id, reason) for t, reason in waiting] == [("T-2", "dependency A-OPEN is todo, not done")]
 
 
-def test_start_order_with_multiple_lanes_warns_once_per_missing_dependency(caplog: pytest.LogCaptureFixture) -> None:
-    t1 = _t("T-1", paths=["src/a.py"])
-    t2 = _t("T-2", deps=["TASK-404"], paths=["src/a.py"])
-    t3 = _t("T-3", deps=["TASK-404"], paths=["src/b.py"])
-    board = [t1, t2, t3]
-    provider = _LookupProvider(board)
-    rules = BuiltinRules()
-    with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
-        start_order(board, board, [], rules, lanes=3, provider=provider)
-        start_order(board, board, [], rules, lanes=3, provider=provider)
-    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 2
-    assert sum("T-2" in m and "TASK-404" in m for m in warnings) == 1
-    assert sum("T-3" in m and "TASK-404" in m for m in warnings) == 1
+def test_start_order_fills_the_lanes_past_a_task_whose_dependency_is_not_found() -> None:
+    board = [_t("T-1"), _t("T-2", deps=["TASK-404"]), _t("T-3")]
+    started, waiting = start_order(board, board, [], BuiltinRules(), lanes=2, provider=_LookupProvider(board))
+    assert [t.id for t in started] == ["T-1", "T-3"]
+    assert [(t.id, reason) for t, reason in waiting] == [("T-2", "dependency TASK-404 not found on the board")]
 
 
 def test_dependencies_apply_with_conflict_rule_none() -> None:
@@ -224,7 +217,7 @@ def test_validate_fails_on_a_step_level_conflict_rule(tmp_path: Path) -> None:
 # ------------------------------------------------------------------ dop plan (AC #4)
 
 
-def test_plan_lists_admitted_tasks_that_wait_and_why(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_plan_lists_admitted_tasks_that_wait_and_why(tmp_path: Path) -> None:
     wf = _workflow(tmp_path, {})
     tasks_file = tmp_path / "tasks.yaml"
     tasks_file.write_text(
@@ -241,19 +234,17 @@ def test_plan_lists_admitted_tasks_that_wait_and_why(tmp_path: Path, caplog: pyt
         ),
         encoding="utf-8",
     )
-    with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
-        res = CliRunner().invoke(
-            app,
-            ["plan", str(wf), "--tasks", str(tasks_file), "--repo", str(tmp_path), "--runs-dir", str(tmp_path / "r")],
-            env={"COLUMNS": "200"},
-        )
+    res = CliRunner().invoke(
+        app,
+        ["plan", str(wf), "--tasks", str(tasks_file), "--repo", str(tmp_path), "--runs-dir", str(tmp_path / "r")],
+        env={"COLUMNS": "200"},
+    )
     assert res.exit_code == 0, res.output
     assert "Admitted, waiting to start:" in res.output
-    assert "T-2: dependency T-9" not in res.output
+    assert "T-2: dependency T-9 not found on the board" in res.output
     assert "T-3: path src/pkg/mod.py overlaps src/pkg of running task T-1" in res.output
     assert "T-4: dependency T-1 is in_progress, not done" in res.output
-    assert "Task: T-2" in res.output
-    assert any(r.levelno == logging.WARNING and "T-9" in r.message for r in caplog.records)
+    assert "Task: T-5" in res.output
 
 
 def _plan_wave(tmp_path: Path, tasks: list[dict[str, object]], concurrency: int) -> str:

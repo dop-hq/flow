@@ -492,10 +492,10 @@ def test_backlog_md_start_rule_resolves_archived_and_missing_dependencies(
         == "dependency TASK-0002 is in_review, not done"
     )
 
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="dopflow.rules"):
-        assert rules.start(provider.get_task("TASK-0012"), board, [], provider=provider) is None
-    assert any(r.levelno == logging.WARNING and "TASK-9999" in r.message for r in caplog.records)
+    assert (
+        rules.start(provider.get_task("TASK-0012"), board, [], provider=provider)
+        == "dependency TASK-9999 not found on the board"
+    )
 
 
 def test_a_dependency_in_completed_counts_by_its_status_and_a_broken_file_holds_the_task(

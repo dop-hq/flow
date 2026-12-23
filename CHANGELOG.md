@@ -73,6 +73,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Changed
 
+- A task whose dependency is not found on the board, such as a draft, a mistyped or a deleted ID, waits with that reason.
+  It used to start with a warning in the log.
+  Migration: remove dependencies on deleted tasks from the tasks that still name them; `dop plan` lists each waiting task with its reason.
+
 - A `when:` or edge condition with a parenthesis outside a quoted literal fails `dop validate` and the start of `dop run`, naming the flow, step and condition.
   Such a condition was never grouped: `a and (b or c)` read the names `(b` and `c)`, which are `None`, so it was false for every run.
   Write it without parentheses, `and` binding tighter than `or`: `a and b or a and c`.
