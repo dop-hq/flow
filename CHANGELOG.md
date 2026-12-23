@@ -198,7 +198,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - `backlog-md` finds finished tasks in `.backlog/completed/`, where Backlog.md 2.0 moves them when they are archived or cleaned up, so a dependency on one resolves by its status instead of as missing.
   A task written during a run and moved there before the board commit enters that commit.
 
-- A task whose dependency cannot be read, such as one with a broken file in `.backlog/completed/` or `.backlog/archive/tasks/`, waits with the error as its reason.
+- A task whose dependency cannot be read, such as one whose task file on a `backlog-md` board does not parse, waits with the error as its reason.
 
 - `backlog-md` reads and creates tasks under the board's `task_prefix` (`backlog.config.yml` or `config.yml`, default `task`).
   A board with another prefix needs no configuration in the workflow, and a board config that cannot be read is an error.

@@ -419,6 +419,10 @@ class BacklogMdProvider:
     def _task_files(self) -> list[Path]:
         return self._task_files_in(self.board_dir / "tasks")
 
+    def _file_key(self, path: Path) -> str:
+        """The key of the ID a task file's name starts with."""
+        return self._id_key(path.stem.split(" ")[0])
+
     def _find_in(self, directory: Path, key: str) -> Task | None:
         """The task in `directory` whose file name carries `key`. Only that file is read: `completed/`
         and `archive/tasks/` hold every task the board is done with.
@@ -427,7 +431,7 @@ class BacklogMdProvider:
             BacklogError: the file does not read as a task.
         """
         for path in self._task_files_in(directory):
-            if self._id_key(path.stem.split(" ")[0]) != key:
+            if self._file_key(path) != key:
                 continue
             try:
                 return self._read_task(path)
@@ -471,6 +475,9 @@ class BacklogMdProvider:
         task = self._tasks.get(key)
         if task is not None:
             return task
+        for path, problem in self.problems:
+            if self._file_key(path) == key:
+                raise BacklogError(f"cannot read {path}: {problem}")
         completed = self._find_in(self.board_dir / "completed", key)
         if completed is not None:
             return completed

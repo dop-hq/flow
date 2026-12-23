@@ -109,7 +109,7 @@ When a dependency ID is absent from the active board list, dopflow looks it up t
 
 - if found with status `done`, it counts as met and dopflow logs an `INFO` message (naming archived tasks);
 - if found with any other status, it blocks the task as usual;
-- if `get_task` raises any error but `KeyError`, such as for a task file in `.backlog/completed/` or `.backlog/archive/tasks/` that does not parse, the task waits and the reason names the error;
+- if `get_task` raises any error but `KeyError`, such as for a task file of the board that does not parse, the task waits and the reason names the error;
 - if `get_task` raises `KeyError` or no provider lookup is available, it counts as met and dopflow logs a `WARNING` so typos or deleted IDs remain visible without blocking.
 
 Two paths overlap when they are equal, one is a directory prefix of the other, or a glob matches the other.
