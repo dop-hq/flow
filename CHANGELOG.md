@@ -26,6 +26,13 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- Every decision of a step's or an edge's `when:` is journaled as `when_evaluated`, and a resumed run reads it back. A module step that has not passed (failed, or its findings sent back) runs when the flow comes back to it, whatever its `when:` says.
+  An older dopflow cannot read a journal that holds `when_evaluated`.
+  Nothing needs migrating.
+
+- `{{attempt.start_head}}` names the lane's HEAD from when the node first started since it last completed. `dopflow.yaml`'s `rebase` compares against it, so a rebase repeated after a crash still triggers the land gate.
+  Migration: a copy of that `rebase` command takes `before={{attempt.start_head}}`, falling back to `git rev-parse HEAD`.
+
 - A route in `policy.yaml` takes `fallback:` (last-resort accounts), and so does each of its `after:` branches; a task label `impl-model:<account or model>` selects the `after:` branch when no earlier agent node ran in the pass.
   `TierRouteRead` gains `fallback` and `after`, and `dopflow.plugin` exports `AfterRouteRead`.
   `CONTRACT_VERSION` is `4.2` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` or `4.1` keep loading.

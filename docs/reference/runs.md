@@ -140,6 +140,10 @@ A resumed run continues an interrupted step and creates only the drafts no `task
 A `switch` step journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before its target flow's first node.
 A resumed run continues in the journaled target flow without repeating finished nodes.
 
+Each decision of a step's or an edge's `when` journals `when_evaluated`: `node_id`, `flow`, `step_id`, `edge` (`on_fail` or `on_findings`, absent for the step's own `when`), `when` (the expression), `holds`, and `forced`, true when it holds without being evaluated ([workflow.md](workflow.md#when-a-condition-is-decided)).
+A resumed run reads the decisions back in order and evaluates a `when` only where the journal holds none.
+The next attempt of a step that parked the run, or of a node that failed a resumed wave, decides anew whatever was decided after the earlier attempt started.
+
 Each live board write from an agent session through `dop board` ([tasks.md](tasks.md#agent-board-channel)) journals a `board_write` event (`node_id`, `task_id`, `attempt`, `op`, `target_task_id`, `request_key`, `result`, `labels_dropped`, `ok` and `error` when failed).
 When an interrupted execution resumes, the broker matches incoming requests by `op` and `request_key` against the execution's successful `board_write` events and returns the recorded `result` without repeating the write on the board.
 
@@ -309,6 +313,7 @@ A wave run of another workflow, interrupted or failed, is not continued: it bloc
 A resume appends a `run_started` with `resumed: true` and the wave's units to the wave journal.
 The wave's steps replay from the journal as any run's do: a step that ended returns its journaled outputs and runs nothing, and an interrupted one continues with its session.
 A failed wave run also runs again the node whose failure ended it, continuing its session, where any other failed node replays as failed.
+A gate or review that did not pass runs again whatever its `when` says at the resume, since the journaled decision stands ([workflow.md](workflow.md#when-a-condition-is-decided)).
 The rerun is the node's next [attempt](#attempt-references): after a failed `implement#1` it is `implement#2`, with its own prompt, log, output directory and snapshots, and `#1` stays in the journal as it ended.
 It does not repeat the board writes and drafts the failed attempt made, and the edge rounds taken stay spent.
 For `stop_on_stagnation` and `{{attempt.previous_findings}}` the attempt before it is the one before the failed attempt ([workflow.md](workflow.md#edges-and-loops)).

@@ -199,7 +199,10 @@ modules:
     type: exec
     outputs: [rebase.moved]
     cmd: |
-      before=$(git rev-parse HEAD) || exit 1
+      # the HEAD from before this node first tried to rebase: an attempt that dop died in may have
+      # moved the lane already
+      before={{attempt.start_head}}
+      [ -n "$before" ] || before=$(git rev-parse HEAD) || exit 1
       git rebase {{base.ref}} || exit $?
       after=$(git rev-parse HEAD) || exit 1
       if [ "$before" != "$after" ]; then

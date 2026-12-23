@@ -621,6 +621,24 @@ class SwitchTakenEvent(_BaseEvent):
     target: str
 
 
+class WhenEvaluatedEvent(_BaseEvent):
+    """A `when:` of step `node_id` was decided for one pass of the step: the step's own, or with
+    `edge` the condition of that edge. A resume reads the decision back instead of evaluating `when`
+    against a state that may have changed."""
+
+    event: Literal["when_evaluated"] = "when_evaluated"
+    node_id: str
+    task_id: str | None = None
+    flow: str
+    step_id: str
+    edge: Literal["on_fail", "on_findings"] | None = None
+    when: str
+    holds: bool
+    forced: bool = False
+    """It holds without being evaluated: the step has not passed, or the journal already holds what
+    the decision led to."""
+
+
 class RoundsCarriedEvent(_BaseEvent):
     """A new run of `task_id` carried its edge round counts over from its latest earlier run
     `from_run`, so `max` holds across runs and a later run reads only this journal."""
@@ -972,6 +990,7 @@ JournalEvent = Annotated[
     | BoardWriteEvent
     | EdgeTakenEvent
     | SwitchTakenEvent
+    | WhenEvaluatedEvent
     | RoundsCarriedEvent
     | WorkDiscardedEvent
     | RoundsResetEvent
@@ -1206,6 +1225,9 @@ def format_event(
             what = f"{ev.node_id} {ev.edge} -> {ev.target} (#{ev.count})"
         case SwitchTakenEvent():
             what = f"{ev.node_id} switch {ev.by}={ev.value!r} -> {ev.target}"
+        case WhenEvaluatedEvent():
+            what = f"{ev.node_id} {f'{ev.edge} ' if ev.edge else ''}when `{ev.when}` "
+            what += ("holds" if ev.holds else "does not hold") + (" (not passed yet)" if ev.forced else "")
         case RoundsCarriedEvent():
             counts = ", ".join(f"{k}={v}" for k, v in sorted(ev.edge_counts.items()))
             what = f"{ev.task_id} carried edge rounds from {ev.from_run}" + (f": {counts}" if counts else "")
@@ -1869,6 +1891,10 @@ class ReplayLog(BaseModel):
     edge_counts: dict[str, int] = Field(default_factory=dict)
     initial_edge_counts: dict[str, int] = Field(default_factory=dict)
     switches: dict[str, list[SwitchTakenEvent]] = Field(default_factory=dict)
+    whens: dict[str, list[WhenEvaluatedEvent]] = Field(default_factory=dict)
+    """The `when_evaluated` events per `when_key`, in the order the walk decided them. Those of a
+    superseded or retried execution that were decided after it started are left out: its next attempt
+    decides anew."""
 
     def rerun_attempts(self, key: str, attempt: int) -> list[int]:
         """The failed attempts directly before attempt `attempt` of `key` that it runs again, in
@@ -1890,6 +1916,11 @@ class ReplayLog(BaseModel):
             if rec.route is not None:
                 return rec.route
         return None
+
+
+def when_key(node_id: str, task_id: str | None, edge: str | None) -> str:
+    """The key of one `when:` of a step: its own, or the condition of its edge `edge`."""
+    return f"{node_key(node_id, task_id)}:{edge or 'step'}"
 
 
 def session_totals(events: list[JournalEvent], session_id: str) -> tuple[int, int, float]:
@@ -1973,6 +2004,12 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     last_ended: ExecutionRecord | None = None  # the execution that terminated last
     failing: ExecutionRecord | None = None  # the failed execution that ended the run
     started: list[ExecutionRecord] = []  # every execution, in start order
+    decided: list[tuple[int, WhenEvaluatedEvent]] = []  # every decision, with how many executions had started
+
+    def forget_decisions_after(execution: ExecutionRecord) -> None:
+        first = next(i for i, rec in enumerate(started) if rec is execution)
+        decided[:] = [(n, ev) for n, ev in decided if n <= first or ev.task_id != execution.task_id]
+
     for ev in events:
         if isinstance(ev, NodeWaitingEvent) and ev.parks_step:
             parked = log.executions.get(node_key(ev.node_id, ev.task_id))
@@ -1982,11 +2019,13 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     if rec.task_id == ev.task_id:
                         rec.superseded = True
                         rec.spent_rounds = dict(log.edge_counts)
+                forget_decisions_after(parked[-1])
         elif isinstance(ev, RunCompletedEvent):
             failing = last_ended if not ev.ok and last_ended is not None and last_ended.terminal == "failed" else None
         elif isinstance(ev, RunStartedEvent):
             if ev.resumed and ev.wave_units is not None and failing is not None:
                 failing.retried = True
+                forget_decisions_after(failing)
             failing = None
         elif isinstance(ev, NodeStartedEvent):
             key = node_key(ev.node_id, ev.task_id)
@@ -2064,6 +2103,10 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
             log.edge_counts[ck] = max(log.edge_counts.get(ck, 0), ev.count)
         elif isinstance(ev, SwitchTakenEvent):
             log.switches.setdefault(node_key(ev.node_id, ev.task_id), []).append(ev)
+        elif isinstance(ev, WhenEvaluatedEvent):
+            decided.append((len(started), ev))
+    for _, ev in decided:
+        log.whens.setdefault(when_key(ev.node_id, ev.task_id, ev.edge), []).append(ev)
     for execs in log.executions.values():
         if execs and execs[-1].retried:  # the rerun has not started yet
             execs.append(execs[-1].retry())
@@ -2301,6 +2344,15 @@ class EventJournal:
             ):
                 return ev.prompt_path
         return None
+
+    def start_head(self, node_id: str, task_id: str | None) -> str | None:
+        """The `head` of the first `node_started` of node `node_id` for `task_id` since the node last
+        completed; None when it has not started since, or that start journaled no `head`."""
+        first: NodeStartedEvent | None = None
+        for ev in self._read_tail():
+            if isinstance(ev, NodeStartedEvent | NodeCompletedEvent) and (ev.node_id, ev.task_id) == (node_id, task_id):
+                first = None if isinstance(ev, NodeCompletedEvent) else first or ev
+        return first.head if first is not None else None
 
     def absent(self, node_id: str, task_id: str | None) -> list[str]:
         """The optional outputs the last journaled attempt of node `node_id` left out (`absent` of

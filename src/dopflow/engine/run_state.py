@@ -15,6 +15,8 @@ from dopflow.journal import (
     ReplayLog,
     StickyRoute,
     SwitchTakenEvent,
+    WhenEvaluatedEvent,
+    when_key,
 )
 from dopflow.protocols import Task, Workspace
 
@@ -133,6 +135,11 @@ class LiveRun:
     """Per node key, which journaled execution the walk is at."""
     switch_cursors: dict[str, int] = field(default_factory=dict)
     """Per switch node key, which journaled `switch_taken` event the walk is at."""
+    when_cursors: dict[str, int] = field(default_factory=dict)
+    """Per `when_key`, which journaled `when_evaluated` event the walk is at."""
+    unpassed: set[str] = field(default_factory=set)
+    """Node keys of the module steps whose latest attempt failed or sent the walk back with findings.
+    Such a step runs when the walk comes to it again, whatever its `when:` says."""
     outputs: dict[str, Any] = field(default_factory=dict)
     force_resume_nodes: set[str] = field(default_factory=set)
     """Node keys whose next attempt resumes their session (`session: resume` on an edge)."""
@@ -176,6 +183,26 @@ class LiveRun:
             pos += 1
         self.cursors[nkey] = pos + 1
         return pos + 1, history[pos] if pos < len(history) else None
+
+    def pending_execution(self, nkey: str) -> ExecutionRecord | None:
+        """The journaled execution `next_execution` would hand out, without advancing to it."""
+        history = self.replay.executions.get(nkey, [])
+        pos = self.cursors.get(nkey, 0)
+        while pos < len(history) and (history[pos].superseded or history[pos].retried):
+            pos += 1
+        return history[pos] if pos < len(history) else None
+
+    def holds_switch(self, nkey: str) -> bool:
+        """Whether the journal holds the `switch_taken` the walk would read next."""
+        return self.switch_cursors.get(nkey, 0) < len(self.replay.switches.get(nkey, []))
+
+    def next_when(self, nid: str, edge: str | None) -> WhenEvaluatedEvent | None:
+        """Advance the walk to the next journaled decision of this `when:` of node `nid`, or None."""
+        key = when_key(nid, self.task.id, edge)
+        history = self.replay.whens.get(key, [])
+        pos = self.when_cursors.get(key, 0)
+        self.when_cursors[key] = pos + 1
+        return history[pos] if pos < len(history) else None
 
     def next_switch(self, nkey: str) -> SwitchTakenEvent | None:
         """Advance the walk to the next journaled `switch_taken` of `nkey`, or None."""

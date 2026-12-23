@@ -484,6 +484,58 @@ def test_heads_are_read_through_the_workspace_provider(tmp_path: Path) -> None:
     assert workspace.root in workspace.reads  # the base checkout's HEAD, read through the provider
 
 
+# ------------------------------------------------------------------ a rebase a resume repeats
+
+
+class _Died(BaseException):
+    """Stands for dop dying once a command ended and before the journal holds its end."""
+
+
+@pytest.mark.parametrize("base_moves", [True, False], ids=["base-moved", "base-unmoved"])
+def test_a_rebase_repeated_after_a_crash_still_reports_that_it_moved_the_lane(
+    tmp_path: Path, base_moves: bool
+) -> None:
+    repo = _repo(tmp_path)
+    tasks = _tasks(tmp_path / "tasks.yaml", "T-1")
+    died: list[str] = []
+
+    async def implement(req: SessionRequest) -> str:
+        (req.cwd / "lane.txt").write_text("lane\n", encoding="utf-8")
+        if base_moves:
+            _upstream_commit(repo, {"upstream.txt": "upstream\n"})
+        return "done"
+
+    async def dies_after_the_rebase(cmd: str, cwd: Path, env: dict[str, str], **kwargs: Any) -> ExecResult:
+        result = await default_exec_runner(cmd, cwd, env, **kwargs)
+        if "git rebase" in cmd and "rebase.moved" in cmd and not died:
+            died.append(cmd)
+            raise _Died
+        return result
+
+    harness = FakeHarness({"implement": implement, "review": _review, "commit-message": _commit_message})
+
+    def run() -> Any:
+        engine = _engine(
+            _dopflow_yaml(),
+            tmp_path,
+            tasks,
+            harness,
+            workspace=build_workspace_provider(repo),
+            exec_runner=dies_after_the_rebase,
+        )
+        return asyncio.run(engine.run(only_task="T-1"))
+
+    with pytest.raises(_Died):
+        run()
+    outcome = run()
+
+    assert outcome.ok and outcome.resumed, outcome.error
+    events = _events(outcome)
+    (rebased,) = [e for e in events if isinstance(e, NodeCompletedEvent) and e.node_id == "land/rebase"]
+    assert rebased.outputs == {"rebase.moved": base_moves}
+    assert ("land/gate" in _nodes(events)) is base_moves
+
+
 # ------------------------------------------------------------------ #3 the base moves before the merge
 
 

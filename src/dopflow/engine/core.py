@@ -63,6 +63,7 @@ from dopflow.journal import (
     RunState,
     SwitchTakenEvent,
     UnitPlannedEvent,
+    WhenEvaluatedEvent,
     WorkDiscardedEvent,
     find_resumable_run,
     kept_lane_met_criteria,
@@ -87,7 +88,7 @@ from dopflow.protocols import (
 from dopflow.resets import spend_reset
 from dopflow.routing import PolicyRouter
 from dopflow.rules import PoolIntake, PoolOrder, Rules
-from dopflow.schema import ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
+from dopflow.schema import EdgeSpec, ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
 from dopflow.terminal import Terminal
 from dopflow.unit_plan import PLAN_KEY, LeftOut, PlanRefused, check_plan, parse_plan
 
@@ -1112,6 +1113,94 @@ class StepEngine(
             )
         await self._run_flow(run, flow_name=target)
 
+    def _step_runs(self, run: LiveRun, *, flow_name: str, step: StepSpec) -> bool:
+        """Whether this pass of the walk runs `step`: it has no `when:`, or its `when:` holds. A step
+        that has not passed runs whatever its `when:` says, and so does a pass the journal holds an
+        unfinished or unpassed execution, or a switch, of."""
+        if step.when is None:
+            return True
+        nid = f"{flow_name}/{step.step_id}"
+        nkey = node_key(nid, run.task.id)
+        ran = nkey in run.unpassed
+        rec = run.pending_execution(nkey)
+        if rec is not None:
+            mod = self.workflow.modules.get(step.use or "")
+            ran = ran or rec.terminal != "completed" or bool(rec.outputs.get(_findings_key(mod)))
+        ran = ran or (step.type == "switch" and run.holds_switch(nkey))
+        ctx = self._context(run.task, fresh=run.fresh, outputs=run.outputs, journal=run.journal, ws=run.ws)
+        return self._decide_when(
+            run,
+            expr=step.when,
+            ctx=ctx,
+            flow_name=flow_name,
+            step=step,
+            edge=None,
+            forced=ran,
+        )
+
+    def _edge_holds(
+        self,
+        run: LiveRun,
+        *,
+        edge: EdgeSpec,
+        edge_kind: Literal["on_fail", "on_findings"],
+        flow_name: str,
+        step: StepSpec,
+        ctx: dict[str, Any],
+        cause: str | None = None,
+    ) -> bool:
+        """Whether the `when:` of `edge` lets the walk take it; an edge the journal holds a further
+        taking of is taken."""
+        if edge.when is None:
+            return True
+        ck = f"{node_key(f'{flow_name}/{step.step_id}', run.task.id)}:{edge_kind}"
+        return self._decide_when(
+            run,
+            expr=edge.when,
+            ctx=ctx,
+            flow_name=flow_name,
+            step=step,
+            edge=edge_kind,
+            forced=run.replay.edge_counts.get(ck, 0) > run.edge_counts.get(ck, 0),
+            cause=cause,
+        )
+
+    def _decide_when(
+        self,
+        run: LiveRun,
+        *,
+        expr: str,
+        ctx: dict[str, Any],
+        flow_name: str,
+        step: StepSpec,
+        edge: Literal["on_fail", "on_findings"] | None,
+        forced: bool,
+        cause: str | None = None,
+    ) -> bool:
+        """One decision of a `when:`: the journaled one for this pass, else `expr` evaluated (or True
+        when `forced`) and journaled, so a resume takes the same branch whatever the state is then."""
+        nid = f"{flow_name}/{step.step_id}"
+        recorded = run.next_when(nid, edge)
+        if recorded is not None:
+            return recorded.holds
+        what = "when" if edge is None else f"edge {edge}.when"
+        holds = forced or self._holds(
+            expr, ctx, run.outputs, f"flow '{flow_name}' step '{step.step_id}' {what}", cause=cause
+        )
+        run.journal.append(
+            WhenEvaluatedEvent(
+                node_id=nid,
+                task_id=run.task.id,
+                flow=flow_name,
+                step_id=step.step_id,
+                edge=edge,
+                when=expr,
+                holds=holds,
+                forced=forced,
+            )
+        )
+        return holds
+
     async def _run_flow(self, run: LiveRun, *, flow_name: str) -> None:
         task, outputs = run.task, run.outputs
         steps = self.workflow.flows[flow_name]
@@ -1121,8 +1210,7 @@ class StepEngine(
 
         while idx < len(steps):
             step = steps[idx]
-            ctx = self._context(task, fresh=run.fresh, outputs=outputs, journal=run.journal, ws=run.ws)
-            if not self._holds(step.when, ctx, outputs, f"flow '{flow_name}' step '{step.step_id}' when"):
+            if not self._step_runs(run, flow_name=flow_name, step=step):
                 idx += 1
                 continue
 
@@ -1167,12 +1255,15 @@ class StepEngine(
 
             # Check `on_fail`
             if not succeeded:
+                run.unpassed.add(nkey)
                 edge = step.on_fail
-                if edge is None or not self._holds(
-                    edge.when,
-                    ctx,
-                    outputs,
-                    f"flow '{flow_name}' step '{step.step_id}' edge on_fail.when",
+                if edge is None or not self._edge_holds(
+                    run,
+                    edge=edge,
+                    edge_kind="on_fail",
+                    flow_name=flow_name,
+                    step=step,
+                    ctx=ctx,
                     cause=f"node {nid} failed: {err_msg}" if err_msg else f"node {nid} failed",
                 ):
                     raise _FlowFailure(err_msg or f"node {nid} failed")
@@ -1198,8 +1289,8 @@ class StepEngine(
             findings = node_outputs.get(findings_key)
             if isinstance(findings, list) and findings and step.on_findings is not None:
                 edge = step.on_findings
-                if self._holds(
-                    edge.when, ctx, outputs, f"flow '{flow_name}' step '{step.step_id}' edge on_findings.when"
+                if self._edge_holds(
+                    run, edge=edge, edge_kind="on_findings", flow_name=flow_name, step=step, ctx=ctx
                 ) and self._findings_loop_goes_on(
                     run,
                     edge=edge,
@@ -1211,6 +1302,7 @@ class StepEngine(
                     nkey=nkey,
                     attempt=run.cursors.get(nkey, 1),
                 ):
+                    run.unpassed.add(nkey)
                     next_idx = await self._take_edge(
                         run,
                         edge_kind="on_findings",
@@ -1228,6 +1320,8 @@ class StepEngine(
                         pending_then_target = (edge.goto, edge.then)
                     idx = next_idx
                     continue
+
+            run.unpassed.discard(nkey)
 
             # Honor `goto … then: <step_or_module>` once the goto target finishes
             if pending_then_target is not None and pending_then_target[0] == step.step_id:

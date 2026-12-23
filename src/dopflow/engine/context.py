@@ -355,6 +355,20 @@ class _LazyWave(dict[str, Any]):
         return super().__getitem__(key)
 
 
+class _LazyAttempt(dict[str, Any]):
+    """The `attempt` section of a node: `start_head` is read at its first lookup, so git runs only
+    when a template names it."""
+
+    def __init__(self, values: dict[str, Any], load: Callable[[], str | None]) -> None:
+        super().__init__({**values, "start_head": None})
+        self._load = load
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "start_head" and super().__getitem__(key) is None:
+            self[key] = self._load() or ""
+        return super().__getitem__(key)
+
+
 class _LazyDiff(dict[str, Any]):
     """The `diff` section: the figures a node delivered until the first lookup, then the engine's
     own, read from the workspace provider once (git runs only when a template or `when:` asks)."""
@@ -444,7 +458,9 @@ class ContextMixin(EngineHost):
         also offers `attempt.ref`, `attempt.node` and `attempt.number`, and with `node` (the node id
         and its module) `attempt.previous_findings`: the findings output the node's previous attempt
         in this run delivered, `[]` on its first attempt, and `attempt.full_prompt`: the absolute path
-        of the prompt file the node last sent in full for this task, empty before the first.
+        of the prompt file the node last sent in full for this task, empty before the first, and
+        `attempt.start_head`: the lane's HEAD when the node first started since it last completed, so
+        an attempt that repeats an unfinished or failed one reads the HEAD from before it.
         `reruns` are the failed attempts this one runs again: the previous attempt is the one
         before them."""
         extra = _lane_context(ws) if ws is not None else {}
@@ -463,6 +479,10 @@ class ContextMixin(EngineHost):
                 extra["attempt"]["previous_findings"] = previous or []
                 full = journal.last_full_prompt(nid, task.id)
                 extra["attempt"]["full_prompt"] = str((journal.run_dir / full).resolve()) if full else ""
+                extra["attempt"] = _LazyAttempt(
+                    extra["attempt"],
+                    lambda: journal.start_head(nid, task.id) or (self._head_of(ws) if ws is not None else None),
+                )
         ctx = _task_context(
             task,
             fresh=fresh,

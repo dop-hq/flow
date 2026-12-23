@@ -280,6 +280,8 @@ So the gate after a clean rebase has `on_fail: {call: repair-lane, then: base-cl
 - the repair is committed.
 
 `land/gate` has `when: rebase.moved`: after a rebase that moved nothing ("is up to date") it is skipped.
+`rebase` compares HEAD with `{{attempt.start_head}}`, the HEAD from when the node first started since it last completed ([workflow.md](workflow.md#placeholders)).
+So a rebase that a resume repeats, because dopflow died after it moved the lane, still reports `rebase.moved` and the gate runs.
 The skip is safe because `build/gate` already checked what `land/gate` would check: the `gate` module first marks the files `scripts/commit.sh` will commit with `git add --intent-to-add` (`scripts/intent-to-add.sh`; ignored files stay unmarked), so a git-based check such as `git grep` sees a new, still untracked file at `build/gate`, and the committed tree is the tree the gate checked.
 
 The flow ends with the lane gated green, so `base-clean` and the merge follow as after a clean rebase.

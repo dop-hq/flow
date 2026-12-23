@@ -189,7 +189,6 @@ flows:
 
   build:
     - use: local-gate
-      when: "run.fresh"
     - use: prepare
     - use: baseline-verify
     - id: build-lanes

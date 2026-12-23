@@ -151,7 +151,7 @@ Step keys:
 
 - `id`: the step's name, unique in its flow (default: the module name, else the flow it runs).
 - `description`: what the step does in its flow, for the people who read the workflow ([Descriptions](#descriptions)).
-- `when`: an expression; the step runs only when it holds.
+- `when`: an expression; the step runs only when it holds, and a step that has not passed runs whatever it says ([When a condition is decided](#when-a-condition-is-decided)).
   A bare name holds when its value is true, a non-empty string or a non-empty list, such as `when: "fix.created"`.
   The grammar is in [Conditions](#conditions).
 - `lock`: as on a module.
@@ -181,6 +181,29 @@ value     := quoted string | integer | true | false | none | name
 
 Anything else fails validation: `not in`, `<`, `<=`, `>`, `>=`, `=`, `&&`, `||`, `!`, decimals and list literals are no part of the grammar.
 A comparison of a number against a bound is made by an `exec` node that declares its answer as an output.
+
+### When a condition is decided
+
+A step's `when` is decided each time the flow comes to the step, and an edge's `when` each time the step ends in a way the edge applies to.
+The engine journals every decision (`when_evaluated`), and a resumed run reads it back instead of evaluating the condition again, so a resume takes the branches the run took even when the diff, the task or `run.fresh` has changed since.
+
+A module step has not passed while its latest attempt failed, or delivered findings that its `on_findings` edge sent back.
+Such a step runs when the flow comes back to it, without its `when` being evaluated, so a gate or a review is never skipped before it passes:
+
+```mermaid
+stateDiagram-v2
+    [*] --> decided: the flow comes to the step
+    decided --> skipped: when does not hold
+    decided --> attempt: when holds
+    attempt --> passed: ok, nothing sent back
+    attempt --> not_passed: failed, or on_findings taken
+    not_passed --> attempt: the flow comes back, when is not evaluated
+    passed --> decided: the flow comes back
+    skipped --> decided: the flow comes back
+```
+
+For example, a review with `when: diff.touches_tests` that sends its findings back runs again after the fix, also when the fix removed the test.
+A pass the journal holds no decision of runs as well when the journal holds its attempt unfinished, failed or with findings, its `switch_taken`, or a further taking of the edge.
 
 ### Descriptions
 
@@ -577,6 +600,8 @@ A prompt or command can also read:
   A failed attempt that a [wave resume](runs.md#wave-resume) runs again is passed over.
 - `{{attempt.full_prompt}}`: the absolute path of the prompt file its own node last sent in full for this task in this run, empty before the first start ([Prompts](#prompts)).
 - `{{attempt.ref}}`, `{{attempt.node}}` and `{{attempt.number}}`: its own attempt ([runs.md](runs.md)).
+- `{{attempt.start_head}}`: the lane's HEAD when its own node first started since it last completed in this run, empty when the workspace provider resolves none.
+  An attempt that a resume repeats, or that follows a failed one, reads the HEAD from before the earlier try, so a command can tell what moved although dopflow died before journaling the end of the command that moved it.
 - `{{base.ref}}`: the base the lane was cut from, to diff against (`--base-ref`; `HEAD` reads as the branch the base checkout is on).
 - `{{base.dir}}`: the base checkout.
 - `{{lane.branch}}`: the lane's branch.
@@ -701,7 +726,7 @@ Further keys:
 
 - `then: <step>`: with `call`, where the flow continues once the called flow ends ok.
 - `session: resume`: with `goto`, the target step continues its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)).
-- `when`: an expression; the edge is taken only when it holds.
+- `when`: an expression; the edge is taken only when it holds, and a resume keeps the decision ([When a condition is decided](#when-a-condition-is-decided)).
 - `park: true`: on an `on_fail` edge with `call`, the run parks on the failing step instead of failing when the called module or flow fails, or when the edge was already taken `max` times ([Parking on a failed step](#parking-on-a-failed-step)).
 
 `on_fail` is taken when the step fails.
