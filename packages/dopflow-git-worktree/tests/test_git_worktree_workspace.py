@@ -553,3 +553,26 @@ def test_an_existing_branch_is_acquired_without_a_base_ref_that_resolves(tmp_pat
     assert provider.acquire_branch("integration", "gone").path == ws.path
     with pytest.raises(GitError, match="'gone' does not resolve"):
         provider.acquire_branch("integration-2", "gone")
+
+
+def test_untracked_files_are_kept_when_show_untracked_files_is_no(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "config", "status.showUntrackedFiles", "no")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-untracked", "main")
+    new_file = ws.path / "new.txt"
+    new_file.write_text("keep me\n", encoding="utf-8")
+
+    assert provider.dirty(ws) is True
+    assert provider.describe("lane-untracked").dirty is True
+
+    res = provider.release(ws)
+    assert not res.released and "uncommitted changes" in res.reason
+    assert ws.path.exists()
+    assert new_file.read_text(encoding="utf-8") == "keep me\n"
+
+    kept = provider.reset(ws, base_sha, "untracked-reset")
+    assert kept == ["refs/dop/kept/untracked-reset-wip"]
+    assert _git(repo, "show", f"{kept[0]}:new.txt") == "keep me"
+    assert not new_file.exists()

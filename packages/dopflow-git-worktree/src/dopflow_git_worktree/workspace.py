@@ -306,7 +306,7 @@ class GitWorktreeProvider:
         path = self.lane_path(lane)
         if not (path.exists() and path.resolve() in self._registered_worktrees()):
             return WorktreeState(lane=lane, path=path, exists=False, branch=self.lane_branch(lane))
-        status = self._out(["status", "--porcelain"], path)
+        status = self._out(["status", "--porcelain", "--untracked-files=normal"], path)
         ahead: int | None = None
         if base_ref:
             count = self._out(["rev-list", "--count", f"{base_ref}..HEAD"], path)
@@ -364,7 +364,7 @@ class GitWorktreeProvider:
 
     def _keep_wip(self, ws: Workspace, label: str) -> str | None:
         """Commit tracked + untracked changes onto `refs/dop/kept/<label>-wip` via a temporary index."""
-        status = self._run(["status", "--porcelain"], ws.path)
+        status = self._run(["status", "--porcelain", "--untracked-files=normal"], ws.path)
         if status.returncode != 0:
             raise KeepError(f"git status failed: {status.stderr.strip()}")
         if not status.stdout.strip():
@@ -433,7 +433,7 @@ class GitWorktreeProvider:
 
     def dirty(self, ws: Workspace) -> bool | None:
         """Whether `ws.path` holds uncommitted changes (staged, unstaged or untracked); None when git fails."""
-        status = self._run(["status", "--porcelain"], ws.path)
+        status = self._run(["status", "--porcelain", "--untracked-files=normal"], ws.path)
         if status.returncode != 0:
             return None
         return bool(status.stdout.strip())
@@ -629,7 +629,7 @@ class GitWorktreeProvider:
         current = self._out(["symbolic-ref", "-q", "--short", "HEAD"], path)
         if current != branch:
             return kept(f"the worktree is on {current or 'a detached HEAD'}, not on {branch}")
-        status = self._run(["status", "--porcelain"], path)
+        status = self._run(["status", "--porcelain", "--untracked-files=normal"], path)
         if status.returncode != 0:
             return kept(f"git status failed: {status.stderr.strip()}")
         if status.stdout.strip():
