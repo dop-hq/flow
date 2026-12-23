@@ -2,6 +2,9 @@
 
 Two verified `agy` quirks are handled here:
 
+A failed session counts as an account limit only when agy's own report says so (`LIMIT_TEXT` in
+the result's `error` or on stderr); the model's answer is no such signal.
+
 a) For longer commands `agy` prefixes `Duration: …` before `Command exited with code N.\\n\\nCommand
    output:\\n…`; `parse_agy_command_output` reads exit code and body with and without that line.
 b) Permission denials surface in `tool_info.error.message` as `denied by pre-tool hook` / `denied by hook` /
@@ -215,7 +218,7 @@ class AgyStreamSummary:
         ok = last is not None and not is_error and returncode == 0
         end_kind = "ok"
         if not ok:
-            if LIMIT_TEXT.search(f"{error or ''}\n{text}\n{stderr}"):
+            if LIMIT_TEXT.search(f"{error or ''}\n{stderr}"):  # agy's own report, never the answer
                 end_kind = "limit"
             elif ended_by_cancel(returncode):
                 end_kind = "cancelled"
@@ -485,7 +488,11 @@ class AgyHarness:
 
     def read_usage(self, bucket: str | None = None) -> RateWindow | None:
         """The window of `bucket` in `agy usage`; None without a bucket: agy's report has no
-        window that stands for the whole account."""
+        window that stands for the whole account.
+
+        Raises:
+            UsageUnreadable: `agy usage` failed or its answer is not recognised (`AgyUsageReader`).
+        """
         if not bucket:
             return None
         reader = self.usage_reader or AgyUsageReader()

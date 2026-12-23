@@ -1,4 +1,7 @@
-"""`agy usage` quota reader: parses the `gemini` and `claude` buckets into `RateWindow`s (60 s cache)."""
+"""`agy usage` quota reader: parses the `gemini` and `claude` buckets into `RateWindow`s (60 s cache).
+
+A failed read is cached as long as an answer and raises `UsageUnreadable`.
+"""
 
 from __future__ import annotations
 
@@ -25,6 +28,14 @@ TZ_OFFSET_MIN: dict[str, int] = {
     "PST": -480, "PDT": -420, "MST": -420, "MDT": -360, "CST": -360, "CDT": -300,
     "EST": -300, "EDT": -240,
 }
+
+
+UNRECOGNISED_TEXT_LIMIT = 500
+"""How many characters of a failed or unrecognised answer a warning quotes."""
+
+
+class UsageUnreadable(Exception):
+    """`agy usage` failed or its answer is not recognised; the message says which."""
 
 
 def _clean(raw: str) -> str:
@@ -118,7 +129,10 @@ def default_usage_command(bin: str = "agy", timeout_s: float = 15.0) -> UsageCom
 
 
 class AgyUsageReader:
-    """Cached `agy usage` reader. Never raises: a failed read keeps the last good data (or None)."""
+    """Cached `agy usage` reader: an answer or a failure stands for `ttl_s` seconds.
+
+    The command is a blocking subprocess, so a read after the cache expired holds its caller for as
+    long as `agy usage` runs."""
 
     def __init__(
         self,
@@ -130,32 +144,41 @@ class AgyUsageReader:
         self.command = command or default_usage_command()
         self.ttl_s = ttl_s
         self.clock = clock
-        self._at: float | None = None
-        self._data: dict[str, RateWindow] | None = None
+        self._cache: tuple[float, dict[str, RateWindow] | UsageUnreadable] | None = None
 
     def clear(self) -> None:
-        self._at = None
-        self._data = None
+        self._cache = None
 
-    def read_all(self) -> dict[str, RateWindow] | None:
+    def read_all(self) -> dict[str, RateWindow]:
+        """The windows per bucket.
+
+        Raises:
+            UsageUnreadable: the command did not run, timed out, exited non-zero, or its answer
+                holds no quota line. Until `ttl_s` has passed, a read raises the same error again
+                without running the command.
+        """
         now = self.clock()
-        if self._data is not None and self._at is not None and now - self._at < self.ttl_s:
-            return self._data
+        if self._cache is None or now - self._cache[0] >= self.ttl_s:
+            self._cache = (now, self._run())
+        data = self._cache[1]
+        if isinstance(data, UsageUnreadable):
+            raise UsageUnreadable(str(data))
+        return data
+
+    def _run(self) -> dict[str, RateWindow] | UsageUnreadable:
         try:
             code, out = self.command()
-        except (OSError, subprocess.SubprocessError):
-            return self._data
+        except subprocess.TimeoutExpired as exc:
+            return UsageUnreadable(f"agy usage timed out after {exc.timeout:g} s")
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+            return UsageUnreadable(f"agy usage did not run: {exc}")
+        quoted = repr(_clean(out).strip()[:UNRECOGNISED_TEXT_LIMIT])
         if code != 0:
-            return self._data
-        parsed = parse_agy_usage(out)
-        if parsed:
-            self._data = parsed
-            self._at = now
-            return parsed
-        return self._data
+            return UsageUnreadable(f"agy usage exited {code}: {quoted}")
+        return parse_agy_usage(out) or UsageUnreadable(f"agy usage answer not recognised: {quoted}")
 
     def read(self, bucket: str) -> RateWindow | None:
-        data = self.read_all()
-        return data.get(bucket) if data else None
+        """The window of `bucket`, None when the answer names none; raises as `read_all` does."""
+        return self.read_all().get(bucket)
 
     __call__ = read

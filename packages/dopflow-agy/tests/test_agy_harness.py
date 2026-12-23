@@ -2,6 +2,7 @@
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,9 +14,10 @@ from dopflow_agy.harness import (
     remove_stale_agy_hook,
     summarize_agy_stream,
 )
-from dopflow_agy.usage import AgyUsageReader, parse_agy_usage, parse_reset_seconds
+from dopflow_agy.usage import AgyUsageReader, UsageUnreadable, parse_agy_usage, parse_reset_seconds
 
 FIXTURES = Path(__file__).parent / "fixtures"
+READ_USAGE = AgyHarness.read_usage  # the real one: conftest replaces it in every test
 
 def test_quirk_b_agy_output_envelope_with_and_without_duration() -> None:
     short = "Command exited with code 0.\n\nCommand output:\n5 passed in 0.4s\n"
@@ -461,3 +463,51 @@ def test_agy_session_stats_result_event() -> None:
     assert stats.tokens == 350
     assert stats.duration_ms == 2500
     assert stats.usage is not None and stats.usage.input == 300
+
+
+@pytest.mark.parametrize(("status", "returncode", "kind"), [
+    ("ERROR", 1, "error"),
+    ("CANCELED", -15, "cancelled"),
+    ("SUCCESS", 130, "cancelled"),
+])
+def test_agy_answer_text_is_no_limit_signal(status: str, returncode: int, kind: str) -> None:
+    result = {"status": status, "response": "Handle 429, the quota and the rate limit."}
+    res = summarize_agy_stream([json.dumps({"event": "result", "result": result})], returncode=returncode)
+    assert res.end_kind == kind
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout", "missing", "unrecognised"])
+def test_failed_agy_quota_read_raises_and_is_cached(failure: str) -> None:
+    calls = 0
+    now = [1000.0]
+
+    def command() -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("agy usage", 15)
+        if failure == "missing":
+            raise FileNotFoundError("agy")
+        return (1, "boom") if failure == "exit" else (0, "boom")
+
+    reader = AgyUsageReader(command, ttl_s=60.0, clock=lambda: now[0])
+    for bucket in ("gemini", "claude", "gemini"):
+        with pytest.raises(UsageUnreadable, match="agy usage"):
+            reader.read(bucket)
+    assert calls == 1
+    now[0] += 61.0
+    with pytest.raises(UsageUnreadable):
+        reader.read("gemini")
+    assert calls == 2
+
+
+def test_router_warns_about_a_failed_agy_quota_read(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dopflow.routing import PolicyRouter
+
+    monkeypatch.setattr(AgyHarness, "read_usage", READ_USAGE)
+    reader = AgyUsageReader(lambda: (1, "not logged in"))
+    router = PolicyRouter(_policy(), adapter_of=lambda name: AgyHarness(usage_reader=reader))
+    assert router.rate_of("agy-gemini") is None
+    assert "not logged in" in caplog.text

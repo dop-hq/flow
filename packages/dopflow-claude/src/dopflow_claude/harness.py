@@ -10,6 +10,10 @@ The settings files and hooks the routed account names in policy.yaml (`SessionRe
 `SessionRequest.hooks`) are merged into those settings in that order (`merge_settings`); without
 them the session's settings carry no hooks.
 
+A failed session counts as an account limit only on a signal of Claude Code's own: a rejected
+`rate_limit_event`, or one of its limit messages (`LIMIT_MESSAGE`) starting an error message, the
+result of a failed session or a stderr line. The model's answer is no such signal.
+
 Claude reports an account's rate windows inside a session's stream (`rate_limit_event`). Before a
 session has reported one, `read_usage` asks Claude Code's `/usage` command, which answers without a
 model call (`dopflow_claude.usage`), and caches the answer for `USAGE_CACHE_SECONDS`.
@@ -48,9 +52,17 @@ DEFAULT_BASH_TIMEOUT_MS = 600_000
 MAX_BASH_TIMEOUT_MS = 1_800_000
 """Longest Bash timeout a call can ask for with a `timeout` input."""
 
-LIMIT_TEXT = re.compile(
-    r"rate.?limit|usage limit|quota|limit reached|resource.?exhausted|\b429\b", re.IGNORECASE
+LIMIT_MESSAGE = re.compile(
+    r"(?:API Error:\s*)?(?:"
+    r"You['’]ve hit your [\w'’ -]{0,40}?(?:limit|budget)\b"  # plan windows and spend limits
+    r"|Credit balance (?:is )?too low"
+    r"|Usage credits ran out|Out of usage credits"
+    r"|spend limit reached|This request exceeds your group['’]s budget"  # gateway spend caps
+    r")",
+    re.IGNORECASE,
 )
+"""The start of each account limit message Claude Code documents. Context limits, server
+throttling and overload are no account limit."""
 NO_SESSION = re.compile(
     r"no conversation found|session.{0,40}not found|invalid session|unknown session", re.IGNORECASE
 )
@@ -72,12 +84,21 @@ def rate_window_of(ev: dict[str, Any]) -> RateWindow | None:
     status = str(info.get("status") or "allowed")
     if status not in {"allowed", "allowed_warning", "rejected"}:
         status = "rejected"
+    five_resets = (five or {}).get("resetsAt") or (info.get("resetsAt") if five else None)
+    seven_resets = (seven or {}).get("resetsAt") or (info.get("resetsAt") if seven else None)
+    if info.get("rateLimitType") not in ("five_hour", "seven_day") and info.get("resetsAt"):
+        # A window of another type (`seven_day_opus`, `overage`, ...) has no field of its own: its
+        # reset stands as the 7 d one, and alone when it is the window that rejects.
+        if status == "rejected":
+            five_resets, seven_resets = None, info["resetsAt"]
+        else:
+            seven_resets = seven_resets or info["resetsAt"]
     return RateWindow(
         status=status,  # type: ignore[arg-type]
         five_hour_util=(five or {}).get("utilization"),
-        five_hour_resets_at=(five or {}).get("resetsAt") or (info.get("resetsAt") if five else None),
+        five_hour_resets_at=five_resets,
         seven_day_util=(seven or {}).get("utilization"),
-        seven_day_resets_at=(seven or {}).get("resetsAt") or (info.get("resetsAt") if seven else None),
+        seven_day_resets_at=seven_resets,
     )
 
 
@@ -88,6 +109,10 @@ def _usage_total(u: dict[str, Any]) -> int:
         + (u.get("cache_read_input_tokens") or 0)
         + (u.get("cache_creation_input_tokens") or 0)
     )
+
+
+def _is_limit_message(messages: Sequence[str]) -> bool:
+    return any(LIMIT_MESSAGE.match(m.strip()) for m in messages)
 
 
 def summarize_claude_stream(
@@ -110,6 +135,7 @@ def summarize_claude_stream(
     last: dict[str, Any] | None = None
     messages: dict[str, dict[str, Any]] = {}
     texts: list[str] = []
+    errors: list[str] = []  # Claude Code's own error messages
     denials = 0
     bash_ids: set[str] = set()
     exec_runs = 0
@@ -133,6 +159,8 @@ def summarize_claude_stream(
             msg: dict[str, Any] = ev.get("message") or {}
             if msg.get("usage"):
                 messages[str(msg.get("id") or f"n{len(messages)}")] = msg["usage"]
+            if ev.get("error"):
+                errors.append(_content_text(msg.get("content")))
             for block in msg.get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash":
                     bash_ids.add(str(block.get("id")))
@@ -213,8 +241,10 @@ def summarize_claude_stream(
     end_kind = "ok"
     ok = last is not None and not is_error and returncode == 0
     if not ok:
-        haystack = f"{error or ''}\n{text}\n{stderr}"
-        if LIMIT_TEXT.search(haystack) or (rate is not None and rate.status == "rejected"):
+        if last is not None and is_error:
+            errors.append(str(last.get("result") or ""))
+        errors.extend(stderr.splitlines())
+        if _is_limit_message(errors) or (rate is not None and rate.status == "rejected"):
             end_kind = "limit"
         elif ended_by_cancel(returncode):
             end_kind = "cancelled"

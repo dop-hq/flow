@@ -38,7 +38,13 @@ Its answer stands for 60 seconds (`USAGE_CACHE_SECONDS`); a window a session rep
 The cache is per Claude Code configuration, not per account: every `claude` account without `quota_bucket` reads dop's environment and shares the answer.
 The probe blocks the scheduler for one Claude Code start-up whenever the cached answer has expired.
 An answer the adapter does not recognise, a non-zero exit or a timeout after 30 seconds logs one warning per account naming the account and the answer, and leaves the account's utilisation unknown.
+The `agy` adapter reads `agy usage` for an account with a `quota_bucket`, and its answer stands for 60 seconds.
+A command that does not run, times out after 15 seconds, exits non-zero or answers with no quota line logs one warning per account, and the failure stands for 60 seconds too.
+The router then goes by the last window it read for the account, if it read one.
 An account is blocked while a window's utilisation is at or above its `stop_at` threshold, until that window resets plus a two-minute margin.
+A failed session ends on a limit only when its runner says so itself; an answer that mentions `429`, `quota` or a rate limit does not count.
+For `claude` that is a rejected `rate_limit_event` or one of Claude Code's account limit messages (session, weekly, model and spend limits, usage credits, credit balance, gateway budget), not a context limit, server throttling or overload.
+For `agy` that is a quota or rate limit named in the result's `error` or on stderr.
 An account whose session ended on a limit is blocked until the reported reset plus the margin, or for 15 minutes when no reset is known.
 
 An `opt_in` account is never picked by a route unless the run allows its harness; `dop run --harness <name>` uses it in any case (see [Opt-in accounts](#opt-in-accounts)).
