@@ -73,6 +73,7 @@ from dopflow.journal import (
     run_segments_ms,
 )
 from dopflow.moves import spend_move
+from dopflow.ownership import lane_lock, run_lock
 from dopflow.protocols import (
     Notifier,
     RunnerAdapter,
@@ -356,14 +357,24 @@ class StepEngine(
         pool continues after an account's reset, through the pool's flow instead of the entry flow,
         on a lane cut from the wave lane's head, reading the wave's outputs, landing on the wave
         lane through the land flow; it ends ok with `success`, as the wave applies `landed` once it
-        lands itself. However the run ends, its board writes are committed (`_commit_board`)."""
+        lands itself. However the run ends, its board writes are committed (`_commit_board`).
+
+        The call owns the task's lane and the run until it returns; when another process owns either,
+        it raises `OwnedElsewhere` and journals nothing."""
         reason = f"dopflow run of {only_task}"
-        try:
-            outcome = await self._run(only_task=only_task, run_id=run_id, unit=unit)
-            reason = f"dopflow run {outcome.run_id}"
-            return outcome
-        finally:
-            self._commit_board(reason, scope="unit" if unit is not None else "run")
+        with contextlib.ExitStack() as owned:
+            lane_owner = owned.enter_context(lane_lock(self.runs_dir, f"lane-{only_task}"))
+
+            def own(owned_run: str) -> None:
+                owned.enter_context(run_lock(self.runs_dir, owned_run))
+                lane_owner.note(run_id=owned_run)
+
+            try:
+                outcome = await self._run(only_task=only_task, run_id=run_id, unit=unit, own=own)
+                reason = f"dopflow run {outcome.run_id}"
+                return outcome
+            finally:
+                self._commit_board(reason, scope="unit" if unit is not None else "run")
 
     def _commit_board(self, reason: str, *, scope: Literal["run", "unit", "wave"] = "run") -> None:
         """Let a task provider with `commit_writes` commit the board writes of an ended run. A
@@ -381,8 +392,11 @@ class StepEngine(
         except Exception as exc:  # noqa: BLE001 - best effort: the writes are on the board already
             logger.warning("the board writes of the %s stay uncommitted: %s", reason, exc)
 
-    async def _run(self, *, only_task: str, run_id: str | None, unit: UnitLink | None) -> RunOutcome:
-        """`run` without the board commit at its end."""
+    async def _run(
+        self, *, only_task: str, run_id: str | None, unit: UnitLink | None, own: Callable[[str], None]
+    ) -> RunOutcome:
+        """`run` without the board commit at its end; `own` takes the ownership of a run, before
+        its journal is read."""
         if self.router is None:
             self.default_harness()  # stops before the first node when no harness resolves
         actor = self.actor()
@@ -403,6 +417,7 @@ class StepEngine(
         events_before: list[JournalEvent] = []
 
         if run_id is not None:
+            own(run_id)
             journal = EventJournal(self.runs_dir / run_id)
             if journal.events_path.exists():
                 events_before = journal.read_events()
@@ -417,6 +432,10 @@ class StepEngine(
                 self.runs_dir, workflow=self.workflow.name, only_task=task.id
             )
             if existing is not None:
+                own(existing.run_id)
+                # `dop close` may have closed it since it was found
+                if existing.reconstruct().status != "interrupted":
+                    raise RuntimeError(f"run {existing.run_id} is closed and cannot be continued")
                 journal = existing
                 resumed = True
                 events_before = journal.read_events()
@@ -458,6 +477,7 @@ class StepEngine(
         if journal is None:
             # reserves the run directory, so a run that starts in the same minute draws another id
             journal = EventJournal(self.runs_dir / new_run_id(runs_dir=self.runs_dir))
+            own(journal.run_id)
 
         journal.listener = self._journal_listener()
         land_ws: Workspace | None = None

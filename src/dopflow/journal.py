@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field, TypeAdapter
 
 from dopflow.actor import Actor, git_actor
 from dopflow.jsonl import append_line, read_records
+from dopflow.ownership import OwnedElsewhere, run_lock
+from dopflow.processes import process_identity
 from dopflow.protocols import TaskPark, TokenUsage
 from dopflow.schema import RouteOverride
 from dopflow.unit_plan import LeftOut, Package, describe
@@ -2456,8 +2458,14 @@ def _pid_alive(pid: Any) -> bool:
 
 
 def scheduler_alive(state: dict[str, Any]) -> bool:
-    """Whether the scheduler of `state` still runs: not stopped and its process alive."""
-    return state.get("stopped_at") is None and _pid_alive(state.get("pid"))
+    """Whether the scheduler of `state` still runs: not stopped, its pid alive and that process the
+    one `state` records (`process_identity`). A state without an identity, or a process whose
+    identity cannot be read, is judged by the pid alone."""
+    pid = state.get("pid")
+    if state.get("stopped_at") is not None or not isinstance(pid, int) or not _pid_alive(pid):
+        return False
+    recorded = state.get("process")
+    return not recorded or process_identity(pid) in (recorded, None)
 
 
 def find_unfinished_runs(runs_dir: Path) -> list[tuple[EventJournal, RunState]]:
@@ -2500,7 +2508,7 @@ def find_open_runs(runs_dir: Path) -> list[tuple[EventJournal, RunState]]:
 
 
 class RunCloseError(RuntimeError):
-    """A run cannot be closed (missing, already finished, or currently running in a live scheduler)."""
+    """A run cannot be closed (missing, already finished, or currently running)."""
 
 
 def close_run(
@@ -2514,8 +2522,9 @@ def close_run(
     A run that journaled an actor at its start records the closer's too, from git config in `repo`
     (default: the working directory); a missing key raises `ActorMissing` and closes nothing.
     Raises `RunCloseError` when the run does not exist, already ended (completed, parked, or failed
-    unless it is a wave run), or is currently running in a live scheduler. Leaves the lane, keep refs
-    and journal in place.
+    unless it is a wave run), or is in progress: a process owns it or one of the unit runs that would
+    close with it (`run_lock`), or a live scheduler names it. Nothing is closed then. Leaves the
+    lane, keep refs and journal in place.
     """
     if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
         raise RunCloseError(f"invalid run id: {run_id!r}")
@@ -2540,21 +2549,32 @@ def close_run(
                         f"run {run_id} is currently running in scheduler (pid {sched.get('pid')})"
                     )
 
-    state = journal.reconstruct()
-    # a failed wave run stays open to `dop resume` until it lands or a person closes it
-    if state.status in ("completed", "parked") or (state.status == "failed" and state.wave_units is None):
-        raise RunCloseError(f"run {run_id} already ended ({state.status})")
-    changed = state.status != "closed"
-    actor = (
-        git_actor(repo or Path.cwd())
-        if changed and any(isinstance(e, RunStartedEvent) and e.actor for e in journal.read_events())
-        else None
-    )
-    if changed:
-        journal.append(RunClosedEvent(run_id=run_id, reason=reason, actor=actor))
-    if state.wave_units is not None:
+    with contextlib.ExitStack() as owned:
+
+        def own(owned_run: str) -> None:
+            try:
+                owned.enter_context(run_lock(runs_dir, owned_run))
+            except OwnedElsewhere as exc:
+                raise RunCloseError(str(exc)) from exc
+
+        own(run_id)  # held while closing, so no process takes the run up meanwhile
+        state = journal.reconstruct()
+        # a failed wave run stays open to `dop resume` until it lands or a person closes it
+        if state.status in ("completed", "parked") or (state.status == "failed" and state.wave_units is None):
+            raise RunCloseError(f"run {run_id} already ended ({state.status})")
+        changed = state.status != "closed"
+        actor = (
+            git_actor(repo or Path.cwd())
+            if changed and any(isinstance(e, RunStartedEvent) and e.actor for e in journal.read_events())
+            else None
+        )
         # a wave run's open unit runs end with it: no wave resumes them
-        for unit_journal, _ in open_unit_runs(runs_dir, run_id):
+        units = open_unit_runs(runs_dir, run_id) if state.wave_units is not None else []
+        for unit_journal, _ in units:
+            own(unit_journal.run_id)
+        if changed:
+            journal.append(RunClosedEvent(run_id=run_id, reason=reason, actor=actor))
+        for unit_journal, _ in units:
             unit_journal.append(RunClosedEvent(run_id=unit_journal.run_id, reason=f"its wave run {run_id} was closed", actor=actor))
     return journal.reconstruct(), changed
 

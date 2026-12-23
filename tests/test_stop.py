@@ -186,7 +186,9 @@ def test_dop_stop_now_spares_a_process_that_took_over_the_pid(tmp_path: Path, id
         state = {"pid": proc.pid, "process": identity, "started_at": "x", "units": {}}
         (tmp_path / STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
         res = _invoke("stop", "--now", "--runs-dir", str(tmp_path))
-        assert res.exit_code == 1 and str(proc.pid) in res.output
+        # an identity that differs shows the recorded process gone; without one the command line tells
+        refusal = "no wave or scheduler is running" if identity else str(proc.pid)
+        assert res.exit_code == 1 and refusal in res.output
         time.sleep(0.2)
         assert proc.poll() is None
     finally:

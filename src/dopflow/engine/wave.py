@@ -101,6 +101,7 @@ from dopflow.journal import (
     utc_now_iso,
 )
 from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
+from dopflow.ownership import OwnedElsewhere, Ownership, run_lock, runs_dir_lock
 from dopflow.processes import process_identity
 from dopflow.protocols import RouteRequest, Task, Workspace
 from dopflow.routing import accounts_cap
@@ -493,15 +494,30 @@ class WaveMixin(EngineHost):
         starting nothing, when the intake admits no task, and `NoWaveToResume` when `resume` finds
         no wave run to continue. However the wave run ends, its board writes are committed."""
         reason = "dopflow wave run"
-        try:
-            outcome = await self._run_wave(only_task=only_task, resume=resume)
-            reason = f"dopflow wave run {outcome.run_id}"
-            return outcome
-        finally:
-            self._commit_board(reason, scope="wave")
+        with contextlib.ExitStack() as owned:
 
-    async def _run_wave(self, *, only_task: str | None, resume: bool) -> WaveOutcome:
-        """`run_wave` without the board commit at its end."""
+            def own(lock: contextlib.AbstractContextManager[Ownership]) -> None:
+                try:
+                    owned.enter_context(lock)
+                except OwnedElsewhere as exc:
+                    raise WaveRefused(str(exc)) from exc
+
+            own(runs_dir_lock(self.runs_dir))  # of two waves that start at once, one proceeds
+            try:
+                outcome = await self._run_wave(only_task=only_task, resume=resume, own=own)
+                reason = f"dopflow wave run {outcome.run_id}"
+                return outcome
+            finally:
+                self._commit_board(reason, scope="wave")
+
+    async def _run_wave(
+        self,
+        *,
+        only_task: str | None,
+        resume: bool,
+        own: Callable[[contextlib.AbstractContextManager[Ownership]], None],
+    ) -> WaveOutcome:
+        """`run_wave` without the board commit at its end; `own` holds a lock until the wave ends."""
         state_file = _WaveStateFile(self, "")
         state_file.refuse_if_taken()  # first: a wave another process runs is no interrupted one
         self.refuse_wave()
@@ -522,8 +538,11 @@ class WaveMixin(EngineHost):
         stop_unaccepted: list[ConfigChange] = []
         if waiting is not None:
             journal = waiting
+            own(run_lock(self.runs_dir, journal.run_id))
             events_before = journal.read_events()
             before = journal.reconstruct()
+            if before.status == "closed":  # by a `dop close` since it was found
+                raise WaveRefused(f"wave run {journal.run_id} is closed and cannot be continued")
             units = list(before.wave_units or [])
             self._wave_only = any(isinstance(e, RunStartedEvent) and e.wave_only for e in events_before)
             unit_tasks = {k: list(v) for k, v in (before.wave_unit_tasks or {}).items()}
@@ -555,6 +574,7 @@ class WaveMixin(EngineHost):
             self._wave_only = only_task is not None
             unit_tasks = _unit_tasks_map(found)
             journal = EventJournal(self.runs_dir / new_run_id(runs_dir=self.runs_dir))
+            own(run_lock(self.runs_dir, journal.run_id))
         resumed = waiting is not None
         if resume_plan and self.on_resume_plan is not None:
             self.on_resume_plan(resume_plan)

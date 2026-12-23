@@ -57,6 +57,7 @@ from dopflow.journal import (
     waiting_reason,
 )
 from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
+from dopflow.ownership import OwnedElsewhere, runs_dir_lock
 from dopflow.processes import process_identity
 from dopflow.protocols import RouteRequest, Task, TaskPark, TaskProvider
 from dopflow.routing import PolicyRouter, accounts_cap
@@ -181,6 +182,17 @@ class Scheduler:
     # -------------------------------------------------------------- main loop
 
     async def run(self) -> SchedulerOutcome:
+        """Work through the units until none may start, as the one scheduler of the runs directory.
+
+        Raises `SchedulerRefused` when it cannot start."""
+        with contextlib.ExitStack() as owned:
+            try:
+                owned.enter_context(runs_dir_lock(self.engine.runs_dir))
+            except OwnedElsewhere as exc:
+                raise SchedulerRefused(str(exc)) from exc
+            return await self._run()
+
+    async def _run(self) -> SchedulerOutcome:
         if self.workflow.units.by != "task":
             raise SchedulerRefused(
                 f"units.by: {self.workflow.units.by} groups several tasks into one unit, which needs "
@@ -390,6 +402,8 @@ class Scheduler:
         try:
             try:
                 outcome = await self.engine.run(only_task=unit_id)
+            except OwnedElsewhere as exc:  # another process runs this unit
+                result = UnitResult(unit_id=unit_id, ok=False, error=str(exc))
             except Exception as exc:  # noqa: BLE001 - one failing unit must not stop the others
                 result = UnitResult(unit_id=unit_id, ok=False, error=f"{type(exc).__name__}: {exc}")
             else:

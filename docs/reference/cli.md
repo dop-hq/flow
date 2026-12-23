@@ -122,7 +122,7 @@ dop plan [OPTIONS] [workflow]
 
 ## `dop run`
 
-Run a workflow: one task with --only, otherwise every task the intake admits, in parallel lanes. A workflow whose entry flow reaches a pool step runs as one wave run on a wave lane cut from the base: its pools start one unit run per unit the intake admits (with --only, the unit that holds that task), each on a unit lane that lands on the wave lane, and the wave lands once. dop run first continues the interrupted wave run from its journal, a started pool with the units it holds; it starts no new wave while a failed one is neither landed nor closed (dop resume continues it after you repaired its wave lane, dop close closes it). A workflow without a pool runs in scheduler mode. Without --only the scheduler first continues interrupted runs of this workflow, then starts units the intake admits and the start rule lets start, one lane and one run per unit, as many at once as --concurrency or scheduler.concurrency allows, else 1, capped by the accounts' combined max_concurrent (dop plan names the count). It stops when no further task is admitted and no unit runs. The first Ctrl-C stops a wave or scheduler softly, as dop stop does: no further unit starts, running units finish and land. A second Ctrl-C, or SIGTERM, leaves running sessions interrupted for dop run or dop resume. With --only and no pool, the first Ctrl-C does. With scheduler.land, a run whose entry flow ends ok runs that land flow next, in the same run and lane, with --only and without; --no-land skips it for this run. Without --policy, `$DOP_POLICY`, else ~/.config/dop/policy.yaml (falling back to ~/.config/dopflow/policy.yaml) is used when present. An interrupted run of the same workflow and task resumes automatically. The run's journal is <runs-dir>/<run-id>/events.jsonl, each agent session's log and each exec node attempt's output <runs-dir>/<run-id>/logs/.
+Run a workflow: one task with --only, otherwise every task the intake admits, in parallel lanes. A workflow whose entry flow reaches a pool step runs as one wave run on a wave lane cut from the base: its pools start one unit run per unit the intake admits (with --only, the unit that holds that task), each on a unit lane that lands on the wave lane, and the wave lands once. dop run first continues the interrupted wave run from its journal, a started pool with the units it holds; it starts no new wave while a failed one is neither landed nor closed (dop resume continues it after you repaired its wave lane, dop close closes it). A workflow without a pool runs in scheduler mode. Without --only the scheduler first continues interrupted runs of this workflow, then starts units the intake admits and the start rule lets start, one lane and one run per unit, as many at once as --concurrency or scheduler.concurrency allows, else 1, capped by the accounts' combined max_concurrent (dop plan names the count). It stops when no further task is admitted and no unit runs. The first Ctrl-C stops a wave or scheduler softly, as dop stop does: no further unit starts, running units finish and land. A second Ctrl-C, or SIGTERM, leaves running sessions interrupted for dop run or dop resume. With --only and no pool, the first Ctrl-C does. With scheduler.land, a run whose entry flow ends ok runs that land flow next, in the same run and lane, with --only and without; --no-land skips it for this run. Without --policy, `$DOP_POLICY`, else ~/.config/dop/policy.yaml (falling back to ~/.config/dopflow/policy.yaml) is used when present. An interrupted run of the same workflow and task resumes automatically, and a run another process has in progress is refused. The run's journal is <runs-dir>/<run-id>/events.jsonl, each agent session's log and each exec node attempt's output <runs-dir>/<run-id>/logs/.
 
 ```text
 dop run [OPTIONS] [workflow]
@@ -152,7 +152,7 @@ dop run [OPTIONS] [workflow]
 
 ## `dop resume`
 
-Continue every interrupted run of the workflow in parallel lanes, without picking new tasks. A wave workflow continues its interrupted wave run, or else its failed wave run once you repaired the wave lane, from the journal; it starts no new wave.
+Continue every interrupted run of the workflow in parallel lanes, without picking new tasks. A wave workflow continues its interrupted wave run, or else its failed wave run once you repaired the wave lane, from the journal; it starts no new wave. A run another process has in progress is refused.
 
 ```text
 dop resume [OPTIONS] [workflow]
@@ -192,7 +192,7 @@ dop stop [OPTIONS]
 
 ## `dop close`
 
-Mark an unfinished run closed so `dop run` and `dop resume` skip it. Appends a `run_closed` event to the run's journal. Its lane, keep refs and journal stay. Closing a wave run closes its open unit runs as well.
+Mark an unfinished run closed so `dop run` and `dop resume` skip it. Appends a `run_closed` event to the run's journal. Its lane, keep refs and journal stay. Closing a wave run closes its open unit runs as well. A run in progress is refused.
 
 ```text
 dop close [OPTIONS] {run_id}

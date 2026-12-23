@@ -155,6 +155,7 @@ from dopflow.jsonl import split_lines
 from dopflow.moves import UnitMovedEvent, append_move, moved_tasks, path_overlaps
 from dopflow.notifiers import load_notifiers
 from dopflow.outputs import OUTPUT_DIR_ENV, OutputError, deliver
+from dopflow.ownership import OwnedElsewhere
 from dopflow.paths import (
     expand,
     read_audit,
@@ -1540,7 +1541,8 @@ def run(
 
     Without --policy, `$DOP_POLICY`, else ~/.config/dop/policy.yaml (falling back to
     ~/.config/dopflow/policy.yaml) is used when present. An interrupted run of
-    the same workflow and task resumes automatically. The run's journal is
+    the same workflow and task resumes automatically, and a run another process
+    has in progress is refused. The run's journal is
     <runs-dir>/<run-id>/events.jsonl, each agent session's log and each exec
     node attempt's output <runs-dir>/<run-id>/logs/.
     """
@@ -1679,6 +1681,9 @@ def run(
         raise typer.Exit(code=1) from exc
     except ResumeConfigChanged as exc:
         err_console.print(f"[red]resume stopped:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+    except OwnedElsewhere as exc:
+        err_console.print(f"[red]run refused:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
         raise typer.Exit(code=1) from exc
     except Exception as exc:
         err_console.print(f"[red]run error:[/red] {escape(str(exc))}")
@@ -2066,7 +2071,7 @@ def _schedule(
             _until_signal(scheduler.run(), soft_stop=_soft_stop_on_interrupt(runs_dir))
         )
     except SchedulerRefused as exc:
-        err_console.print(f"[red]run refused:[/red] {exc}", highlight=False, soft_wrap=True)
+        err_console.print(f"[red]run refused:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
         raise typer.Exit(code=1) from exc
     except Exception as exc:
         err_console.print(f"[red]run error:[/red] {escape(str(exc))}")
@@ -2099,7 +2104,7 @@ def _schedule(
                 soft_wrap=True,
             )
         if unit.error:
-            err_console.print(f"  [red]error:[/red] {unit.error}", highlight=False, soft_wrap=True)
+            err_console.print(f"  [red]error:[/red] {escape(unit.error)}", highlight=False, soft_wrap=True)
     console.print(f"scheduler stopped: {outcome.stop_reason}", highlight=False, soft_wrap=True)
     if not outcome.ok:
         raise typer.Exit(code=1)
@@ -2338,7 +2343,8 @@ def resume(
     """Continue every interrupted run of the workflow in parallel lanes, without picking new tasks.
 
     A wave workflow continues its interrupted wave run, or else its failed wave run once you
-    repaired the wave lane, from the journal; it starts no new wave."""
+    repaired the wave lane, from the journal; it starts no new wave. A run another process has
+    in progress is refused."""
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     if order is not None and not _is_wave_workflow(workflow):
         err_console.print("[red]refused:[/red] --order applies to a wave run; this workflow has no pool step")
@@ -2507,7 +2513,7 @@ def close(
     """Mark an unfinished run closed so `dop run` and `dop resume` skip it.
 
     Appends a `run_closed` event to the run's journal. Its lane, keep refs and journal stay.
-    Closing a wave run closes its open unit runs as well.
+    Closing a wave run closes its open unit runs as well. A run in progress is refused.
     """
     runs_dir = _default_runs_dir(runs_dir)
     units = open_unit_runs(runs_dir, run_id) if "/" not in run_id and run_id not in (".", "..") else []

@@ -49,6 +49,40 @@ Each agent node start writes its rendered prompt to `artifacts/` without overwri
 The journal's `node_started` names the prompt file as `prompt_path`, and as `prompt_kind: resume` marks a start that sent the follow-up `resume_prompt` in place of the full prompt ([workflow.md](workflow.md#prompts)).
 A node's declared outputs reach the journal through `$DOP_OUTPUT_DIR` ([workflow.md](workflow.md#outputs)).
 
+## Run ownership
+
+One process at a time runs a run.
+It owns what it works on through file locks under `<runs-dir>`, so a second process is refused instead of working in the same lane.
+
+```mermaid
+flowchart LR
+    W["wave or scheduler<br/>(dop run, dop resume)"] -->|owns| D["runs directory<br/>scheduler.lock"]
+    W -->|owns| WR["wave run<br/>&lt;run-id&gt;/owner.lock"]
+    U["run of one task<br/>(dop run --only, a scheduler's unit, a unit run)"] -->|owns| L["lane<br/>lane-&lt;unit-id&gt;.lock"]
+    U -->|owns| R["run<br/>&lt;run-id&gt;/owner.lock"]
+    C["dop close"] -->|"owns while it closes"| R
+    C -->|"owns while it closes"| WR
+```
+
+| Lock | Held by | Refused while it is held |
+|---|---|---|
+| `scheduler.lock` | the wave or scheduler, until it ends | another wave or scheduler on the same `<runs-dir>`: of two started at once, one proceeds |
+| `lane-<unit-id>.lock` | the run of a task, until it ends or parks | another run of that task, new or resumed |
+| `<run-id>/owner.lock` | the process running the run | resuming it, and `dop close` |
+
+- A refusal exits with code 1 and names the owner by pid and command, as in `run 20261209-1429-9fda is in progress on lane lane-TASK-0033: pid 4711 (dop run workflow.yaml --only TASK-0033) owns it`.
+- A refused process journals nothing.
+  A scheduler that is refused one unit ends that unit `failed` with the refusal, and runs the others.
+- The lock ends with its owner, also one that was killed or lost with a reboot, so its interrupted run resumes at once.
+  Processes the owner started do not hold it.
+- A lock file exists while it is held, and after its owner died until the next one; leave it in place.
+- The locks hold among the processes of one machine that share a `<runs-dir>`.
+- A dopflow version without these locks holds none; a wave or scheduler of it is recognised by `scheduler.json` alone.
+
+`scheduler.json` names a wave or scheduler by its `pid` and `process`, the boot id and kernel start time of that process.
+It counts as running while that very process is alive, so another process that got the same pid does not.
+Without `/proc`, the pid alone counts.
+
 ## The journal
 
 The journal records what each run was given, as applied.
@@ -245,13 +279,14 @@ An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-
 `dop close <run-id>` marks an unfinished run closed by appending a `run_closed` event to its journal, with an optional `--reason`.
 `dop run` and `dop resume` skip closed runs, and `dop run --run-id <run-id>` refuses to continue one.
 Its lane, keep refs and journal stay in place.
-Closing an already-closed run does nothing; closing a completed, parked or currently running run, or a failed run that is no wave run, exits with code 1.
+Closing an already-closed run does nothing; closing a completed or parked run, a run in progress, or a failed run that is no wave run, exits with code 1.
+A run is in progress while a process owns it ([Run ownership](#run-ownership)); a wave run is too while one of its open unit runs is owned, and nothing is closed then.
 
 Closing a failed wave run is the one case where `dop close` takes a run that ended: a failed wave run stays open to `dop resume` until it lands or you close it ([Wave resume](#wave-resume)).
 
 A wave run ends interrupted when a signal stops it, or when it parks on an account limit: a wave step parks on one, or a pool holds a unit run whose account resets beyond `policy.wait_for_reset_up_to_min` and no other unit run runs ([scheduler.md](scheduler.md#waves)).
 A parked wave run journals no `run_completed` and applies no task transition; its held unit runs stay interrupted at their waiting node with their sessions, as any parked run does.
-A wave that another process still runs, as `scheduler.json` names it, counts as running, not interrupted, and `dop run` refuses with the scheduler's pid instead.
+A wave that another process still runs counts as running, not interrupted: `dop run` and `dop resume` refuse with the owner's pid instead ([Run ownership](#run-ownership)).
 Closing a wave run closes its open unit runs as well, with the reason that names the wave run, and `dop close` prints each of them.
 Their tasks keep the board status their `start` transition gave them (`in_progress` by default), so the intake takes them into a later wave only once you set them back to a status it takes.
 

@@ -99,6 +99,7 @@ All lanes share one router, so a node whose accounts are all at `max_concurrent`
 A failing unit applies its `failure` or `exhausted` transition and the others go on.
 A unit whose task parks applies its `parked` transition and the others go on as well ([tasks.md](tasks.md#parking-a-task)).
 `units` other than `by: task` stop the scheduler with that reason.
+One wave or scheduler runs on a runs directory at a time, and a unit whose run another process has in progress ends `failed`, naming that process ([runs.md](runs.md#run-ownership)).
 It stops when the intake admits no further task and no unit runs, or when every account stays out of quota beyond `policy.wait_for_reset_up_to_min`; a run parked on quota or through an `exec` module's `park_on_exit` does not stop it.
 
 `dop stop` or the first Ctrl-C starts no further unit and lets the running ones finish and land ([runs.md](runs.md#dop-stop)).
