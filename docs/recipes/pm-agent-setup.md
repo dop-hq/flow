@@ -107,9 +107,10 @@ pm:
 - `manual_path`: path to the PM operating manual (default `docs/recipes/pm-agent-manual.md`).
 - `runs_dir`: path to the project runs directory (default `paths.runs` of the policy, `{repo}/.dopflow/runs`).
 - `stage`: authority stage `1` (read, draft, notify), `2` (`Go`-confirmed commands), or `3` (opt-in bounded dispatch) (default `1`).
-- `staleness_minutes`: minutes without a journal event before an active run triggers a heartbeat alert (default `30`).
-- `parked_staleness_minutes`: minutes before a parked run triggers a heartbeat alert (default `120`).
-- `heartbeat_interval_seconds`: interval between deterministic `dop status --json` checks in the daemon (default `60`).
+- `staleness_minutes`: minutes without a journal event before a running run triggers a stall alarm (default `30`).
+  A run that waits for an account reset is measured from that reset.
+- `parked_staleness_minutes`: minutes a run stays parked, counted from its last journal event, before it triggers a stall alarm (default `120`).
+- `heartbeat_interval_seconds`: interval between heartbeat checks in the daemon, which also delivers spooled events then (default `60`).
 - `state_max_lines`: line-count threshold on `PM_STATE.md` that flags a distillation pass (default `120`).
 - `runner.harness`: local terminal harness used for short-lived PM sessions, `claude` or `agy` (default `claude`).
 - `runner.command`: optional custom argv overriding the default harness invocation (default none).
@@ -218,27 +219,64 @@ dop pm session --harness agy "Check open questions in PM_STATE"
 ## Daily commands
 
 - `dop pm setup`: runs the interactive step-by-step setup wizard (supports `--dry-run` and `--policy <path>`).
-- `dop pm daemon`: runs the local Unix socket listener (draining any spooled `inbox.jsonl` events), the periodic stalled-run heartbeat, and Slack Socket Mode when enabled.
-- `dop pm heartbeat`: runs a single deterministic stalled-run check and prints alerts only for runs that crossed their staleness threshold and have not been alerted yet.
-- `dop pm brief <run-id>`: builds a Class A escalation briefing citing `run_id`, node, exit code, and declared findings, and records `Go`-gated proposals.
+- `dop pm daemon`: runs the local Unix socket listener, the periodic heartbeat, and Slack Socket Mode when enabled, until it is interrupted or one of these tasks ends ([When something fails](#when-something-fails)).
+- `dop pm heartbeat`: runs a single heartbeat check and prints what has not been told yet ([Parked and stalled runs](#parked-and-stalled-runs)).
+- `dop pm brief <run-id>`: builds a Class A escalation briefing citing `run_id`, node, exit code, park reason and declared findings, and records the `Go`-gated commands that can work on the run now.
 - `dop pm approve <proposal-id>`: executes a previously proposed command from the terminal with explicit operator `Go` (requires `pm.stage: 2` or higher).
 - `dop pm prompt "<message>"`: prints the exact session prompt (operating manual + `PM_STATE.md` + trigger) for manual inspection or piping into a harness.
 - `dop pm session --harness claude|agy "<message>"`: runs one short-lived session against the shared memory.
 
 See [PM agent operating manual](pm-agent-manual.md) for the full operating loop (Branches A–E), Class A evidence rules, and close-out guidelines.
 
+## Parked and stalled runs
+
+The heartbeat reads which runs a live process holds and the journal of every run in the runs directory.
+
+- A run without `run_completed` that no live process runs or waits for is parked, for example by an `exec` module's `park_on_exit`, an account limit or `dop stop --now`.
+  The next check sends its escalation briefing.
+- A run that is still parked after `parked_staleness_minutes` raises one `Stall alert (parked_stalled)`, and so does a run whose task parked (`task.park`).
+  A run that is already that old when first seen raises the alarm alone.
+- A running run without a journal event for `staleness_minutes` raises one `Stall alert (active_stalled)`.
+  A live wave is measured this way while it runs no unit run, for example in its landing.
+
+A parked run raises nothing once a later run of the same task, or of the same workflow's waves, has started.
+A parked wave reports its unit runs itself.
+
 ## Approving a proposal
 
 A briefing lists each proposed command under a proposal ID.
+A command is proposed only where it can work:
+
+- `dop resume <workflow>` for an unfinished run or a failed wave that `dop resume` would continue, while no wave or scheduler runs on the runs directory.
+- `dop close <run-id>` for an unfinished run or a failed wave that no live process holds.
+
+A run that completed, failed outside a wave or parked its task gets no command; the briefing names `dop report` instead.
+The commands run in the dopflow installation the daemon runs from.
+A `dop resume` is started with `--detach` where `dop resume` takes it, so the reply does not wait for the runs.
+The reply to a `Go` starts with `Executed` when the command exited `0` and with `Failed` otherwise.
 To approve one, reply in Slack with a message that is exactly `Go <proposal_id>`, such as `Go resume-<run_id>`.
 You can mention the bot before it (`@dopflow-pm Go resume-<run_id>`) and end it with `.` or `!`; `Go` may be written in any case.
 The daemon executes nothing on any other message, such as a question, a quoted `Go`, a mention of someone else or a `Go` with more words around it.
 Such a message goes to a PM session like any other.
 
+## When something fails
+
+A message that cannot be handled, for example because the harness exits non-zero or runs past `runner.timeout_seconds`, is answered with the error.
+Messages of one Slack thread are answered in order, and other threads go on meanwhile.
+A mention that Slack delivers as two events is handled once.
+
+Every notifier event passes through the spool in the state directory and leaves it once its briefing is sent.
+An event whose briefing Slack refuses stays in `inbox.draining.jsonl` and is sent again at the next heartbeat.
+A line that is no notifier event is moved to `inbox.rejected.jsonl`.
+
+A failing heartbeat check is printed on stderr and sent to the operator once, and the daemon tries again at the next interval.
+A lost Slack connection is opened again.
+When the heartbeat or the Slack task ends for another reason, such as a rejected app token, the daemon ends with an error that names the task; run it under a supervisor that restarts it.
+
 ## What Slack receives
 
 Every message the daemon posts to Slack passes one secret filter.
-It replaces `token`, `secret`, `password` and `api_key` assignments, `Authorization` headers and bearer tokens, user info in URLs, AWS access keys, PEM blocks, and Slack, GitHub and `sk-` tokens with `[REDACTED]`.
+It replaces `token`, `secret`, `password` and `api_key` assignments, `Authorization` headers and bearer tokens, user info in URLs, AWS access keys, PEM blocks, and Slack, GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`) and `sk-` tokens with `[REDACTED]`.
 The filter matches known shapes, so a secret in any other shape passes through.
 
 A briefing caps each free-text field, such as an error or a park reason, at 500 characters.
@@ -260,7 +298,7 @@ To pause Stage 3 dispatch immediately, set `pm.dispatch.enabled: false` in `poli
 
 ## Troubleshooting
 
-- **Missing Slack token error on `dop pm daemon`**: verify that `SLACK_APP_TOKEN` (`xapp-...`) and `SLACK_BOT_TOKEN` (`xoxb-...`) are exported in the same shell or systemd service that runs `dop pm daemon`.
+- **Missing Slack token error on `dop pm daemon`**: the daemon does not start while a token is missing; verify that `SLACK_APP_TOKEN` (`xapp-...`) and `SLACK_BOT_TOKEN` (`xoxb-...`) are exported in the same shell or systemd service that runs `dop pm daemon`.
 - **Bot connects but ignores messages**: check that the bot is invited to the channel (`/invite @dopflow-pm`), that `pm.slack.channel` matches the channel ID (or use a DM), and that your Slack member ID is listed in `pm.slack.allowed_user_ids`.
-- **No briefings arrive during a run**: confirm `notifiers: [pm]` is present in `policy.yaml`; if `dop pm daemon` was stopped during a run, events are spooled in `~/.dopflow-pm/<project>/inbox.jsonl` and processed as soon as the daemon starts.
+- **No briefings arrive during a run**: confirm `notifiers: [pm]` is present in `policy.yaml`; if `dop pm daemon` was stopped during a run, events are spooled in `~/.dopflow-pm/<project>/inbox.jsonl` and sent once as soon as the daemon starts.
 - **Permission error on state-changing commands**: Stage 1 forbids executing state-changing `dop` commands; set `pm.stage: 2` (or `3`) and confirm with a `Go <proposal_id>` reply in Slack ([Approving a proposal](#approving-a-proposal)) or `dop pm approve <proposal_id>` in the terminal.

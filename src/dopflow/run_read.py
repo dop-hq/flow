@@ -35,8 +35,10 @@ from dopflow.journal import (
     waiting_reason,
 )
 from dopflow.live_usage import load_journaled_policy, read_live_session_stats, split_session_cost
+from dopflow.ownership import run_owned
 from dopflow.plugins import available_task_providers
 from dopflow.protocols import LogStep, RouteRequest
+from dopflow.report import build_report
 from dopflow.rules import IntakeConfig, UnitConfig
 from dopflow.schema import (
     EXPERIMENT_PREFIX,
@@ -544,6 +546,34 @@ def _run(journal: EventJournal) -> RunRead:
         packages=state.packages,
         left_out=[e.task for e in state.left_out],
     )
+
+
+def read_events(runs_dir: Path, run_id: str) -> list[BaseModel]:
+    """The journal of run `run_id` under `runs_dir`, one event model per line, oldest first.
+
+    `dopflow.plugin` exports the event classes a companion reads; it passes over the others.
+
+    Raises:
+        LookupError: `run_id` names no run under `runs_dir`.
+    """
+    return list(EventJournal(_run_dir(runs_dir, run_id)).read_events())
+
+
+def run_is_live(runs_dir: Path, run_id: str) -> bool:
+    """Whether a process runs or closes run `run_id` under `runs_dir` now: a wave, a scheduler, or a
+    `dop run` or `dop resume` of one task, which `dop status` does not report. A run without
+    `run_completed` that is not live was interrupted."""
+    return run_owned(runs_dir, run_id)
+
+
+def read_report(runs_dir: Path, run_id: str) -> dict[str, Any]:
+    """The data of `dop report --json` for run `run_id`, without the commit subjects git holds; a
+    wave run lists its unit runs under `unit_runs`. Built from the journals alone.
+
+    Raises:
+        LookupError: `run_id` names no run under `runs_dir`.
+    """
+    return build_report(EventJournal(_run_dir(runs_dir, run_id)))
 
 
 def read_run(runs_dir: Path, run_id: str) -> RunRead:

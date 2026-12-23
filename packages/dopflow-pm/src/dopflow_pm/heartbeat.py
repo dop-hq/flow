@@ -1,113 +1,56 @@
 """Deterministic stalled-run heartbeat (ADR-0009 Branch D).
 
-Queries `dop status --json` and Class A `events.jsonl` timestamps, waking the PM agent only when
-an active run or parked task exceeds its staleness threshold and alerting at most once per stall
-state.
+Reads which runs a live process holds and the journal events of every run. It tells once that a run
+is parked, raises one stall alarm when a run stays parked, and one when a running run journals
+nothing, each past its staleness threshold.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
-from dopflow_pm.evidence import read_journal_events
+from dopflow_pm.runs import RunSummary, Scheduling, latest_runs, parse_ts
+from dopflow_pm.spool import atomic_write, locked
+
+AlertKind = Literal["active_stalled", "parked", "parked_stalled"]
+Recommend = Callable[[RunSummary, AlertKind], tuple[str, str | None]]
+"""The command an alert recommends, and the proposal id a `Go` executes it by (None for none)."""
 
 
 @dataclass(frozen=True)
 class StallAlert:
-    """One deduplicated stall alert for an active or parked run."""
+    """One deduplicated alert: a run is parked, stays parked, or runs without journaling."""
 
     run_id: str
     task_id: str | None
-    kind: str  # "active_stalled" | "parked_stalled"
+    kind: AlertKind
     last_event: str
     last_event_ts: str
     elapsed_minutes: float
-    recommended_action: str
+    recommended_action: str = ""
+    proposal_id: str | None = None
+
+    @property
+    def key(self) -> str:
+        """The key `HeartbeatStateStore` remembers this alert by."""
+        return f"{self.kind}:{self.run_id}"
 
     def format_message(self) -> str:
         """Render a concise single-message stall alert citing Class A evidence."""
         task = f" (`{self.task_id}`)" if self.task_id else ""
+        go = f" (reply `Go {self.proposal_id}`)" if self.proposal_id else ""
         return (
             f"Stall alert ({self.kind}): `run_id={self.run_id}`{task} — "
             f"last event `{self.last_event}` at `{self.last_event_ts}` "
             f"({self.elapsed_minutes:.1f} min ago). "
-            f"Recommended: `{self.recommended_action}`"
+            f"Recommended: `{self.recommended_action}`{go}"
         )
-
-
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        parsed = datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
-def query_dop_status(repo: Path) -> dict[str, Any]:
-    """Run read-only `dop status --json` and parse its JSON payload."""
-    proc = subprocess.run(
-        ["dop", "status", "--json"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return {}
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _latest_journal_event(runs_dir: Path, run_id: str) -> tuple[str, datetime] | None:
-    events = read_journal_events(runs_dir, run_id)
-    for ev in reversed(events):
-        ts = _parse_iso(ev.get("ts") if isinstance(ev.get("ts"), str) else None)
-        if ts is not None:
-            kind = str(ev.get("kind") or ev.get("event") or "event")
-            return kind, ts
-    return None
-
-
-def _extract_candidates(status_payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Normalize `dop status --json` payloads (scheduler, wave, or single run) into run dicts."""
-    candidates: list[dict[str, Any]] = []
-    if not status_payload:
-        return candidates
-
-    # Single run payload
-    if isinstance(status_payload.get("run_id"), str):
-        candidates.append(status_payload)
-
-    # Scheduler / wave units mapping or list
-    units = status_payload.get("units")
-    if isinstance(units, dict):
-        for unit_id, info in units.items():
-            if isinstance(info, dict):
-                entry = dict(info)
-                entry.setdefault("task_id", unit_id)
-                candidates.append(entry)
-    elif isinstance(units, list):
-        for info in units:
-            if isinstance(info, dict):
-                candidates.append(info)
-
-    runs = status_payload.get("runs")
-    if isinstance(runs, list):
-        for info in runs:
-            if isinstance(info, dict):
-                candidates.append(info)
-
-    return candidates
 
 
 class HeartbeatStateStore:
@@ -115,6 +58,11 @@ class HeartbeatStateStore:
 
     def __init__(self, state_dir: Path) -> None:
         self._path = state_dir / "heartbeat_state.json"
+        self._lock_path = state_dir / "heartbeat.lock"
+
+    def locked(self) -> AbstractContextManager[None]:
+        """Hold the state against a second heartbeat."""
+        return locked(self._lock_path)
 
     def load(self) -> dict[str, str]:
         """Return `{ '<kind>:<run_id>': '<last_event_ts>' }`."""
@@ -126,81 +74,97 @@ class HeartbeatStateStore:
             return {}
         return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
 
-    def save(self, state: dict[str, str]) -> None:
+    def save(self, state: Mapping[str, str]) -> None:
         """Persist the current alerted stall map."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        text = json.dumps(dict(state), indent=2, sort_keys=True) + "\n"
+        atomic_write(self._path, text.encode("utf-8"))
+
+    def forget(self, key: str) -> None:
+        """Drop the alert `key`, so the next check raises it again."""
+        with self.locked():
+            state = self.load()
+            if state.pop(key, None) is not None:
+                self.save(state)
 
 
 def check_stalled(
     *,
-    status_payload: dict[str, Any],
-    runs_dir: Path,
+    runs: Mapping[str, RunSummary],
+    scheduling: Scheduling,
     state_dir: Path,
+    recommend: Recommend,
     staleness_minutes: float = 30.0,
     parked_staleness_minutes: float = 120.0,
     now: datetime | None = None,
 ) -> list[StallAlert]:
-    """Deterministically detect stalled active runs or aged parked tasks.
+    """Deterministically detect parked runs and stalled running or parked runs.
 
-    Alerts at most once per `(kind, run_id, last_event_ts)`. Clears previous alerts when a run
-    advances or finishes so a subsequent stall at a new timestamp alerts once again.
+    - `parked`: an unfinished run that no live process holds, as soon as it is seen.
+    - `parked_stalled`: such a run, or one whose task parked, `parked_staleness_minutes` after its
+      last event.
+    - `active_stalled`: a running run (or a live wave that runs no unit) `staleness_minutes` after
+      its last event, or after the account reset it waits for.
+
+    Parked runs that a later run of the same task supersedes raise nothing, and a unit run of an
+    interrupted wave is reported by its wave. Each alert is raised once per
+    `(kind, run_id, last_event_ts)`.
     """
     current_time = now or datetime.now(UTC)
     store = HeartbeatStateStore(state_dir)
-    previous = store.load()
-    next_state: dict[str, str] = {}
+    latest = latest_runs(runs)
     alerts: list[StallAlert] = []
-    seen_keys: set[str] = set()
-
-    for entry in _extract_candidates(status_payload):
-        run_id = entry.get("run_id")
-        if not isinstance(run_id, str) or not run_id:
-            continue
-        status = str(entry.get("status") or "").lower()
-        if status not in {"running", "parked"}:
-            continue
-
-        kind = "active_stalled" if status == "running" else "parked_stalled"
-        threshold = staleness_minutes if status == "running" else parked_staleness_minutes
-        key = f"{kind}:{run_id}"
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-
-        latest = _latest_journal_event(runs_dir, run_id)
-        if latest is not None:
-            last_event, last_ts = latest
-        else:
-            fallback_ts = _parse_iso(
-                entry.get("last_event_ts") or entry.get("updated_at") or entry.get("started_at")
-            )
-            if fallback_ts is None:
+    with store.locked():
+        previous = store.load()
+        next_state: dict[str, str] = {}
+        for run in sorted(runs.values(), key=lambda r: (r.started_at, r.run_id)):
+            last_ts = parse_ts(run.last_event_ts)
+            if last_ts is None:
                 continue
-            last_event, last_ts = status, fallback_ts
-
-        elapsed_min = (current_time - last_ts).total_seconds() / 60.0
-        if elapsed_min < threshold:
-            continue
-
-        signature = last_ts.isoformat()
-        next_state[key] = signature
-        if previous.get(key) == signature:
-            continue
-
-        task_id = entry.get("task_id") or entry.get("only_task")
-        recommended = f"dop tail {run_id}" if status == "running" else f"dop resume {run_id}"
-        alerts.append(
-            StallAlert(
-                run_id=run_id,
-                task_id=str(task_id) if task_id else None,
-                kind=kind,
-                last_event=last_event,
-                last_event_ts=signature,
-                elapsed_minutes=elapsed_min,
-                recommended_action=recommended,
-            )
-        )
-
-    store.save(next_state)
+            elapsed = (current_time - last_ts).total_seconds() / 60.0
+            signature = last_ts.isoformat()
+            due: list[tuple[AlertKind, float]] = []
+            if _is_active(run, scheduling):
+                since = last_ts
+                if run.resets_at:
+                    since = max(since, datetime.fromtimestamp(run.resets_at, UTC))
+                if (current_time - since).total_seconds() / 60.0 >= staleness_minutes:
+                    due.append(("active_stalled", elapsed))
+            elif run.run_id in latest and not scheduling.holds(run.run_id) and not _wave_speaks_for(run, runs, scheduling):
+                stale = elapsed >= parked_staleness_minutes
+                if run.state == "interrupted":
+                    due.append(("parked", elapsed))
+                if stale and run.state in ("interrupted", "parked"):
+                    due.append(("parked_stalled", elapsed))
+            for kind, minutes in due:
+                key = f"{kind}:{run.run_id}"
+                next_state[key] = signature
+                # a run first seen long after it parked raises the stall alarm alone
+                if previous.get(key) == signature or (kind == "parked" and len(due) > 1):
+                    continue
+                command, proposal_id = ("", None) if kind == "parked" else recommend(run, kind)
+                alerts.append(
+                    StallAlert(
+                        run_id=run.run_id,
+                        task_id=run.task_id,
+                        kind=kind,
+                        last_event=run.last_event,
+                        last_event_ts=signature,
+                        elapsed_minutes=minutes,
+                        recommended_action=command,
+                        proposal_id=proposal_id,
+                    )
+                )
+        store.save(next_state)
     return alerts
+
+
+def _is_active(run: RunSummary, scheduling: Scheduling) -> bool:
+    if run.run_id == scheduling.wave:
+        return not scheduling.running and not scheduling.waiting
+    return run.run_id in scheduling.running
+
+
+def _wave_speaks_for(run: RunSummary, runs: Mapping[str, RunSummary], scheduling: Scheduling) -> bool:
+    """Whether `run` is a unit run of a wave that is itself parked."""
+    wave = runs.get(run.wave_run) if run.wave_run else None
+    return wave is not None and wave.state == "interrupted" and not scheduling.holds(wave.run_id)

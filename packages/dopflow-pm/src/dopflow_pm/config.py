@@ -146,6 +146,11 @@ class PmConfig(BaseModel):
     # the policy file `paths.runs` is read from; `runs_dir` above names the directory itself and wins
     _policy_path: Path | None = PrivateAttr(default=None)
 
+    @property
+    def policy_path(self) -> Path | None:
+        """The policy file this configuration was loaded from, None when built without one."""
+        return self._policy_path
+
     def resolved_project(self, repo: Path | None = None) -> str:
         """Project identifier used for `~/.dopflow-pm/<project>`."""
         if self.project:

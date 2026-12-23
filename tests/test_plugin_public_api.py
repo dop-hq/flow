@@ -28,8 +28,10 @@ BUILTIN_PLUGINS: dict[str, set[str]] = {
         "dopflow_pm.memory",
         "dopflow_pm.notifier",
         "dopflow_pm.redact",
+        "dopflow_pm.runs",
         "dopflow_pm.setup_wizard",
         "dopflow_pm.slack",
+        "dopflow_pm.spool",
     },
     "pr-live": {"dopflow_pr_live.notifier", "dopflow_pr_live.section"},
 }

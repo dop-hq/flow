@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from dopflow_pm.config import load_pm_config
-from dopflow_pm.daemon import PmDaemon, PmService
-from dopflow_pm.evidence import collect_run_evidence, format_escalation_briefing
+from dopflow_pm.daemon import DaemonError, DeliveryError, PmDaemon, PmService
+from dopflow_pm.evidence import ApprovalRequiredError, UnknownProposalError
+from dopflow_pm.runs import DopStatusError
 from dopflow_pm.setup_wizard import run_setup_wizard
 
 app = typer.Typer(
@@ -19,6 +21,11 @@ app = typer.Typer(
     help="External PM agent above dopflow waves (ADR-0009).",
     no_args_is_help=True,
 )
+
+
+def _fail(message: str) -> typer.Exit:
+    typer.echo(message, err=True)
+    return typer.Exit(code=1)
 
 
 def _build_service(policy: Path | None, repo: Path | None) -> PmService:
@@ -90,7 +97,10 @@ def cmd_heartbeat(
 ) -> None:
     """Run one deterministic stalled-run heartbeat check."""
     svc = _build_service(policy, repo)
-    svc.run_heartbeat()
+    try:
+        svc.run_heartbeat()
+    except (DopStatusError, DeliveryError) as exc:
+        raise _fail(f"Heartbeat failed: {exc}") from exc
 
 
 @app.command("brief")
@@ -101,10 +111,10 @@ def cmd_brief(
 ) -> None:
     """Generate a Class A escalation briefing and record Go-gated proposals for a run."""
     svc = _build_service(policy, repo)
-    citation = collect_run_evidence(svc.runs_dir, run_id)
-    roadmap = svc.memory.read_roadmap()
-    text, proposals = format_escalation_briefing(citation, non_goals=roadmap.non_goals)
-    svc.gate.record_proposals(proposals)
+    try:
+        text, _ = svc.brief_run(run_id)
+    except LookupError as exc:
+        raise _fail(str(exc)) from exc
     typer.echo(text)
 
 
@@ -137,7 +147,10 @@ def cmd_session(
     """Run one short-lived PM session on a local terminal harness (`claude` or `agy`) over shared memory."""
     svc = _build_service(policy, repo)
     chosen = harness or svc.config.runner.harness
-    reply = svc.handle_operator_message(message, channel=f"terminal:{chosen}", harness=chosen)
+    try:
+        reply = svc.handle_operator_message(message, channel=f"terminal:{chosen}", harness=chosen)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise _fail(f"Session failed: {exc}") from exc
     typer.echo(reply)
 
 
@@ -149,12 +162,19 @@ def cmd_approve(
 ) -> None:
     """Execute a recorded proposal with explicit operator `Go` (requires Stage 2+)."""
     svc = _build_service(policy, repo)
-    proc = svc.gate.approve_proposal(proposal_id, operator_reply=f"Go {proposal_id}", stage=svc.config.stage)
+    try:
+        proc = svc.gate.approve_proposal(proposal_id, operator_reply=f"Go {proposal_id}", stage=svc.config.stage)
+    except UnknownProposalError as exc:
+        raise _fail(f"No pending proposal `{proposal_id}`; nothing was executed.") from exc
+    except ApprovalRequiredError as exc:
+        raise _fail(f"Not executed: {exc}") from exc
     svc.memory.append_log(channel="terminal", topic=f"go:{proposal_id}", outcome=f"rc={proc.returncode}")
     if proc.stdout:
         typer.echo(proc.stdout.rstrip())
     if proc.stderr:
         typer.echo(proc.stderr.rstrip(), err=True)
+    if proc.returncode != 0:
+        typer.echo(f"Failed `{proposal_id}` (exit={proc.returncode}).", err=True)
     raise typer.Exit(code=proc.returncode)
 
 
@@ -166,4 +186,7 @@ def cmd_daemon(
     """Run the local PM daemon (Unix socket listener, heartbeat loop, and optional Slack Socket Mode)."""
     svc = _build_service(policy, repo)
     daemon = PmDaemon(svc)
-    asyncio.run(daemon.run())
+    try:
+        asyncio.run(daemon.run())
+    except (DaemonError, ValueError) as exc:
+        raise _fail(f"dopflow-pm daemon: {exc}") from exc

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from dopflow.harnesses import register_harness, unregister_harness
+from dopflow.ownership import run_lock
 from dopflow.plugin import (
     LogStep,
     read_attempt_log,
@@ -15,6 +16,7 @@ from dopflow.plugin import (
     read_experiments,
     read_run,
     read_wave,
+    run_is_live,
 )
 from dopflow.testing import FakeRunnerAdapter
 
@@ -244,3 +246,19 @@ experiments:
     policy.write_text("[not, a, mapping]", encoding="utf-8")
     with pytest.raises(TypeError):
         read_experiments(policy)
+
+
+def test_a_run_is_live_while_a_process_owns_it(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / WAVE
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text("", encoding="utf-8")
+
+    assert not run_is_live(tmp_path / "runs", WAVE)
+    with run_lock(tmp_path / "runs", WAVE):
+        assert run_is_live(tmp_path / "runs", WAVE)
+    assert not run_is_live(tmp_path / "runs", WAVE)
+
+    (run_dir / "owner.lock").write_text('{"pid": 1}', encoding="utf-8")  # its owner died
+    assert not run_is_live(tmp_path / "runs", WAVE)
+    with run_lock(tmp_path / "runs", WAVE):  # asking holds nothing
+        pass

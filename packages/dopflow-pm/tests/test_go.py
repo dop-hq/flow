@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -139,4 +140,4 @@ def test_slack_mention_of_the_bot_approves(tmp_path: Path, monkeypatch: pytest.M
         },
     }
     asyncio.run(client.handle_envelope(json.dumps(envelope), _Transport()))
-    assert executed == [["dop", "resume", "x"]]
+    assert executed == [[sys.executable, "-m", "dopflow", "resume", "x"]]

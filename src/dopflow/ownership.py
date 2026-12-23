@@ -116,6 +116,22 @@ def run_lock(runs_dir: Path, run_id: str) -> contextlib.AbstractContextManager[O
     return _lock(runs_dir / run_id / RUN_LOCK, lambda owner, _: f"run {run_id} is in progress: {owner} owns it")
 
 
+def run_owned(runs_dir: Path, run_id: str) -> bool:
+    """Whether a process owns the run `run_id` now. Takes no ownership: the probe is a shared lock
+    released at once."""
+    try:
+        fd = os.open(runs_dir / run_id / RUN_LOCK, os.O_RDONLY)
+    except OSError:
+        return False  # no lock file: nobody holds it
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)  # releases the lock
+    return False
+
+
 def lane_lock(runs_dir: Path, lane: str) -> contextlib.AbstractContextManager[Ownership]:
     """Own the lane `lane`, or raise `OwnedElsewhere`; its owner notes the `run_id` it runs there."""
 

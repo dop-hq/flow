@@ -1,8 +1,8 @@
 """Class A evidence reader, briefing formatter, and explicit `Go` command gate.
 
-The PM agent reads Class A evidence only (`dop status`, `dop report`, `dop audit`, `events.jsonl`,
-and redacted `exec` log tails) and never opens Class C runner session logs (`logs/*.jsonl`).
-State-changing `dop` commands and board writes require explicit operator `Go`.
+The PM agent reads Class A evidence only (`dop status`, the journal events and report data
+`dopflow.plugin` reads, and redacted `exec` log tails) and never opens Class C runner session logs
+(`logs/*.jsonl`). State-changing `dop` commands and board writes require explicit operator `Go`.
 """
 
 from __future__ import annotations
@@ -11,12 +11,30 @@ import json
 import re
 import shlex
 import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from dopflow.plugin import (
+    NodeCompletedEvent,
+    NodeFailedEvent,
+    NodeStartedEvent,
+    read_events,
+    read_report,
+    read_workflow,
+)
 from dopflow_pm.redact import redact, redact_field
+from dopflow_pm.runs import (
+    RunSummary,
+    Scheduling,
+    dop_command,
+    latest_runs,
+    node_events,
+    summarize_run,
+)
+from dopflow_pm.spool import atomic_write, locked
 
 
 class ClassAViolationError(PermissionError):
@@ -25,6 +43,10 @@ class ClassAViolationError(PermissionError):
 
 class ApprovalRequiredError(PermissionError):
     """Raised when a state-changing command is invoked without explicit operator `Go`."""
+
+
+class UnknownProposalError(KeyError):
+    """Raised when a `Go` names no pending proposal."""
 
 
 _READ_ONLY_DOP_SUBCOMMANDS = frozenset({"status", "report", "audit", "plan", "validate", "diagram"})
@@ -78,7 +100,10 @@ class EvidenceCitation:
     status: str = "unknown"
     exit_code: int | None = None
     findings: list[str] = field(default_factory=list)
-    park_reason: str | None = None
+    park_reason: str | None = None  # what `task.park` asks a person
+    waiting: str | None = None  # why an unfinished run stopped
+    resets_at: int | None = None  # the account reset it waits for, epoch seconds
+    end_kind: str | None = None
     error: str | None = None
     exec_tail: str | None = None
     last_event_ts: str | None = None
@@ -99,169 +124,259 @@ class ProposedAction:
         return shlex.join(self.argv)
 
 
-def read_journal_events(runs_dir: Path, run_id: str) -> list[dict[str, Any]]:
-    """Read Class A `events.jsonl` entries for `run_id`."""
-    events_path = assert_class_a_path(runs_dir / run_id / "events.jsonl")
-    if not events_path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    for line in events_path.read_text(encoding="utf-8", errors="replace").split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            records.append(parsed)
-    return records
+def _findings_of(events: list[Any]) -> list[str]:
+    """The findings the latest attempt of each node delivered, one line each."""
+    latest: dict[tuple[str, str | None, str], list[Any]] = {}
+    for event in events:
+        if isinstance(event, NodeCompletedEvent | NodeFailedEvent):
+            for key, value in event.outputs.items():
+                if key.endswith(".findings") and isinstance(value, list):
+                    latest[(event.node_id, event.task_id, key)] = value
+    lines: list[str] = []
+    for found in latest.values():
+        for item in found:
+            if not isinstance(item, dict):
+                continue
+            where = str(item.get("file") or "")
+            if where and item.get("line") is not None:
+                where += f":{item['line']}"
+            head = f"[{item.get('severity', 'medium')}] {where}".strip()
+            lines.append(f"{head} {item.get('body') or ''}".strip())
+    return lines
+
+
+def _exec_tail(run_dir: Path, started: NodeStartedEvent | None) -> str | None:
+    """The redacted tail of the log of the `exec` attempt `started`."""
+    if started is None or started.node_type != "exec" or not started.log_path:
+        return None
+    path = assert_class_a_path(run_dir / "logs" / Path(started.log_path).name)
+    if path.suffix != ".log" or not path.is_file():
+        return None
+    return redact_exec_text(path.read_text(encoding="utf-8", errors="replace"))
 
 
 def collect_run_evidence(
     runs_dir: Path,
     run_id: str,
     *,
-    report: dict[str, Any] | None = None,
+    report: Mapping[str, Any] | None = None,
 ) -> EvidenceCitation:
-    """Extract Class A evidence (`run_id`, node, exit code, findings, park reason) for one run."""
-    events = read_journal_events(runs_dir, run_id)
-    task_id: str | None = None
-    node: str | None = None
-    status = "unknown"
-    exit_code: int | None = None
-    findings: list[str] = []
-    park_reason: str | None = None
-    error: str | None = None
-    exec_tail: str | None = None
-    last_event_ts: str | None = None
+    """Extract Class A evidence (node, exit code, findings, park reason) for one run from its
+    journal events and its report; `report` is the report a notifier event carries.
 
-    for ev in events:
-        if isinstance(ev.get("ts"), str):
-            last_event_ts = ev["ts"]
-        kind = ev.get("kind") or ev.get("event")
-        if isinstance(ev.get("task_id"), str) and not task_id:
-            task_id = ev["task_id"]
-        if isinstance(ev.get("only_task"), str) and not task_id:
-            task_id = ev["only_task"]
-        if kind in {"node_started", "node_ended", "node_failed"}:
-            ev_node = ev.get("node") or ev.get("step")
-            if isinstance(ev_node, str):
-                node = ev_node
-            if isinstance(ev.get("exit_code"), int):
-                exit_code = ev["exit_code"]
-            if isinstance(ev.get("error"), str):
-                error = ev["error"]
-            outputs = ev.get("outputs")
-            if isinstance(outputs, dict):
-                raw_findings = outputs.get("review.findings")
-                if isinstance(raw_findings, list):
-                    for item in raw_findings:
-                        if isinstance(item, dict):
-                            loc = f"{item.get('file', '?')}:{item.get('line', '?')}"
-                            sev = item.get("severity", "info")
-                            body = item.get("body") or item.get("message") or ""
-                            findings.append(f"[{sev}] {loc} {body}".strip())
-                park = outputs.get("task.park")
-                if isinstance(park, dict) and park.get("reason"):
-                    park_reason = str(park["reason"])
-                elif isinstance(park, str) and park.strip():
-                    park_reason = park.strip()
-        if kind in {"run_ended", "run_failed"}:
-            if isinstance(ev.get("status"), str):
-                status = ev["status"]
-            if isinstance(ev.get("error"), str):
-                error = ev["error"]
-        if kind == "task_parked":
-            status = "parked"
-            if isinstance(ev.get("reason"), str):
-                park_reason = ev["reason"]
+    Raises:
+        LookupError: `run_id` names no run under `runs_dir`.
+    """
+    events = read_events(runs_dir, run_id)
+    data = report if report else read_report(runs_dir, run_id)
+    summary = summarize_run(run_id, events)
+    nodes = node_events(events)
+    last = nodes[-1] if nodes else None
+    end = None if isinstance(last, NodeStartedEvent) else last
+    started = next(
+        (
+            e
+            for e in reversed(nodes)
+            if isinstance(e, NodeStartedEvent)
+            and last is not None
+            and (e.node_id, e.task_id) == (last.node_id, last.task_id)
+        ),
+        None,
+    )
+    failed = last if isinstance(last, NodeFailedEvent) else None
 
-    if report:
-        task_id = task_id or (str(report["task_id"]) if report.get("task_id") else None)
-        if isinstance(report.get("status"), str):
-            status = report["status"]
-        if isinstance(report.get("error"), str) and not error:
-            error = report["error"]
-
-    # Read redacted exec log tail if a Class A exec log exists under artifacts/
-    artifacts_dir = runs_dir / run_id / "artifacts"
-    if artifacts_dir.is_dir():
-        exec_logs = sorted(artifacts_dir.glob("*exec*.log")) + sorted(artifacts_dir.glob("*exec*.txt"))
-        if exec_logs:
-            target = assert_class_a_path(exec_logs[-1])
-            exec_tail = redact_exec_text(target.read_text(encoding="utf-8", errors="replace"))
+    tasks = [t for t in data.get("tasks") or [] if isinstance(t, dict)]
+    parks = list(dict.fromkeys(str(t["park"]["reason"]) for t in tasks if t.get("park")))
+    task_id = summary.task_id
+    if task_id is None and not summary.is_wave and tasks and tasks[0].get("task"):
+        task_id = str(tasks[0]["task"])
+    error = failed.error if failed is not None else data.get("error")
 
     return EvidenceCitation(
         run_id=run_id,
         task_id=task_id,
-        node=node,
-        status=status,
-        exit_code=exit_code,
-        findings=findings,
-        park_reason=park_reason,
-        error=error,
-        exec_tail=exec_tail,
-        last_event_ts=last_event_ts,
+        node=last.node_id if last is not None else None,
+        status=str(data.get("outcome") or summary.state),
+        exit_code=end.exit_code if end is not None else None,
+        findings=_findings_of(events),
+        park_reason="; ".join(parks) or None,
+        waiting=summary.waiting,
+        resets_at=summary.resets_at,
+        end_kind=failed.end_kind if failed is not None else None,
+        error=str(error) if error else None,
+        exec_tail=_exec_tail(runs_dir / run_id, started),
+        last_event_ts=summary.last_event_ts,
     )
+
+
+_TRANSIENT_RE = re.compile(
+    r"(?i)\b(?:quota|rate[ _-]?limit(?:ed|s)?|usage limit|session limit|account limit|timeout"
+    r"|timed out|connection (?:refused|reset|closed|error)|50[234])\b"
+)
 
 
 def classify_stop_bucket(citation: EvidenceCitation) -> str:
     """Classify a run stop into `product decision`, `code/test regression`, or `transient infra/quota`."""
-    if citation.status == "parked" or citation.park_reason:
+    if citation.status == "parked":
         return "product decision"
-    err = (citation.error or "").lower()
-    if any(tok in err for tok in ("quota", "limit", "timeout", "connection", "502", "503", "rate")):
+    if citation.resets_at or citation.end_kind in {"limit", "connection", "timeout"}:
+        return "transient infra/quota"
+    if _TRANSIENT_RE.search(citation.error or citation.waiting or ""):
+        return "transient infra/quota"
+    if citation.park_reason or citation.waiting:
+        return "product decision"
+    if citation.status == "interrupted":
         return "transient infra/quota"
     return "code/test regression"
+
+
+def _latest_wave(runs: Mapping[str, RunSummary], state: str, workflow: str | None = None) -> str | None:
+    waves = [
+        r
+        for r in runs.values()
+        if r.is_wave and r.state == state and (workflow is None or r.workflow == workflow)
+    ]
+    return max(waves, key=lambda r: (r.started_at, r.run_id)).run_id if waves else None
+
+
+def _resume_argv(
+    run: RunSummary,
+    runs: Mapping[str, RunSummary],
+    *,
+    scheduling: Scheduling,
+    repo: Path,
+    runs_dir: Path,
+    policy_path: Path | None,
+) -> list[str] | None:
+    """The `dop resume` command that continues `run`, or None when `dop resume` would refuse or
+    pass it over. A unit run of a wave continues with its wave."""
+    if scheduling.busy:
+        return None
+    target = run
+    if run.wave_run is not None:
+        wave = runs.get(run.wave_run)
+        if wave is None or wave.state != "interrupted":
+            return None
+        target = wave
+    if target.is_wave:
+        interrupted = _latest_wave(runs, "interrupted")
+        if target.state == "interrupted":
+            if target.run_id != interrupted:
+                return None
+        elif interrupted is not None or target.run_id != _latest_wave(runs, "failed", target.workflow):
+            return None
+    elif target.run_id not in latest_runs(runs):
+        return None
+    workflow = target.workflow_file
+    if workflow is None or not workflow.is_file():
+        return None
+    try:
+        read = read_workflow(workflow)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not read.valid:
+        return None
+    argv = ["dop", "resume", str(workflow), "--repo", str(repo), "--runs-dir", str(runs_dir)]
+    if policy_path is not None:
+        argv += ["--policy", str(policy_path.resolve())]
+    # a detached scheduler outlives the command; `--detach` takes units of one task only
+    if read.board is None or read.board.units_by == "task":
+        argv.append("--detach")
+    return argv
+
+
+def propose_actions(
+    run_id: str,
+    runs: Mapping[str, RunSummary],
+    *,
+    scheduling: Scheduling,
+    repo: Path,
+    runs_dir: Path,
+    policy_path: Path | None = None,
+) -> list[ProposedAction]:
+    """The commands that can work on run `run_id` now: `dop resume` and `dop close` for an
+    unfinished run or a failed wave run that no live process holds; none for any other run."""
+    run = runs.get(run_id)
+    if run is None or scheduling.holds(run_id):
+        return []
+    if not (run.state == "interrupted" or (run.is_wave and run.state == "failed")):
+        return []
+    proposals: list[ProposedAction] = []
+    resume = _resume_argv(
+        run,
+        runs,
+        scheduling=scheduling,
+        repo=repo,
+        runs_dir=runs_dir,
+        policy_path=policy_path,
+    )
+    if resume is not None:
+        if run.state == "failed":
+            label = "Resume the wave once its lane is repaired"
+        elif run.is_wave or run.wave_run is not None:
+            label = "Resume the wave, which continues its interrupted unit runs"
+        else:
+            label = f"Resume every interrupted run of workflow `{run.workflow}`"
+        proposals.append(ProposedAction(proposal_id=f"resume-{run_id}", label=label, argv=resume))
+    proposals.append(
+        ProposedAction(
+            proposal_id=f"close-{run_id}",
+            label="Close the run and keep its lane for manual follow-up",
+            argv=["dop", "close", run_id, "--runs-dir", str(runs_dir)],
+        )
+    )
+    return proposals
+
+
+def format_options(proposals: Sequence[ProposedAction]) -> list[str]:
+    lines = ["- Options (reply with `Go <proposal_id>` to execute):"]
+    for idx, prop in enumerate(proposals, start=1):
+        lines.append(f"  {idx}. [{prop.proposal_id}] {prop.label}: `{prop.command_text}`")
+    return lines
 
 
 def format_escalation_briefing(
     citation: EvidenceCitation,
     *,
+    proposals: Sequence[ProposedAction] = (),
     non_goals: list[str] | None = None,
-) -> tuple[str, list[ProposedAction]]:
-    """Build a concise Class A escalation briefing and proposed `Go`-gated commands."""
+    inspect_command: str | None = None,
+) -> str:
+    """Build a concise Class A escalation briefing with its `Go`-gated commands."""
     bucket = classify_stop_bucket(citation)
-    node_label = redact_field(citation.node or "unknown-node")
-    task_label = redact_field(citation.task_id or "unknown-task")
+    task_label = redact_field(citation.task_id or "wave")
     park_reason = redact_field(citation.park_reason or "")
+    waiting = redact_field(citation.waiting or "")
     error = redact_field(citation.error or "")
 
-    evidence_bits: list[str] = [f"run_id=`{citation.run_id}`", f"node=`{node_label}`"]
+    evidence_bits: list[str] = [f"run_id=`{citation.run_id}`"]
+    if citation.node:
+        evidence_bits.append(f"node=`{redact_field(citation.node)}`")
     if citation.exit_code is not None:
         evidence_bits.append(f"exit_code=`{citation.exit_code}`")
     if park_reason:
         evidence_bits.append(f"task.park=`{park_reason}`")
+    if waiting:
+        evidence_bits.append(f"waiting=`{waiting}`")
     if citation.findings:
-        evidence_bits.append(f"findings=`{redact_field(citation.findings[0])}`")
+        more = f" (+{len(citation.findings) - 1} more)" if len(citation.findings) > 1 else ""
+        evidence_bits.append(f"findings=`{redact_field(citation.findings[0])}`{more}")
     if error:
         evidence_bits.append(f"error=`{error}`")
-
-    proposals = [
-        ProposedAction(
-            proposal_id=f"resume-{citation.run_id}",
-            label="Resume run after fixing/confirming inputs",
-            argv=["dop", "resume", citation.run_id],
-        ),
-        ProposedAction(
-            proposal_id=f"close-{citation.run_id}",
-            label="Close unfinished run and keep lane for manual follow-up",
-            argv=["dop", "close", citation.run_id],
-        ),
-    ]
 
     lines = [
         f"Escalation: `{task_label}` stopped (`{redact_field(citation.status)}`)",
         f"- Evidence: {', '.join(evidence_bits)}",
-        f"- Probable cause ({bucket}): {park_reason or error or 'see Class A journal'}",
+        f"- Probable cause ({bucket}): {park_reason or waiting or error or 'see Class A journal'}",
     ]
     if non_goals:
         lines.append(f"- Non-Goal check: checked against {len(non_goals)} ROADMAP Non-Goal(s)")
-    lines.append("- Options (reply with `Go <proposal_id>` to execute):")
-    for idx, prop in enumerate(proposals, start=1):
-        lines.append(f"  {idx}. [{prop.proposal_id}] {prop.label}: `{prop.command_text}`")
-    return "\n".join(lines), proposals
+    if proposals:
+        lines.extend(format_options(proposals))
+    else:
+        command = inspect_command or f"dop report {citation.run_id}"
+        lines.append(f"- Options: no command applies to this run now; inspect it with `{command}`")
+    return "\n".join(lines)
 
 
 def format_wave_briefing(
@@ -272,34 +387,44 @@ def format_wave_briefing(
     units: list[dict[str, Any]],
     next_wave_candidates: list[str] | None = None,
     error: str | None = None,
+    proposals: Sequence[ProposedAction] = (),
 ) -> str:
-    """Build a concise Class A wave completion briefing."""
-    landed_units = [u for u in units if u.get("landed")]
-    failed_units = [u for u in units if u.get("status") == "failed"]
-    parked_units = [u for u in units if u.get("status") == "parked"]
+    """Build a concise Class A wave completion briefing.
+
+    Each of `units` holds `unit_id`, `run_id`, `status` (as the unit run ended), `landed` (its lane
+    reached the wave lane) and `error`."""
+    statuses = ["landed" if u.get("landed") else str(u.get("status") or "unknown") for u in units]
+    counted = [f"{statuses.count(s)} {s}" for s in ("landed", "failed", "parked")]
+    others = sorted(set(statuses) - {"landed", "failed", "parked"})
+    # redaction reads each status as it is written: rewording one would hide a secret from it
+    counted += [f"{statuses.count(s)} {'not started' if s == 'not_started' else s}" for s in others]
 
     lines = [
         f"Wave briefing: `run_id={round_id}` ({'ok' if ok else 'failed'}, landed={landed})",
-        f"- Units: {len(landed_units)} landed, {len(failed_units)} failed, {len(parked_units)} parked",
+        f"- Units: {', '.join(redact_field(c) for c in counted)}",
     ]
     if error:
         lines.append(f"- Wave error: `{redact_field(error)}`")
-    for unit in units:
+    for unit, status in zip(units, statuses, strict=True):
         uid = redact_field(unit.get("unit_id") or unit.get("task_id") or "?")
-        urid = redact_field(unit.get("run_id") or round_id)
-        ustatus = redact_field(unit.get("status") or "unknown")
+        urid = redact_field(unit.get("run_id") or "none")
         uerr = f" ({redact_field(unit['error'])})" if unit.get("error") else ""
-        lines.append(f"  - `{uid}`: status=`{ustatus}` run_id=`{urid}`{uerr}")
+        lines.append(f"  - `{uid}`: status=`{redact_field(status)}` run_id=`{urid}`{uerr}")
     if next_wave_candidates:
         lines.append(f"- Draft next wave (awaiting `Go`): {', '.join(f'`{redact_field(t)}`' for t in next_wave_candidates)}")
+    if proposals:
+        lines.extend(format_options(proposals))
     return "\n".join(lines)
 
 
 class CommandGate:
-    """Persists proposed state-changing commands and executes them only on explicit operator `Go`."""
+    """Persists proposed state-changing commands and executes them only on explicit operator `Go`.
+
+    The proposals are changed under a file lock, so the daemon and a `dop pm` command share them."""
 
     def __init__(self, state_dir: Path, *, repo: Path) -> None:
         self._proposals_path = state_dir / "proposals.json"
+        self._lock_path = state_dir / "proposals.lock"
         self._repo = repo
 
     def _load(self) -> dict[str, dict[str, Any]]:
@@ -309,20 +434,23 @@ class CommandGate:
         return raw if isinstance(raw, dict) else {}
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
-        self._proposals_path.parent.mkdir(parents=True, exist_ok=True)
-        self._proposals_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        atomic_write(self._proposals_path, text.encode("utf-8"))
 
     def record_proposals(self, proposals: list[ProposedAction]) -> None:
         """Persist proposed actions so either Slack or terminal can approve them."""
-        data = self._load()
-        for prop in proposals:
-            data[prop.proposal_id] = {
-                "proposal_id": prop.proposal_id,
-                "label": prop.label,
-                "argv": prop.argv,
-                "created_at": prop.created_at,
-            }
-        self._save(data)
+        if not proposals:
+            return
+        with locked(self._lock_path):
+            data = self._load()
+            for prop in proposals:
+                data[prop.proposal_id] = {
+                    "proposal_id": prop.proposal_id,
+                    "label": prop.label,
+                    "argv": prop.argv,
+                    "created_at": prop.created_at,
+                }
+            self._save(data)
 
     def list_proposals(self) -> list[ProposedAction]:
         """Return all pending proposals."""
@@ -336,6 +464,20 @@ class CommandGate:
             for item in self._load().values()
         ]
 
+    def _authorize(
+        self, argv: list[str], *, operator_reply: str | None, stage: int, bot_user_id: str | None
+    ) -> None:
+        if is_read_only_command(argv):
+            return
+        if stage < 2:
+            raise ApprovalRequiredError(
+                f"Stage {stage} forbids executing state-changing command `{shlex.join(argv)}` without Stage 2+ and explicit Go"
+            )
+        if not operator_reply or parse_go(operator_reply, bot_user_id=bot_user_id) is None:
+            raise ApprovalRequiredError(
+                f"Refusing to execute `{shlex.join(argv)}` without explicit operator Go"
+            )
+
     def execute(
         self,
         argv: list[str],
@@ -345,16 +487,15 @@ class CommandGate:
         bot_user_id: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Execute `argv` only if read-only or explicitly confirmed with operator `Go`."""
-        if not is_read_only_command(argv):
-            if stage < 2:
-                raise ApprovalRequiredError(
-                    f"Stage {stage} forbids executing state-changing command `{shlex.join(argv)}` without Stage 2+ and explicit Go"
-                )
-            if not operator_reply or parse_go(operator_reply, bot_user_id=bot_user_id) is None:
-                raise ApprovalRequiredError(
-                    f"Refusing to execute `{shlex.join(argv)}` without explicit operator Go"
-                )
-        return subprocess.run(argv, cwd=self._repo, capture_output=True, text=True, check=False)
+        self._authorize(argv, operator_reply=operator_reply, stage=stage, bot_user_id=bot_user_id)
+        return subprocess.run(
+            dop_command(argv),
+            cwd=self._repo,
+            capture_output=True,
+            text=True,
+            check=False,
+            start_new_session=True,  # a Ctrl-C to the daemon leaves the command running
+        )
 
     def approve_proposal(
         self,
@@ -364,14 +505,22 @@ class CommandGate:
         stage: int = 2,
         bot_user_id: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Execute a previously recorded proposal after verifying explicit operator `Go`."""
-        data = self._load()
-        if proposal_id not in data:
-            raise KeyError(f"Unknown proposal_id '{proposal_id}'")
-        if parse_go(operator_reply, bot_user_id=bot_user_id) != proposal_id:
-            raise ApprovalRequiredError(f"Refusing to execute '{proposal_id}' without `Go {proposal_id}`")
-        argv = list(data[proposal_id]["argv"])
-        result = self.execute(argv, operator_reply=operator_reply, stage=stage, bot_user_id=bot_user_id)
-        del data[proposal_id]
-        self._save(data)
-        return result
+        """Execute a previously recorded proposal after verifying explicit operator `Go`.
+
+        The proposal is taken before its command runs, so it runs once.
+
+        Raises:
+            UnknownProposalError: no proposal `proposal_id` is pending.
+            ApprovalRequiredError: the reply or the stage does not allow the command.
+        """
+        with locked(self._lock_path):
+            data = self._load()
+            if proposal_id not in data:
+                raise UnknownProposalError(proposal_id)
+            if parse_go(operator_reply, bot_user_id=bot_user_id) != proposal_id:
+                raise ApprovalRequiredError(f"Refusing to execute '{proposal_id}' without `Go {proposal_id}`")
+            argv = list(data[proposal_id]["argv"])
+            self._authorize(argv, operator_reply=operator_reply, stage=stage, bot_user_id=bot_user_id)
+            del data[proposal_id]
+            self._save(data)
+        return self.execute(argv, operator_reply=operator_reply, stage=stage, bot_user_id=bot_user_id)

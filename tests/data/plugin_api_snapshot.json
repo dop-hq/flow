@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.3",
+  "contract_version": "4.4",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -728,6 +728,447 @@
       },
       "kind": "model"
     },
+    "NodeCompletedEvent": {
+      "fields": {
+        "absent": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
+        },
+        "base_head": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "cached_tokens": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "cmd": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "commit_size": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.journal.CommitSize | None"
+        },
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "cost_usd_estimated": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "denials": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "duration_ms": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "event": {
+          "default": "'node_completed'",
+          "required": false,
+          "type": "typing.Literal['node_completed']"
+        },
+        "exit_code": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "head": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "model": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "output_channel": {
+          "default": "None",
+          "required": false,
+          "type": "typing.Literal['files', 'fenced'] | None"
+        },
+        "outputs": {
+          "default_factory": "dict",
+          "required": false,
+          "type": "dict[str, typing.Any]"
+        },
+        "task_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "tokens": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "usage": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.protocols.TokenUsage | None"
+        }
+      },
+      "kind": "model"
+    },
+    "NodeFailedEvent": {
+      "fields": {
+        "absent": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
+        },
+        "cached_tokens": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "cmd": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "cost_usd_estimated": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "denials": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "duration_ms": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "end_kind": {
+          "default": "'error'",
+          "required": false,
+          "type": "str"
+        },
+        "error": {
+          "required": true,
+          "type": "str"
+        },
+        "event": {
+          "default": "'node_failed'",
+          "required": false,
+          "type": "typing.Literal['node_failed']"
+        },
+        "exit_code": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "model": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "output_channel": {
+          "default": "None",
+          "required": false,
+          "type": "typing.Literal['files', 'fenced'] | None"
+        },
+        "outputs": {
+          "default_factory": "dict",
+          "required": false,
+          "type": "dict[str, typing.Any]"
+        },
+        "task_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "tokens": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "usage": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.protocols.TokenUsage | None"
+        }
+      },
+      "kind": "model"
+    },
+    "NodeStartedEvent": {
+      "fields": {
+        "access": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "account": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "arm": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "attempt": {
+          "default": "1",
+          "required": false,
+          "type": "int"
+        },
+        "checkout": {
+          "default": "None",
+          "required": false,
+          "type": "typing.Literal['disposable'] | None"
+        },
+        "credentials_withheld": {
+          "default": "None",
+          "required": false,
+          "type": "bool | None"
+        },
+        "dirty": {
+          "default": "None",
+          "required": false,
+          "type": "bool | None"
+        },
+        "effort": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "event": {
+          "default": "'node_started'",
+          "required": false,
+          "type": "typing.Literal['node_started']"
+        },
+        "experiment": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "fingerprint": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "flow": {
+          "required": true,
+          "type": "str"
+        },
+        "harness": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "head": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "log_path": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "model": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "module": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "node_type": {
+          "required": true,
+          "type": "str"
+        },
+        "prefer": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "prompt_kind": {
+          "default": "None",
+          "required": false,
+          "type": "typing.Literal['resume'] | None"
+        },
+        "prompt_path": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "route": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "sandbox": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "start_state": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "stdin": {
+          "default": "None",
+          "required": false,
+          "type": "typing.Literal['terminal', 'closed'] | None"
+        },
+        "step_id": {
+          "required": true,
+          "type": "str"
+        },
+        "switch_mode": {
+          "default": "None",
+          "required": false,
+          "type": "typing.Literal['continue', 'park', 'takeover', 'restart'] | None"
+        },
+        "takeover_from": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "task_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        }
+      },
+      "kind": "model"
+    },
+    "NodeWaitingEvent": {
+      "fields": {
+        "cached_tokens": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "cmd": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "cost_usd_estimated": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "duration_ms": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "event": {
+          "default": "'node_waiting'",
+          "required": false,
+          "type": "typing.Literal['node_waiting']"
+        },
+        "exit_code": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "parks_step": {
+          "default": "False",
+          "required": false,
+          "type": "bool"
+        },
+        "reason": {
+          "required": true,
+          "type": "str"
+        },
+        "resets_at": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "task_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "tokens": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "usage": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.protocols.TokenUsage | None"
+        },
+        "wait_seconds": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        }
+      },
+      "kind": "model"
+    },
     "Notifier": {
       "attributes": {
         "contract_version": "str",
@@ -959,6 +1400,83 @@
       },
       "kind": "model"
     },
+    "RunClosedEvent": {
+      "fields": {
+        "actor": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.actor.Actor | None"
+        },
+        "event": {
+          "default": "'run_closed'",
+          "required": false,
+          "type": "typing.Literal['run_closed']"
+        },
+        "reason": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "run_id": {
+          "required": true,
+          "type": "str"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        }
+      },
+      "kind": "model"
+    },
+    "RunCompletedEvent": {
+      "fields": {
+        "board_owed": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[dopflow.journal.OwedTransition]"
+        },
+        "duration_ms": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        },
+        "error": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "event": {
+          "default": "'run_completed'",
+          "required": false,
+          "type": "typing.Literal['run_completed']"
+        },
+        "landed_tasks": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[str]"
+        },
+        "ok": {
+          "required": true,
+          "type": "bool"
+        },
+        "park": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.protocols.TaskPark | None"
+        },
+        "run_id": {
+          "required": true,
+          "type": "str"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        }
+      },
+      "kind": "model"
+    },
     "RunLanded": {
       "fields": {
         "commit": {
@@ -1079,6 +1597,133 @@
         "workflow": {
           "required": true,
           "type": "str"
+        }
+      },
+      "kind": "model"
+    },
+    "RunStartedEvent": {
+      "fields": {
+        "actor": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.actor.Actor | None"
+        },
+        "base_commit": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "base_name": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "dopflow_commit": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "dopflow_dirty": {
+          "default": "None",
+          "required": false,
+          "type": "bool | None"
+        },
+        "dopflow_version": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "entry": {
+          "required": true,
+          "type": "str"
+        },
+        "event": {
+          "default": "'run_started'",
+          "required": false,
+          "type": "typing.Literal['run_started']"
+        },
+        "only_task": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "policy_file": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.journal.SourceFile | None"
+        },
+        "recorded_outputs": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
+        },
+        "resumed": {
+          "default": "False",
+          "required": false,
+          "type": "bool"
+        },
+        "route_override": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.schema.RouteOverride | None"
+        },
+        "run_base": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.journal.RunBase | None"
+        },
+        "run_id": {
+          "required": true,
+          "type": "str"
+        },
+        "task": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.journal.TaskAsRead | None"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "unit_tasks": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
+        },
+        "wave_only": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "wave_outputs": {
+          "default": "None",
+          "required": false,
+          "type": "dict[str, typing.Any] | None"
+        },
+        "wave_run": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "wave_unit_tasks": {
+          "default": "None",
+          "required": false,
+          "type": "dict[str, list[str]] | None"
+        },
+        "wave_units": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
+        },
+        "workflow": {
+          "required": true,
+          "type": "str"
+        },
+        "workflow_file": {
+          "default": "None",
+          "required": false,
+          "type": "dopflow.journal.SourceFile | None"
         }
       },
       "kind": "model"
@@ -1808,6 +2453,109 @@
       },
       "kind": "model"
     },
+    "UnitRunEndedEvent": {
+      "fields": {
+        "error": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "event": {
+          "default": "'unit_run_ended'",
+          "required": false,
+          "type": "typing.Literal['unit_run_ended']"
+        },
+        "landed": {
+          "required": true,
+          "type": "bool"
+        },
+        "landed_tasks": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[str]"
+        },
+        "met_criteria": {
+          "default_factory": "dict",
+          "required": false,
+          "type": "dict[str, dopflow.journal.MetCriteria]"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "run_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "status": {
+          "required": true,
+          "type": "str"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "unit": {
+          "required": true,
+          "type": "str"
+        }
+      },
+      "kind": "model"
+    },
+    "UnitRunParkedEvent": {
+      "fields": {
+        "account": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "event": {
+          "default": "'unit_run_parked'",
+          "required": false,
+          "type": "typing.Literal['unit_run_parked']"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "reason": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "run_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "unit": {
+          "required": true,
+          "type": "str"
+        },
+        "until": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "wait_seconds": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "waits": {
+          "required": true,
+          "type": "bool"
+        }
+      },
+      "kind": "model"
+    },
     "Verifier": {
       "kind": "alias",
       "type": "typing.Literal['agent', 'human']"
@@ -2070,6 +2818,10 @@
       "kind": "function",
       "signature": "def (runs_dir: Path, run_id: str, node_id: str, attempt: int, task_id: str | None = None) -> str | None"
     },
+    "read_events": {
+      "kind": "function",
+      "signature": "def (runs_dir: Path, run_id: str) -> list[BaseModel]"
+    },
     "read_experiments": {
       "kind": "function",
       "signature": "def (policy_path: Path | None) -> dict[str, ExperimentRead]"
@@ -2077,6 +2829,10 @@
     "read_journaled_workflow": {
       "kind": "function",
       "signature": "def (runs_dir: Path, run_id: str, policy_path: Path | None = None) -> WorkflowFileRead | None"
+    },
+    "read_report": {
+      "kind": "function",
+      "signature": "def (runs_dir: Path, run_id: str) -> dict[str, Any]"
     },
     "read_run": {
       "kind": "function",
@@ -2093,6 +2849,10 @@
     "resolve_runs_dir": {
       "kind": "function",
       "signature": "def (repo: Path, policy_path: Path | None) -> Path"
+    },
+    "run_is_live": {
+      "kind": "function",
+      "signature": "def (runs_dir: Path, run_id: str) -> bool"
     },
     "tier_effort": {
       "kind": "function",

@@ -37,12 +37,22 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - A run resolves its base once, at its first start, and journals it (`run_started.run_base`: `name`, `commit`, `branch`, `ref`); a resume and the landing read it from there, and `{{base.ref}}` of `scheduler.land_branch` renders the same on resume.
   Switching the branch in the main checkout during a run or before `dop resume` no longer changes where the run lands: a run without `scheduler.land_branch` writes the checkout that has its target branch, and parks when none does.
   A wave with `scheduler.land_branch` whose base branch is gone when it lands lands on the existing integration branch, or parks when that branch is still to be created.
+- `dopflow-pm` reads the journals, reports and notifier events dopflow writes: a wave briefing names landed, failed and parked units as such, and an escalation names the node, exit code, findings and park reason.
+  A proposed `dop resume` or `dop close` is offered only where it can work, and a command that exits non-zero is answered as failed.
+  Runs parked through `park_on_exit` or an account limit raise a message and the stall alarm.
+  Events spooled while the daemon was down reach Slack, an error in one message is answered, a mention is handled once, the daemon answers messages off its event loop, and it ends with an error when its heartbeat or Slack task ends or a Slack token is missing.
+  The secret filter also replaces fine-grained GitHub tokens (`github_pat_`).
+  Nothing needs migrating; proposals recorded before an update name commands that fail when approved, and `dop pm brief <run-id>` records them anew.
 - `--on-harness-switch restart` takes a writing node back to the state it started on, journaled as `node_started.start_state`, instead of resetting the lane to the base; a restarted `read-only` node resets nothing.
   Migration: none for journals and workflows; an interrupted node without a journaled start restarts only when it started on a clean workspace, and otherwise parks until `dop resume --on-harness-switch takeover`.
 
 ### Added
 
 - `run_completed` lists the board transitions the run owes (`board_owed`), and `dop run` and `dop resume` write the ones a crash or a failing board left out. A failed `success` or `landed` write leaves the run's outcome alone and prints as `board error:`. `board_transition` gains `applied`, `owed_from` and `superseded`. Runs journaled without `board_owed` owe nothing.
+
+- `dopflow.plugin` exports `read_events` with the event classes a companion reads (`RunStartedEvent`, `NodeStartedEvent`, `NodeWaitingEvent`, `NodeCompletedEvent`, `NodeFailedEvent`, `UnitRunParkedEvent`, `UnitRunEndedEvent`, `RunCompletedEvent`, `RunClosedEvent`), `read_report` with the data of `dop report`, and `run_is_live`.
+  `CONTRACT_VERSION` is `4.4` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.3` keep loading.
+  Nothing needs migrating.
 
 - A run whose landed lane holds uncommitted changes journals `landed_dirty`, and `dop run`, `dop status` and `dop report` warn about it.
   An older dopflow cannot read a journal that holds `landed_dirty`.

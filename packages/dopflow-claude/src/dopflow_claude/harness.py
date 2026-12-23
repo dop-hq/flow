@@ -550,7 +550,7 @@ class ClaudeHarness:
     """`RunnerAdapter` for Claude Code."""
 
     name = "claude"
-    contract_version = "4.3"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.4"  # dopflow.plugin contract this adapter is built against
     supports_subagents = True
     applies_sandbox = True
     withholds_credentials = True

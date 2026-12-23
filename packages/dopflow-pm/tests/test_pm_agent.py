@@ -8,7 +8,7 @@ import socket
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,27 +29,15 @@ from dopflow_pm.evidence import (
     ClassAViolationError,
     CommandGate,
     assert_class_a_path,
-    collect_run_evidence,
-    format_escalation_briefing,
     format_wave_briefing,
     is_read_only_command,
     parse_go,
     redact_exec_text,
 )
-from dopflow_pm.heartbeat import check_stalled
 from dopflow_pm.memory import PmMemoryStore
 from dopflow_pm.notifier import PmNotifier, classify_event
 from dopflow_pm.setup_wizard import merge_policy_pm, run_setup_wizard
 from dopflow_pm.slack import SlackSocketClient
-
-
-def _write_events(runs_dir: Path, run_id: str, events: list[dict[str, Any]]) -> Path:
-    run_dir = runs_dir / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    path = run_dir / "events.jsonl"
-    path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
-    return path
-
 
 # ------------------------------------------------------------------ AC #1: Notifier
 
@@ -148,67 +136,6 @@ def test_notifier_spools_to_inbox_and_never_raises_when_daemon_is_down(tmp_path:
     envelope = json.loads(lines[0])
     assert envelope["trigger"] == "run_failed"
     assert envelope["event"]["run_id"] == "r9"
-
-
-# ------------------------------------------------------------------ AC #2: Heartbeat
-
-
-def test_heartbeat_wakes_only_on_stale_runs_and_alerts_once_per_stall_state(tmp_path: Path) -> None:
-    runs_dir = tmp_path / "runs"
-    state_dir = tmp_path / "pm-state"
-    now = datetime(2026, 12, 15, 20, 0, tzinfo=UTC)
-
-    _write_events(runs_dir, "r-fresh", [{"kind": "node_started", "ts": (now - timedelta(minutes=5)).isoformat()}])
-    _write_events(runs_dir, "r-stale", [{"kind": "node_started", "ts": (now - timedelta(minutes=45)).isoformat()}])
-    _write_events(runs_dir, "r-parked", [{"kind": "task_parked", "ts": (now - timedelta(minutes=150)).isoformat()}])
-
-    status_payload = {
-        "units": {
-            "T-fresh": {"run_id": "r-fresh", "status": "running"},
-            "T-stale": {"run_id": "r-stale", "status": "running"},
-            "T-parked": {"run_id": "r-parked", "status": "parked"},
-        }
-    }
-
-    first = check_stalled(
-        status_payload=status_payload,
-        runs_dir=runs_dir,
-        state_dir=state_dir,
-        staleness_minutes=30.0,
-        parked_staleness_minutes=120.0,
-        now=now,
-    )
-    assert {(a.run_id, a.kind) for a in first} == {
-        ("r-stale", "active_stalled"),
-        ("r-parked", "parked_stalled"),
-    }
-
-    # Same stall state 10 minutes later produces ZERO duplicate alerts
-    second = check_stalled(
-        status_payload=status_payload,
-        runs_dir=runs_dir,
-        state_dir=state_dir,
-        staleness_minutes=30.0,
-        parked_staleness_minutes=120.0,
-        now=now + timedelta(minutes=10),
-    )
-    assert second == []
-
-    # If r-stale advances to a new event and stalls again later, it alerts once for the new stall state
-    new_ts = (now + timedelta(minutes=15)).isoformat()
-    _write_events(runs_dir, "r-fresh", [{"kind": "node_started", "ts": (now + timedelta(minutes=55)).isoformat()}])
-    _write_events(runs_dir, "r-stale", [{"kind": "node_ended", "ts": new_ts}])
-    third = check_stalled(
-        status_payload=status_payload,
-        runs_dir=runs_dir,
-        state_dir=state_dir,
-        staleness_minutes=30.0,
-        parked_staleness_minutes=120.0,
-        now=now + timedelta(minutes=60),
-    )
-    assert len(third) == 1
-    assert third[0].run_id == "r-stale"
-    assert third[0].last_event_ts == new_ts
 
 
 # ------------------------------------------------------------------ AC #3: Shared memory & Slack Socket Mode
@@ -311,7 +238,7 @@ def test_slack_and_terminal_harnesses_share_local_memory_and_repo_product_docs(t
 # ------------------------------------------------------------------ AC #4: Class A evidence & Go gate
 
 
-def test_class_a_evidence_boundary_citations_and_go_gate(tmp_path: Path) -> None:
+def test_class_a_boundary_wave_briefing_and_go_gate(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     state_dir = tmp_path / "pm-state"
 
@@ -325,29 +252,6 @@ def test_class_a_evidence_boundary_citations_and_go_gate(tmp_path: Path) -> None
     assert "xoxb-12345-abc" not in redacted
     assert "ok line" in redacted
 
-    _write_events(
-        runs_dir,
-        "r-fail",
-        [
-            {"kind": "node_started", "node": "build/test", "task_id": "TASK-0218", "ts": "2026-12-15T19:00:00+00:00"},
-            {
-                "kind": "node_ended",
-                "node": "build/test",
-                "exit_code": 1,
-                "error": "pytest failed",
-                "outputs": {"review.findings": [{"severity": "high", "file": "src/a.py", "line": 12, "body": "bug"}]},
-                "ts": "2026-12-15T19:02:00+00:00",
-            },
-            {"kind": "run_ended", "status": "failed", "error": "pytest failed", "ts": "2026-12-15T19:02:01+00:00"},
-        ],
-    )
-    citation = collect_run_evidence(runs_dir, "r-fail")
-    briefing, proposals = format_escalation_briefing(citation, non_goals=["Hosted SaaS"])
-    assert "run_id=`r-fail`" in briefing
-    assert "node=`build/test`" in briefing
-    assert "exit_code=`1`" in briefing
-    assert "[high] src/a.py:12 bug" in briefing
-
     wave_brief = format_wave_briefing(
         round_id="w-10",
         ok=True,
@@ -360,7 +264,6 @@ def test_class_a_evidence_boundary_citations_and_go_gate(tmp_path: Path) -> None
 
     # CommandGate blocks state-changing commands without Stage 2+ and explicit Go
     gate = CommandGate(state_dir, repo=tmp_path)
-    gate.record_proposals(proposals)
     assert is_read_only_command(["dop", "status", "--json"])
     assert not is_read_only_command(["dop", "resume", "r-fail"])
     assert parse_go("Go resume-r-fail") == "resume-r-fail"

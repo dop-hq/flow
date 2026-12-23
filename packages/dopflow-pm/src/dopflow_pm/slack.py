@@ -3,6 +3,9 @@
 Uses Python's standard library (`asyncio`, `ssl`, `urllib.request`) for zero external runtime
 dependencies while supporting real Slack Socket Mode (`apps.connections.open`, envelope ACKs,
 `events_api`, `disconnect` reconnect, and `chat.postMessage`).
+
+Messages are answered off the event loop, those of one thread in order. A message that cannot be
+handled is answered with the error, and a connection that fails is opened again.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import json
 import os
 import ssl
 import struct
+import sys
 import urllib.request
 from collections import deque
 from collections.abc import Callable
@@ -22,7 +26,25 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from dopflow_pm.config import SlackConfig
-from dopflow_pm.redact import redact
+from dopflow_pm.redact import redact, redact_field
+
+RECONNECT_SECONDS = 2.0
+_SEEN_MESSAGES = 1000
+# `apps.connections.open` errors that no retry clears
+_AUTH_ERRORS = frozenset(
+    {
+        "account_inactive",
+        "invalid_auth",
+        "not_allowed_token_type",
+        "not_authed",
+        "token_expired",
+        "token_revoked",
+    }
+)
+
+
+class SlackAuthError(RuntimeError):
+    """Slack refuses the app token."""
 
 
 @dataclass(frozen=True)
@@ -55,7 +77,12 @@ class SocketTransport(Protocol):
 
 
 def open_socket_url(app_token: str, *, timeout: float = 15.0) -> str:
-    """Request an outbound `wss://` Socket Mode URL from Slack's `apps.connections.open`."""
+    """Request an outbound `wss://` Socket Mode URL from Slack's `apps.connections.open`.
+
+    Raises:
+        SlackAuthError: Slack refuses the token.
+        RuntimeError: the request failed otherwise.
+    """
     req = urllib.request.Request(
         "https://slack.com/api/apps.connections.open",
         data=b"",
@@ -68,7 +95,8 @@ def open_socket_url(app_token: str, *, timeout: float = 15.0) -> str:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if not isinstance(data, dict) or not data.get("ok") or not isinstance(data.get("url"), str):
-        raise RuntimeError(f"Slack apps.connections.open failed: {data}")
+        refused = isinstance(data, dict) and data.get("error") in _AUTH_ERRORS
+        raise (SlackAuthError if refused else RuntimeError)(f"Slack apps.connections.open failed: {data}")
     return str(data["url"])
 
 
@@ -209,16 +237,24 @@ class SlackSocketClient:
         self._post_fn = post_fn
         self._state_dir = state_dir
         self._threads: dict[str, deque[str]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._seen: dict[tuple[str, str], None] = {}  # insertion ordered, the oldest dropped
+        self._answers: set[asyncio.Task[None]] = set()
 
     def _send_reply(self, channel: str, text: str, thread_ts: str | None) -> None:
-        """Send one message to Slack; every outbound text passes here and is redacted."""
+        """Send one message to Slack; every outbound text passes here and is redacted.
+
+        Raises:
+            RuntimeError: there is no bot token, or Slack refuses the message.
+        """
         text = redact(text)
         if self._post_fn is not None:
             self._post_fn(channel, text, thread_ts)
             return
         bot_token = self.config.bot_token(state_dir=self._state_dir)
-        if bot_token:
-            post_slack_message(bot_token, channel=channel, text=text, thread_ts=thread_ts)
+        if not bot_token:
+            raise RuntimeError(f"Missing Slack bot token in env var {self.config.bot_token_env} or slack.env")
+        post_slack_message(bot_token, channel=channel, text=text, thread_ts=thread_ts)
 
     def send_briefing(self, text: str, *, channel: str | None = None) -> None:
         """Send an outbound briefing (escalation, wave, heartbeat, dispatch) to Slack."""
@@ -235,12 +271,20 @@ class SlackSocketClient:
 
     async def handle_envelope(self, raw_text: str, transport: SocketTransport) -> bool:
         """Process one Socket Mode envelope; returns `False` on `disconnect`."""
+        keep_going, message = await self._receive(raw_text, transport)
+        if message is not None:
+            await self._answer(message)
+        return keep_going
+
+    async def _receive(self, raw_text: str, transport: SocketTransport) -> tuple[bool, SlackMessage | None]:
+        """Acknowledge one envelope. Returns whether to go on reading, and the operator message it
+        carries that is to be answered."""
         try:
             envelope = json.loads(raw_text)
         except json.JSONDecodeError:
-            return True
+            return True, None
         if not isinstance(envelope, dict):
-            return True
+            return True, None
 
         envelope_id = envelope.get("envelope_id")
         if isinstance(envelope_id, str) and envelope_id:
@@ -248,39 +292,46 @@ class SlackSocketClient:
 
         msg_type = envelope.get("type")
         if msg_type == "disconnect":
-            return False
+            return False, None
         if msg_type != "events_api":
-            return True
+            return True, None
 
         payload = envelope.get("payload")
         event = payload.get("event") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or not isinstance(event, dict):
-            return True
+            return True, None
         if event.get("bot_id") or event.get("subtype"):
-            return True
+            return True, None
 
         ev_type = event.get("type")
         if ev_type not in {"message", "app_mention"}:
-            return True
+            return True, None
 
         allowed = self.config.resolved_allowed_user_ids()
         user = str(event.get("user") or "")
         if not allowed or user not in allowed:
-            return True
+            return True, None
 
         channel = str(event.get("channel") or "")
         if self.config.channel and channel != self.config.channel and not channel.startswith("D"):
-            return True
+            return True, None
 
         text = str(event.get("text") or "").strip()
         ts = str(event.get("ts") or "")
         thread_ts = str(event.get("thread_ts") or ts) if ts else None
         if not text:
-            return True
+            return True, None
 
-        thread_key = thread_ts or channel
-        history = self._record_thread(thread_key, f"operator({user}): {text}")
-        msg = SlackMessage(
+        if ts:
+            # Slack sends a mention both as `app_mention` and as `message`, and repeats an event
+            # whose acknowledgement it missed
+            if (channel, ts) in self._seen:
+                return True, None
+            self._seen[(channel, ts)] = None
+            if len(self._seen) > _SEEN_MESSAGES:
+                del self._seen[next(iter(self._seen))]
+
+        return True, SlackMessage(
             channel=channel,
             user=user,
             text=text,
@@ -288,27 +339,50 @@ class SlackSocketClient:
             thread_ts=thread_ts,
             bot_user_id=_bot_user_id(payload),
         )
-        reply = self._on_message(msg, history)
-        if reply:
-            self._record_thread(thread_key, f"pm: {reply}")
-            self._send_reply(channel, reply, thread_ts)
-        return True
 
-    async def run_session(self, transport: SocketTransport) -> None:
-        """Read envelopes from `transport` until EOF or `disconnect`."""
+    async def _answer(self, message: SlackMessage) -> None:
+        """Handle `message` and post the reply, both off the event loop; never raises."""
+        thread_key = message.thread_ts or message.channel
+        async with self._locks.setdefault(thread_key, asyncio.Lock()):
+            history = self._record_thread(thread_key, f"operator({message.user}): {message.text}")
+            try:
+                reply = await asyncio.to_thread(self._on_message, message, history)
+            except Exception as exc:  # noqa: BLE001 - the operator is told, the client goes on
+                reply = f"Could not handle the message: {type(exc).__name__}: {redact_field(str(exc))}"
+            if not reply:
+                return
+            self._record_thread(thread_key, f"pm: {reply}")
+            try:
+                await asyncio.to_thread(self._send_reply, message.channel, reply, message.thread_ts)
+            except Exception as exc:  # noqa: BLE001 - a lost reply must not end the client
+                print(f"dopflow-pm: cannot post a Slack reply: {redact_field(str(exc))}", file=sys.stderr)
+
+    async def run_session(self, transport: SocketTransport, *, wait_for_answers: bool = True) -> None:
+        """Read envelopes from `transport` until EOF or `disconnect`, going on while messages are
+        answered; with `wait_for_answers` return once they are."""
         try:
             while True:
                 raw = await transport.recv_text()
                 if raw is None:
                     break
-                keep_going = await self.handle_envelope(raw, transport)
+                keep_going, message = await self._receive(raw, transport)
+                if message is not None:
+                    task = asyncio.create_task(self._answer(message))
+                    self._answers.add(task)
+                    task.add_done_callback(self._answers.discard)
                 if not keep_going:
                     break
+            if wait_for_answers:
+                await asyncio.gather(*self._answers)
         finally:
             await transport.close()
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Maintain an outbound-only Slack Socket Mode connection with reconnect."""
+        """Maintain an outbound-only Slack Socket Mode connection with reconnect.
+
+        Raises:
+            SlackAuthError: Slack refuses the app token.
+        """
         if not self.config.resolved_allowed_user_ids():
             raise ValueError(
                 "pm.slack.allowed_user_ids must be non-empty before starting Slack Socket Mode"
@@ -318,10 +392,19 @@ class SlackSocketClient:
             raise RuntimeError(
                 f"Missing Slack app token in env var {self.config.app_token_env} or slack.env"
             )
-        while stop_event is None or not stop_event.is_set():
-            wss_url = await asyncio.to_thread(open_socket_url, app_token)
-            transport = await StdlibWebSocketTransport.connect(wss_url)
-            await self.run_session(transport)
-            if stop_event is not None and stop_event.is_set():
+        stop = stop_event or asyncio.Event()
+        while not stop.is_set():
+            try:
+                wss_url = await asyncio.to_thread(open_socket_url, app_token)
+                transport = await StdlibWebSocketTransport.connect(wss_url)
+                await self.run_session(transport, wait_for_answers=False)
+            except SlackAuthError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a lost connection is opened again
+                print(f"dopflow-pm: Slack connection failed: {redact_field(str(exc))}", file=sys.stderr)
+            if stop.is_set():
                 break
-            await asyncio.sleep(2.0)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=RECONNECT_SECONDS)
+            except TimeoutError:
+                continue

@@ -42,7 +42,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"xox[baprs]-[A-Za-z0-9-]+"), _REDACTED),
     (re.compile(r"xapp-[A-Za-z0-9-]+"), _REDACTED),
-    (re.compile(r"gh[pousr]_[A-Za-z0-9_]+"), _REDACTED),
+    (re.compile(r"(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_-]+)*"), _REDACTED),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), _REDACTED),
 )
 

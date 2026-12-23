@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from pm_runs import gate_workflow, make_project, run_task
 
 from dopflow_pm import slack
 from dopflow_pm.config import PmConfig, SlackConfig
@@ -41,6 +42,15 @@ SECRETS = [
     (f"loaded\n{_PEM}\nfailed", _PEM_BODY),
     (f"cut off -----BEGIN PRIVATE KEY-----\n{_PEM_BODY}", _PEM_BODY),
     (json.dumps({"key": _PEM}), _PEM_BODY),
+    # GitHub: fine-grained and classic personal tokens, OAuth, app and refresh tokens
+    ("push denied for " + "github_pat_" + "11ABCDEFG0abcdefghij_KLMNOPqrstuv", "KLMNOPqrstuv"),
+    ("push denied for " + "ghp_" + "abcdefghij0123456789ABCD", "abcdefghij0123456789"),
+    ("oauth " + "gho_" + "abcdefghij0123456789ABCD", "abcdefghij0123456789"),
+    ("user " + "ghu_" + "abcdefghij0123456789ABCD", "abcdefghij0123456789"),
+    ("server " + "ghs_" + "abcdefghij0123456789ABCD", "abcdefghij0123456789"),
+    ("refresh " + "ghr_" + "abcdefghij0123456789ABCD", "abcdefghij0123456789"),
+    # an installation token that carries a JWT holds dots and hyphens
+    ("server " + "ghs_" + "123456_eyJhbGci.eyJpc3MiOi.c2ln-bmF0dXJl", "c2ln-bmF0dXJl"),
 ]
 
 
@@ -62,7 +72,7 @@ def test_escalation_briefing_redacts_every_field(text: str, secret: str) -> None
     for name in ("error", "park_reason", "findings", "node", "task_id", "status"):
         value: Any = [text] if name == "findings" else text
         citation = EvidenceCitation(**{"run_id": "r-1", name: value})
-        briefing, _ = format_escalation_briefing(citation)
+        briefing = format_escalation_briefing(citation)
         assert secret not in briefing, name
 
 
@@ -84,7 +94,7 @@ def test_briefings_cap_each_field() -> None:
     too_long = "x" * (FIELD_LIMIT + 1)
     for name in ("error", "park_reason", "findings"):
         value: Any = [long] if name == "findings" else long
-        briefing, _ = format_escalation_briefing(EvidenceCitation(**{"run_id": "r-1", name: value}))
+        briefing = format_escalation_briefing(EvidenceCitation(**{"run_id": "r-1", name: value}))
         assert too_long not in briefing, name
     wave = format_wave_briefing(
         round_id="w-1", ok=False, landed=False, error=long, units=[{"unit_id": "T", "error": long}]
@@ -94,18 +104,19 @@ def test_briefings_cap_each_field() -> None:
 
 def test_capping_does_not_split_a_secret_past_the_patterns() -> None:
     text = "x" * (FIELD_LIMIT - 12) + " https://bob:s3cr3tpw@example.com"
-    briefing, _ = format_escalation_briefing(EvidenceCitation(run_id="r-1", error=text))
+    briefing = format_escalation_briefing(EvidenceCitation(run_id="r-1", error=text))
     assert "s3cr" not in briefing
 
 
 def test_exec_tail_redacts_pem_block_cut_by_the_tail(tmp_path: Path) -> None:
-    artifacts = tmp_path / "r-1" / "artifacts"
-    artifacts.mkdir(parents=True)
-    body = "\n".join([_PEM_BODY] * 40)
-    (artifacts / "node-exec.log").write_text(
-        f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\ndone\n", encoding="utf-8"
+    command = (
+        "printf '%s\\n' '-----BEGIN PRIVATE KEY-----'; "
+        f"for i in $(seq 40); do echo {_PEM_BODY}; done; "
+        "printf '%s\\n' '-----END PRIVATE KEY-----'; echo done; exit 1"
     )
-    tail = collect_run_evidence(tmp_path, "r-1").exec_tail
+    project = make_project(tmp_path, gate_workflow(command), "T-1")
+    outcome = run_task(project, "T-1")
+    tail = collect_run_evidence(project.runs_dir, outcome.run_id).exec_tail
     assert tail is not None
     assert _PEM_BODY not in tail
     assert "done" in tail

@@ -51,6 +51,7 @@ flowchart LR
 Run when a notifier event reports a failed run, a parked task (`task.park`), or an exhausted edge loop.
 
 1. Run `dop report <run_id>` and inspect the failing or parked node's Class A `events.jsonl` entries and redacted `exec` log tail.
+   `dop pm brief <run_id>` collects them and records the commands that can work on the run.
 2. Classify the stop into one bucket: **product decision** (ambiguous spec, scope conflict), **code/test regression**, or **transient infra/quota**.
 3. Check whether the stop touches an ADR premise or a `ROADMAP.md` **Non-Goal**.
 4. Send the operator one concise briefing:
@@ -86,11 +87,12 @@ Run when the operator starts a conversation or replies to a briefing.
 
 ### 5. Branch D — Stalled-run heartbeat
 
-Run only when the local heartbeat detects a **stale** run or parked task.
+Run only when the local heartbeat reports a parked run or detects a **stale** run or parked task.
 
 1. Confirm staleness against `dop status` and the timestamp of the latest entry in `events.jsonl`.
 2. Check `PM_STATE.md` to verify you have not already alerted on this exact stall state.
 3. Send a single alert naming the `run_id`, last event, elapsed time, and recommended action (`dop tail`, `dop resume`, or `dop close`).
+   `dop resume` takes the workflow file, not a run id: `dop resume <workflow.yaml>`.
    Done when a genuine stall produces exactly one alert and a false positive produces zero messages.
 
 ### 6. Branch E — Bounded task dispatch (Stage 3, opt-in)

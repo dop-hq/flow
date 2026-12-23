@@ -21,6 +21,7 @@ from dopflow.plugin import (
     RoundEnded,
     UnitEnded,
 )
+from dopflow_pm import spool
 from dopflow_pm.config import SocketDirError, check_socket_dir, load_pm_config
 
 _EXHAUSTED_MARKERS = ("exhaust", "max attempts", "loop bound", "max_attempts", "retries exhausted")
@@ -142,8 +143,6 @@ class PmNotifier:
 
     def _append_inbox(self, encoded: bytes) -> None:
         try:
-            self._inbox_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._inbox_path.open("ab") as fh:
-                fh.write(encoded)
+            spool.append(self._inbox_path, encoded)
         except OSError:
             return
