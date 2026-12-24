@@ -135,6 +135,12 @@ def node_key(node_id: str, task_id: str | None = None) -> str:
     return f"{task_id}::{node_id}" if task_id else node_id
 
 
+def board_task(task_id: str | None, run_id: str) -> str | None:
+    """The task of an event with `task_id` in the journal of run `run_id`; None when the event is the
+    run's own. A wave run journals its own steps with its run id as `task_id`."""
+    return None if task_id == run_id else task_id
+
+
 def scope_key(flow: str, task_id: str | None = None) -> str:
     """Key of one flow instance (a flow run for a task)."""
     return f"{task_id}::{flow}" if task_id else flow

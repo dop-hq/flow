@@ -56,6 +56,7 @@ from dopflow.journal import (
     SessionBoundEvent,
     WorkDiscardedEvent,
     agent_route_text,
+    board_task,
     estimate_text,
     format_duration,
     head_state_text,
@@ -458,7 +459,7 @@ def build_report(
             # the latest verdict per finding id, as the node that gave it claims it
             "verdicts": {fid: v for fid, (_, v) in sorted(verdicts.items(), key=lambda item: item[1][0])},
         }
-        if state.wave_units is not None and task_id == run_id:
+        if state.wave_units is not None and board_task(task_id, run_id) is None:
             task["wave"] = True
         if task["commit"] is not None:
             # journaled when the commit was made: a later rebase replaces that commit

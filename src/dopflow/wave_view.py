@@ -21,6 +21,7 @@ from dopflow.journal import (
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
+    board_task,
     current_node,
     find_latest_run,
     read_state,
@@ -91,14 +92,14 @@ def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False
     chain: list[tuple[str, str]] = []  # ("pool", pool id) or ("node", entry index), in journal order
     nodes: list[dict[str, Any]] = []  # one entry per run of a wave step, read from its events
     for ev in events:
-        if isinstance(ev, NodeStartedEvent) and not ev.task_id:
+        if isinstance(ev, NodeStartedEvent) and not board_task(ev.task_id, journal.run_id):
             last = nodes[int(chain[-1][1])] if chain and chain[-1][0] == "node" else None
             if last is not None and last["key"] == ev.node_id:
                 last.update(attempt=ev.attempt, status="running")  # a resume continues the same entry
             else:
                 chain.append(("node", str(len(nodes))))
                 nodes.append({"key": ev.node_id, "step": ev.step_id, "attempt": ev.attempt, "status": "running"})
-        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent) and not ev.task_id:
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent) and not board_task(ev.task_id, journal.run_id):
             entry = next((n for n in reversed(nodes) if n["key"] == ev.node_id), None)
             if entry is not None:
                 entry["status"] = (
