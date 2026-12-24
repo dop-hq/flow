@@ -24,6 +24,7 @@ from rich.console import Console
 from rich.live import Live
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from dopflow import __version__
 from dopflow.actor import ActorMissing, git_actor
@@ -437,11 +438,11 @@ def _print_resume_plan(items: list[ResumePlanItem], target_console: Console) -> 
     table.add_column("Details")
     for item in items:
         table.add_row(
-            item.task_id or "—",
-            item.node_id,
-            item.old_harness or "—",
-            item.action,
-            item.reason,
+            escape(item.task_id or "—"),
+            escape(item.node_id),
+            escape(item.old_harness or "—"),
+            escape(item.action),
+            escape(item.reason),
         )
     target_console.print(table)
 
@@ -704,9 +705,9 @@ def validate(
         raise typer.Exit(code=1)
 
     console.print(
-        f"[green]workflow ok:[/green] {wf.name} "
-        f"({len(wf.modules)} modules, {len(wf.flows)} flows, entry={wf.entry}, "
-        f"land={wf.scheduler.land or 'none'})"
+        f"[green]workflow ok:[/green] {escape(wf.name)} "
+        f"({len(wf.modules)} modules, {len(wf.flows)} flows, entry={escape(wf.entry)}, "
+        f"land={escape(wf.scheduler.land or 'none')})"
     )
 
     if policy is not None:
@@ -878,7 +879,10 @@ def init_command(
     else:
         console.print(f"{escape(str(policy_file))} already sets these paths", soft_wrap=True)
     if ignore_after is not None:
-        console.print(f"{verb}add {', '.join(entries)} to {escape(str(ignore_file))}", soft_wrap=True)
+        console.print(
+            f"{verb}add {escape(', '.join(entries))} to {escape(str(ignore_file))}",
+            soft_wrap=True,
+        )
     if ignores_dopflow_whole(ignore_before):
         err_console.print(
             "[yellow]warning:[/yellow] .gitignore ignores .dopflow/ whole, so git ignores the files above; "
@@ -966,7 +970,7 @@ def diagram(
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(rendered, encoding="utf-8")
-        console.print(f"[green]wrote {format} diagram:[/green] {out}")
+        console.print(f"[green]wrote {format} diagram:[/green] {escape(str(out))}")
     else:
         typer.echo(rendered, nl=False)
 
@@ -1162,30 +1166,30 @@ def plan(
         workflow_dir=workflow.resolve().parent,
     )
 
-    console.print(f"[bold]Workflow:[/bold] {report.workflow} (entry={report.entry})")
+    console.print(f"[bold]Workflow:[/bold] {escape(report.workflow)} (entry={escape(report.entry)})")
     if wf.is_wave:
         if concurrency is not None:
             pool_n, pool_source = lane_count(wf, router, harness, concurrency=concurrency)
             pools = ", ".join(f"{step.step_id} {pool_n} ({pool_source})" for _, step in wf.wave_pools())
             tail = "" if "capped by" in pool_source else ", capped by the accounts' combined max_concurrent"
             console.print(
-                f"[bold]Wave:[/bold] dop run runs one wave run; unit runs at once per pool: {pools}{tail}",
+                f"[bold]Wave:[/bold] dop run runs one wave run; unit runs at once per pool: {escape(pools)}{escape(tail)}",
                 highlight=False,
             )
         else:
             pools = ", ".join(f"{step.step_id} {step.concurrency or 1}" for _, step in wf.wave_pools())
             console.print(
-                f"[bold]Wave:[/bold] dop run runs one wave run; unit runs at once per pool: {pools}, "
+                f"[bold]Wave:[/bold] dop run runs one wave run; unit runs at once per pool: {escape(pools)}, "
                 "capped by the accounts' combined max_concurrent",
                 highlight=False,
             )
         if task_provider is not None:
             _print_pool_order(wf, rules, task_provider.list_tasks(), order)
     else:
-        console.print(f"[bold]Lanes:[/bold] {lanes} ({lanes_source})", highlight=False)
+        console.print(f"[bold]Lanes:[/bold] {lanes} ({escape(lanes_source)})", highlight=False)
     adapters = ", ".join(f"{kind} {name} {version}" for kind, name, version in loaded_adapters())
     console.print(
-        f"[bold]Adapters (contract {CONTRACT_VERSION}):[/bold] {adapters or 'none'}",
+        f"[bold]Adapters (contract {CONTRACT_VERSION}):[/bold] {escape(adapters) or 'none'}",
         markup=True,
         highlight=False,
         soft_wrap=True,
@@ -1194,9 +1198,9 @@ def plan(
         try:
             resolved = resolve_harness(harness)
             source = "--harness" if harness else "the only installed harness"
-            console.print(f"[bold]Harness:[/bold] {resolved} ({source})", highlight=False)
+            console.print(f"[bold]Harness:[/bold] {escape(resolved)} ({escape(source)})", highlight=False)
         except ValueError as exc:
-            console.print(f"[bold]Harness:[/bold] [red]unresolved[/red]: {exc}", highlight=False)
+            console.print(f"[bold]Harness:[/bold] [red]unresolved[/red]: {escape(str(exc))}", highlight=False)
     isolation = "on" if withheld is not None else "off"
     console.print(
         f"[bold]Enforcement:[/bold] sandbox={sandbox_name}, isolate_credentials={isolation}, "
@@ -1210,13 +1214,15 @@ def plan(
     )
     if task_provider is not None:
         can_check = "can_check_criteria" in task_provider.capabilities
-        console.print(f"[bold]Check criteria on the board:[/bold] {'yes' if can_check else 'no'} ({task_provider.name})")
+        console.print(
+            f"[bold]Check criteria on the board:[/bold] {'yes' if can_check else 'no'} ({escape(task_provider.name)})"
+        )
         can_comment = "can_comment" in task_provider.capabilities
         comment_nodes = ", ".join(dict.fromkeys(c.node for c in wf.tasks.comments)) or "none configured"
         posts_comments = bool(wf.tasks.comments) and can_comment
         console.print(
             f"[bold]Board comments:[/bold] provider can comment: {'yes' if can_comment else 'no'} "
-            f"({task_provider.name}); attempt comments of: {comment_nodes}; "
+            f"({escape(task_provider.name)}); attempt comments of: {escape(comment_nodes)}; "
             f"comments and run summary note {'posted' if posts_comments else 'not posted'}",
             highlight=False,
             soft_wrap=True,
@@ -1233,15 +1239,18 @@ def plan(
             setting = wf.modules[name].residual_findings
             posts = setting == "note" and can_comment
             console.print(
-                f"[bold]Residual findings of {name}:[/bold] {setting} "
+                f"[bold]Residual findings of {escape(name)}:[/bold] {escape(setting)} "
                 f"(provider can comment: {'yes' if can_comment else 'no'}; "
                 f"note {'posted' if posts else 'not posted'})"
             )
     if report.task is not None:
         exp_str = f" · experiment={report.experiment} arm={report.arm}" if report.experiment else ""
         console.print(
-            f"[bold]Task:[/bold] {report.task.id} — {report.task.title} "
-            f"(tier={report.task.tier or 'none'}, status={report.task.status}){exp_str}"
+            Text.assemble(
+                ("Task: ", "bold"),
+                f"{report.task.id} — {report.task.title} "
+                f"(tier={report.task.tier or 'none'}, status={report.task.status}){exp_str}",
+            )
         )
     for problem in report.problems:
         console.print(f"[red]Unroutable:[/red] {escape(problem)}", soft_wrap=True)
@@ -1258,7 +1267,7 @@ def plan(
         for task, reason in waiting:
             console.print(f"  {task.id}: {reason}", markup=False, highlight=False, soft_wrap=True)
     if report.resume_run_id:
-        console.print(f"[yellow]Resumable run:[/yellow] {report.resume_run_id}")
+        console.print(f"[yellow]Resumable run:[/yellow] {escape(report.resume_run_id)}")
         _print_resume_plan(report.resume_plan, console)
 
     if report.accounts:
@@ -1271,16 +1280,16 @@ def plan(
         ptable.add_column("Concurrency")
         ptable.add_column("State")
         for p in report.accounts:
-            state = f"[red]blocked ({p.reason})[/red]" if p.blocked else "[green]ready[/green]"
+            state = f"[red]blocked ({escape(p.reason or '')})[/red]" if p.blocked else "[green]ready[/green]"
             if p.blocked and p.wait_seconds is not None:
                 state += f" · wait {_fmt_wait(p.wait_seconds)}"
             if p.usage_note:
-                state += f" · [yellow]{p.usage_note}[/yellow]"
+                state += f" · [yellow]{escape(p.usage_note)}[/yellow]"
             conc = f"{p.active}/{p.max_concurrent}" if p.max_concurrent else f"{p.active}/∞"
             ptable.add_row(
-                p.name,
-                p.harness,
-                p.quota_bucket or "—",
+                escape(p.name),
+                escape(p.harness),
+                escape(p.quota_bucket or "—"),
                 f"{_fmt_pct(p.five_hour_util)} / {_fmt_pct(p.stop_five_hour)}",
                 f"{_fmt_pct(p.seven_day_util)} / {_fmt_pct(p.stop_seven_day)}",
                 conc,
@@ -1350,21 +1359,21 @@ def plan(
         if s.labels:
             extra_parts.append(f"labels: {', '.join(s.labels)}")
         stable.add_row(
-            s.flow,
-            s.step_id,
-            s.node_type,
-            f"{s.access}: {s.enforcement}" if s.access else "—",
-            f"{s.lock} ({s.lock_count})" if s.lock else "—",
-            s.prompt_source or "—",
-            route,
-            ", ".join(s.outputs) or "—",
-            "; ".join(extra_parts) or "—",
+            Text(s.flow),
+            Text(s.step_id),
+            Text(s.node_type),
+            Text(f"{s.access}: {s.enforcement}" if s.access else "—"),
+            Text(f"{s.lock} ({s.lock_count})" if s.lock else "—"),
+            Text(s.prompt_source or "—"),
+            Text(route),
+            Text(", ".join(s.outputs) or "—"),
+            Text("; ".join(extra_parts) or "—"),
         )
     console.print(stable)
 
     if report.packages:
         console.print(
-            f"[bold]Packages of the unit run {report.resume_run_id}:[/bold] "
+            f"[bold]Packages of the unit run {escape(report.resume_run_id or '')}:[/bold] "
             f"{escape(describe_packages(report.packages))}",
             highlight=False,
             soft_wrap=True,
@@ -1380,8 +1389,8 @@ def plan(
             else "not created (read-only plan)"
         )
         console.print(
-            f"[bold]Worktree:[/bold] {wt.get('provider')} lane={wt.get('lane')} "
-            f"path={wt.get('path')} state={wt_status}"
+            f"[bold]Worktree:[/bold] {escape(str(wt.get('provider')))} lane={escape(str(wt.get('lane')))} "
+            f"path={escape(str(wt.get('path')))} state={wt_status}"
         )
 
 
@@ -1696,7 +1705,7 @@ def run(
     try:
         single = asyncio.run(_until_signal(engine.run(only_task=only, run_id=run_id)))
     except IntakeRefused as exc:
-        err_console.print(f"[red]run refused:[/red] {exc}", markup=True, highlight=False, soft_wrap=True)
+        err_console.print(f"[red]run refused:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
         raise typer.Exit(code=1) from exc
     except ResumeConfigChanged as exc:
         err_console.print(f"[red]resume stopped:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
@@ -1722,9 +1731,9 @@ def run(
     resumed_tag = " (resumed)" if outcome.resumed else ""
     open_tag = f" open findings={outcome.state.open_findings}" if outcome.state.open_findings else ""
     console.print(
-        f"run {outcome.run_id}{resumed_tag}: {badge} · "
+        f"run {escape(outcome.run_id)}{resumed_tag}: {badge} · "
         f"tokens={outcome.state.total_tokens} denials={outcome.state.total_denials}{open_tag} · "
-        f"journal={outcome.events_path}"
+        f"journal={escape(str(outcome.events_path))}"
     )
     if outcome.board_error:
         err_console.print(f"[red]board error:[/red] {escape(outcome.board_error)}", highlight=False, soft_wrap=True)
@@ -1983,7 +1992,9 @@ def _print_wave(outcome: WaveOutcome) -> None:
             }.get(unit.status, "[red]failed[/red]")
         landed = "landed on the wave lane" if unit.landed else "not landed"
         console.print(
-            f"{unit.unit_id} ({unit.pool}): {badge}, {landed} · run {unit.run_id or '—'}", highlight=False, soft_wrap=True
+            f"{escape(unit.unit_id)} ({escape(unit.pool)}): {badge}, {landed} · run {escape(unit.run_id or '—')}",
+            highlight=False,
+            soft_wrap=True,
         )
         if unit.error:
             err_console.print(f"  [red]error:[/red] {escape(unit.error)}", highlight=False, soft_wrap=True)
@@ -1997,7 +2008,8 @@ def _print_wave(outcome: WaveOutcome) -> None:
         else "[red]failed[/red]"
     )
     console.print(
-        f"wave run {outcome.run_id}: {badge}{', landed' if outcome.landed else ''} · journal={outcome.events_path}",
+        f"wave run {escape(outcome.run_id)}: {badge}{', landed' if outcome.landed else ''} · "
+        f"journal={escape(str(outcome.events_path))}",
         highlight=False,
         soft_wrap=True,
     )
@@ -2125,7 +2137,10 @@ def _schedule(
                 "ok": "[green]completed[/green]",
                 "parked": "[yellow]parked[/yellow]",
             }.get(unit.status, "[red]failed[/red]")
-        line = f"{unit.unit_id}: {badge} · run {unit.run_id or '—'}{' (resumed)' if unit.resumed else ''}"
+        line = (
+            f"{escape(unit.unit_id)}: {badge} · run {escape(unit.run_id or '—')}"
+            f"{' (resumed)' if unit.resumed else ''}"
+        )
         console.print(line, highlight=False, soft_wrap=True)
         if unit.task_park is not None:
             console.print(
@@ -2137,7 +2152,7 @@ def _schedule(
             err_console.print(f"  [red]error:[/red] {escape(unit.error)}", highlight=False, soft_wrap=True)
         if unit.board_error:
             err_console.print(f"  [red]board error:[/red] {escape(unit.board_error)}", highlight=False, soft_wrap=True)
-    console.print(f"scheduler stopped: {outcome.stop_reason}", highlight=False, soft_wrap=True)
+    console.print(f"scheduler stopped: {escape(outcome.stop_reason)}", highlight=False, soft_wrap=True)
     if not outcome.ok:
         raise typer.Exit(code=1)
 
@@ -2205,7 +2220,7 @@ def _start_detached(
     other = read_state(runs_dir)
     if other is not None and scheduler_alive(other):
         err_console.print(
-            f"[red]run refused:[/red] another scheduler (pid {other.get('pid')}) is running on {runs_dir}",
+            f"[red]run refused:[/red] another scheduler (pid {other.get('pid')}) is running on {escape(str(runs_dir))}",
             highlight=False,
             soft_wrap=True,
         )
@@ -2252,14 +2267,14 @@ def _start_detached(
     code = _await_registration(proc, runs_dir, before=other)
     if code is None:
         console.print(f"scheduler started detached: pid {proc.pid}", highlight=False, soft_wrap=True)
-        console.print(f"log: {log_path}", highlight=False, soft_wrap=True)
+        console.print(f"log: {escape(str(log_path))}", highlight=False, soft_wrap=True)
         return
     tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-_DETACH_LOG_LINES:]
     for line in tail:
         err_console.print(line, markup=False, highlight=False, soft_wrap=True)
     code = code if code >= 0 else 128 - code  # a signal reads as a shell reports it
     err_console.print(f"scheduler did not start: exit {code}", highlight=False, soft_wrap=True)
-    console.print(f"log: {log_path}", highlight=False, soft_wrap=True)
+    console.print(f"log: {escape(str(log_path))}", highlight=False, soft_wrap=True)
     raise typer.Exit(code=code)
 
 
@@ -2595,19 +2610,21 @@ def close(
     if not changed:
         console.print(
             f"run {run_id} is already closed · workflow={state.workflow} task={state.only_task or '—'}",
+            markup=False,
             highlight=False,
         )
     else:
         reason_str = f" · {escape(state.closed_reason)}" if state.closed_reason else ""
         console.print(
-            f"run {run_id} [dim]closed[/dim] · workflow={state.workflow} task={state.only_task or '—'}"
-            f"{reason_str} · lane, refs and journal stay",
+            f"run {escape(run_id)} [dim]closed[/dim] · workflow={escape(state.workflow)} "
+            f"task={escape(state.only_task or '—')}{reason_str} · lane, refs and journal stay",
             highlight=False,
             soft_wrap=True,
         )
     for unit_journal, unit_state in units:
         console.print(
-            f"unit run {unit_journal.run_id} [dim]closed[/dim] with its wave · task={unit_state.only_task or '—'}",
+            f"unit run {escape(unit_journal.run_id)} [dim]closed[/dim] with its wave · "
+            f"task={escape(unit_state.only_task or '—')}",
             highlight=False,
             soft_wrap=True,
         )
@@ -2654,7 +2671,7 @@ def move(
     rules = wf.rules()
     reason = rules.intake(task)
     if reason is not None:
-        err_console.print(f"[red]move failed:[/red] the intake skips {task.id}: {escape(reason)}", soft_wrap=True)
+        err_console.print(f"[red]move failed:[/red] the intake skips {escape(task.id)}: {escape(reason)}", soft_wrap=True)
         raise typer.Exit(code=1)
     # running: what the board shows in progress and the units a live scheduler or wave runs (as `dop plan`)
     on_lanes: set[str] = set()
@@ -2671,16 +2688,16 @@ def move(
                     for uid in list(on_lanes):
                         on_lanes.update(pool_pass.unit_tasks.get(uid, [uid]))
     if task.status == "in_progress" or task.id in on_lanes:
-        err_console.print(f"[red]move failed:[/red] {task.id} runs already", soft_wrap=True)
+        err_console.print(f"[red]move failed:[/red] {escape(task.id)} runs already", soft_wrap=True)
         raise typer.Exit(code=1)
     running = [t for t in board if t.status == "in_progress" or t.id in on_lanes]
     overlaps = path_overlaps(task, running)
     if overlaps:
-        console.print(f"{task.id} would run beside running units whose paths it overlaps:", highlight=False)
+        console.print(f"{task.id} would run beside running units whose paths it overlaps:", markup=False, highlight=False)
         for o in overlaps:
             console.print(f"  {o.task_id}: {o.path} overlaps {o.theirs}", markup=False, highlight=False)
     else:
-        console.print(f"{task.id} overlaps no running unit's paths", highlight=False)
+        console.print(f"{task.id} overlaps no running unit's paths", markup=False, highlight=False)
     if wf.tasks.conflict_rule != "hard-paths":
         console.print(f"tasks.conflict_rule is {wf.tasks.conflict_rule}: no task waits for paths", highlight=False)
     waits = rules.start(task, board, [], provider=task_provider)
@@ -2693,6 +2710,7 @@ def move(
     console.print(
         f"moved {task.id}: the next free lane starts it despite overlapping paths "
         f"(journaled in {runs_dir / 'moves.jsonl'})",
+        markup=False,
         highlight=False,
         soft_wrap=True,
     )
@@ -2719,7 +2737,7 @@ def reset(
     reason_str = f" · {escape(reason)}" if reason else ""
     console.print(
         f"reset edge rounds for {escape(task_id)}{reason_str}; "
-        f"the next run starts from 1 (journaled in {resets_path(runs_dir)})",
+        f"the next run starts from 1 (journaled in {escape(str(resets_path(runs_dir)))})",
         highlight=False,
         soft_wrap=True,
     )
@@ -2830,6 +2848,7 @@ def wave_add(
     )
     console.print(
         f"added {unit.id} to pool '{node_id}' of wave {journal.run_id}",
+        markup=False,
         highlight=False,
         soft_wrap=True,
     )
@@ -2898,7 +2917,7 @@ def wave_refresh(
         raise typer.Exit(code=1) from exc
     append_wave_command(journal.run_dir, WaveRefreshCommand(node_id=node_id))
     for unit_id, task_ids in new.items():
-        console.print(f"{unit_id}: new: {', '.join(task_ids)}", highlight=False, soft_wrap=True)
+        console.print(f"{unit_id}: new: {', '.join(task_ids)}", markup=False, highlight=False, soft_wrap=True)
     for unit_id in ended:
         note = (
             f"back: {', '.join(back[unit_id])}"
@@ -2936,6 +2955,7 @@ def wave_drop(
     append_wave_command(journal.run_dir, WaveDropCommand(node_id=node_id, unit=unit_id))
     console.print(
         f"dropped {unit_id} from pool '{node_id}' of wave {journal.run_id}",
+        markup=False,
         highlight=False,
         soft_wrap=True,
     )
@@ -2972,6 +2992,7 @@ def wave_move(
     append_wave_command(journal.run_dir, WaveMoveCommand(node_id=node_id, unit=unit_id, direction=direction))
     console.print(
         f"moved {unit_id} {direction} in pool '{node_id}' of wave {journal.run_id}",
+        markup=False,
         highlight=False,
         soft_wrap=True,
     )
@@ -3234,7 +3255,7 @@ def status(
         return
     journal = find_latest_run(runs_dir)
     if journal is None:
-        err_console.print(f"[yellow]no runs found in[/yellow] {runs_dir}")
+        err_console.print(f"[yellow]no runs found in[/yellow] {escape(str(runs_dir))}")
         raise typer.Exit(code=1)
 
     wave_journal, _ = running_or_latest_wave(runs_dir)
@@ -3364,13 +3385,13 @@ def tail(
                 )
             raise typer.Exit(code=2)
         if chosen is None:
-            err_console.print(f"[yellow]no run found in[/yellow] {runs_dir}")
+            err_console.print(f"[yellow]no run found in[/yellow] {escape(str(runs_dir))}")
             raise typer.Exit(code=1)
         run_dir = chosen.run_dir
     else:
         run_dir = runs_dir / run_id
         if not (run_dir / "events.jsonl").is_file():
-            err_console.print(f"[yellow]no run {run_id} in[/yellow] {runs_dir}")
+            err_console.print(f"[yellow]no run {escape(run_id)} in[/yellow] {escape(str(runs_dir))}")
             raise typer.Exit(code=1)
 
     decoders: dict[str, Callable[[str], str | None] | None] = {}
@@ -3413,7 +3434,7 @@ def _read_feedback(
     feedback = read_feedback(_feedback_path(flag, repo=repo, policy=policy))
     if feedback is not None and feedback.skipped:
         err_console.print(
-            f"[yellow]{feedback.path}: lines {', '.join(map(str, feedback.skipped))} are no verdict, left out[/yellow]",
+            f"[yellow]{escape(str(feedback.path))}: lines {', '.join(map(str, feedback.skipped))} are no verdict, left out[/yellow]",
             soft_wrap=True,
         )
     return feedback
@@ -3425,7 +3446,7 @@ def _session_stats(path: Path, harness: str | None) -> SessionStatsRef:
     try:
         lines = split_lines(path.read_text(encoding="utf-8"))
     except OSError as exc:
-        err_console.print(f"[red]Error:[/red] cannot read {path}: {exc}", soft_wrap=True)
+        err_console.print(f"[red]Error:[/red] cannot read {escape(str(path))}: {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from None
     for name in [harness] if harness else available_harnesses():
         read = harness_session_stats(name)
@@ -3433,7 +3454,7 @@ def _session_stats(path: Path, harness: str | None) -> SessionStatsRef:
         if stats is not None:
             return SessionStatsRef(path=str(path), harness=name, **stats.model_dump(exclude={"model"}))
     which = f"harness {harness}" if harness else "no installed harness"
-    err_console.print(f"[red]Error:[/red] {which} reads {path} as a session log", soft_wrap=True)
+    err_console.print(f"[red]Error:[/red] {escape(which)} reads {escape(str(path))} as a session log", soft_wrap=True)
     raise typer.Exit(code=1)
 
 
@@ -3540,6 +3561,7 @@ def feedback_command(
     console.print(
         f"feedback recorded · task {target.task_id} · run {target.run_id} · {outcome}"
         f"{f' {defect}' if defect else ''} · {path}",
+        markup=False,
         highlight=False,
         soft_wrap=True,
     )
@@ -3624,7 +3646,7 @@ def compare_command(
         trends = wave_trends(journals, feedback=feedback, per=per, repo=repo, policy_path=_policy_path(policy))
         html.parent.mkdir(parents=True, exist_ok=True)
         html.write_text(render_html(data, trends), encoding="utf-8")
-        console.print(f"wrote {html}", highlight=False, soft_wrap=True)
+        console.print(f"wrote {html}", markup=False, highlight=False, soft_wrap=True)
         return
     typer.echo(json.dumps(data, ensure_ascii=False, indent=2) if as_json else render_compare(data))
 
@@ -3677,27 +3699,28 @@ def expectations_command(
         typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
         return
     rng = f"{result['previous_base_commit'][:9]}..{result['base_commit'][:9]}" if result["previous_base_commit"] else f"up to {result['base_commit'][:9]}"
-    console.print(f"{result['run']} · {result['workflow']} · {rng}", highlight=False, soft_wrap=True)
+    console.print(f"{result['run']} · {result['workflow']} · {rng}", markup=False, highlight=False, soft_wrap=True)
     for title, key in (("added in range", "added"), ("still open", "open")):
-        console.print(f"{title}: {len(result[key])}", highlight=False)
+        console.print(f"{title}: {len(result[key])}", markup=False, highlight=False)
         for e in result[key]:
             due = " · review due" if e["due"] else ""
             console.print(
                 f"  {e['id']} {e['status']} · start {e['start_commit'][:9]} · {len(e['verdicts'])}/{e['review_after']} waves{due}",
+                markup=False,
                 highlight=False,
                 soft_wrap=True,
             )
             if key == "open":
                 for x in e["expects"]:
-                    console.print(f"    {_expect_text(x)}", highlight=False, soft_wrap=True)
+                    console.print(f"    {_expect_text(x)}", markup=False, highlight=False, soft_wrap=True)
     if result["uncommitted"]:
-        console.print(f"not committed yet: {', '.join(result['uncommitted'])}", highlight=False, soft_wrap=True)
+        console.print(f"not committed yet: {', '.join(result['uncommitted'])}", markup=False, highlight=False, soft_wrap=True)
     for node in result["changed_nodes"]:
-        console.print(f"node {node['change']}: {node['node']}", highlight=False, soft_wrap=True)
+        console.print(f"node {node['change']}: {node['node']}", markup=False, highlight=False, soft_wrap=True)
     for node in result["unannounced"]["nodes"]:
-        console.print(f"unannounced node: {node}", highlight=False, soft_wrap=True)
+        console.print(f"unannounced node: {node}", markup=False, highlight=False, soft_wrap=True)
     for path in result["unannounced"]["paths"]:
-        console.print(f"unannounced path: {path}", highlight=False, soft_wrap=True)
+        console.print(f"unannounced path: {path}", markup=False, highlight=False, soft_wrap=True)
     for p in result["invalid"]:
         err_console.print(f"[yellow]invalid expectation:[/yellow] {escape(p['file'])}: {escape(p['field'])}: {escape(p['message'])}", soft_wrap=True)
 
@@ -3791,20 +3814,20 @@ def report_command(
         since_key = journal_order_key(runs_dir / since)
         journals = [j for j in list_run_journals(runs_dir) if journal_order_key(j.run_dir) >= since_key]
         if not journals:
-            err_console.print(f"[yellow]no run at or after {since} in[/yellow] {runs_dir}")
+            err_console.print(f"[yellow]no run at or after {escape(since)} in[/yellow] {escape(str(runs_dir))}")
             raise typer.Exit(code=1)
     elif run_ids:
         journals = []
         for run_id in dict.fromkeys(run_ids):
             run_dir = runs_dir / run_id
             if not (run_dir / "events.jsonl").is_file():
-                err_console.print(f"[yellow]no run {run_id} in[/yellow] {runs_dir}")
+                err_console.print(f"[yellow]no run {escape(run_id)} in[/yellow] {escape(str(runs_dir))}")
                 raise typer.Exit(code=1)
             journals.append(EventJournal(run_dir))
     else:
         latest = find_latest_run(runs_dir)
         if latest is None:
-            err_console.print(f"[yellow]no run found in[/yellow] {runs_dir}")
+            err_console.print(f"[yellow]no run found in[/yellow] {escape(str(runs_dir))}")
             raise typer.Exit(code=1)
         journals = [latest]
     if since is None and len(journals) == 1:
@@ -3854,7 +3877,7 @@ def session_list(
         typer.echo(json.dumps({"sessions": [s.row() for s in sessions]}, ensure_ascii=False, indent=2))
         return
     if not sessions:
-        err_console.print(f"[yellow]no session found in[/yellow] {runs_dir}")
+        err_console.print(f"[yellow]no session found in[/yellow] {escape(str(runs_dir))}")
         raise typer.Exit(code=1)
     rows = [(s.ref, s.runner, s.context, s.result, s.duration or "—") for s in sessions]
     rows.insert(0, ("session", "runner", "context", "result", "time"))
