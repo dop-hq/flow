@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from dopflow.plugin import CONTRACT_VERSION, NotifierEvent, RunLanded
+from dopflow.plugin import NotifierEvent, RunLanded
 
 Runner = Callable[[Sequence[str]], object]
 
@@ -51,7 +51,7 @@ class EntireFindingsNotifier:
     """
 
     name = "entire-findings"
-    contract_version = CONTRACT_VERSION
+    contract_version = "4.5"  # dopflow.plugin contract this notifier is built against
 
     def __init__(self, branch: str | None = None, runner: Runner = _run) -> None:
         self.branch = branch or os.environ.get("DOP_ENTIRE_BRANCH", "")

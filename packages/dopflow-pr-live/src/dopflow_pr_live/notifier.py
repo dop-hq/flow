@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from dopflow.plugin import (
-    CONTRACT_VERSION,
     NotifierEvent,
     RoundEnded,
     RoundStarted,
@@ -51,7 +50,7 @@ class PrLiveNotifier:
     """
 
     name: str = "pr-live"
-    contract_version: str = CONTRACT_VERSION
+    contract_version: str = "4.5"  # dopflow.plugin contract this notifier is built against
 
     def __init__(
         self,

@@ -4,6 +4,8 @@ shows the loaded adapters with their versions."""
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ import yaml
 from typer.testing import CliRunner
 
 import dopflow.harnesses as harnesses_mod
+from dopflow import plugin as plugin_mod
 from dopflow import plugins, sandboxes
 from dopflow.cli import app
 from dopflow.harnesses import build_harness, register_harness, unregister_harness
@@ -95,6 +98,63 @@ def test_every_adapter_installed_with_dopflow_declares_the_core_version() -> Non
     for group in groups:
         for ep in entry_points(group=group):
             assert getattr(ep.load(), "contract_version", None) == CONTRACT_VERSION, ep
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "class_name", "kind", "name"),
+    [
+        ("examples/plugin/src/dopflow_example_plugin/notifier.py", "LogNotifier", "notifier", "example-log"),
+        ("examples/plugin/src/dopflow_example_plugin/provider.py", "JsonTaskProvider", "task provider", "example-json"),
+    ],
+)
+def test_the_example_plugin_is_refused_against_a_newer_major_contract(
+    monkeypatch: pytest.MonkeyPatch, rel_path: str, class_name: str, kind: str, name: str
+) -> None:
+    monkeypatch.setattr(plugin_mod, "CONTRACT_VERSION", NEXT_MAJOR)
+    monkeypatch.setattr(plugins, "CONTRACT_VERSION", NEXT_MAJOR)
+    path = Path(__file__).resolve().parent.parent / rel_path
+    spec = importlib.util.spec_from_file_location(f"_example_reload_{name}", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    adapter = getattr(mod, class_name)
+    with pytest.raises(ContractMismatch) as exc:
+        check_contract(kind, name, adapter)
+    msg = str(exc.value)
+    assert f"{kind} '{name}'" in msg and CONTRACT_VERSION in msg and NEXT_MAJOR in msg
+
+
+def test_shipped_plugins_and_examples_declare_contract_version_as_a_literal() -> None:
+    root = Path(__file__).resolve().parent.parent
+    files = sorted(
+        [
+            *root.glob("packages/*/src/**/*.py"),
+            *root.glob("examples/plugin/src/**/*.py"),
+            *root.glob("examples/recipes/**/*.py"),
+        ]
+    )
+    assert files
+    offenders: list[str] = []
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(root)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "CONTRACT_VERSION" for alias in node.names):
+                offenders.append(f"{rel}:{node.lineno} imports CONTRACT_VERSION")
+            elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "contract_version" for t in node.targets
+            ):
+                if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+                    offenders.append(f"{rel}:{node.lineno} sets contract_version from non-literal")
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "contract_version"
+                and node.value is not None
+                and not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
+            ):
+                offenders.append(f"{rel}:{node.lineno} sets contract_version from non-literal")
+    assert offenders == []
 
 
 # ------------------------------------------------------------------ each registry checks on load
