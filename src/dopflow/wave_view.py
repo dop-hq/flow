@@ -18,6 +18,7 @@ from dopflow.journal import (
     PoolUnitAddedEvent,
     PoolUnitDroppedEvent,
     PoolUnitMovedEvent,
+    RunState,
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
@@ -69,18 +70,26 @@ def running_or_latest_wave(runs_dir: Path) -> tuple[EventJournal | None, bool]:
     return (wave_of(runs_dir, latest) if latest is not None else None), False
 
 
-def _unit_packages(runs_dir: Path, run_id: str | None) -> list[list[str]] | None:
-    """The packages the unit run `run_id` split its unit into, or None before it planned them."""
+def _unit_state(runs_dir: Path, run_id: str | None) -> RunState | None:
+    """The state of the unit run `run_id`, or None without one or without its journal."""
     if run_id is None or not (runs_dir / run_id / "events.jsonl").is_file():
         return None
-    return EventJournal(runs_dir / run_id).reconstruct().packages
+    return EventJournal(runs_dir / run_id).reconstruct()
+
+
+def unit_title(tasks: list[str], titles: dict[str, str]) -> str | None:
+    """What a unit is called: the title of its first task, with the number of its other tasks, as in
+    `Move the header (+1)`; None when that title is unknown."""
+    title = titles.get(tasks[0])
+    return f"{title} (+{len(tasks) - 1})" if title and len(tasks) > 1 else title
 
 
 def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False) -> dict[str, Any]:
     """`{run_id, workflow, status, live, step, pools, steps}` for a wave run. `steps` is the chain of the
     wave's pools and its own steps in journal order: `{node_id, kind (pool or step), status (ok, failed,
     running, waiting), attempt, landed, total}`, `landed` and `total` for a pool. Each pool is
-    `{node_id, units, waiting}`: its units in start order, each `{id, order, run_id, status, lane, packages}`, `packages` being the unit run's split of its tasks (or None),
+    `{node_id, units, waiting}`: its units in start order, each `{id, title, tasks, order, run_id, status, lane,
+    error, packages}`, `tasks` being the unit's tasks as `{id, title}`, `packages` the unit run's split of them (or None),
     and `waiting`, the unit ids that have not started, in the order they start. A unit's status is
     `waiting` (not started, or its unit run waits for its account's reset), `running`,
     `interrupted` (held beyond the reset) or the end of its unit run (`ok`, `failed`, `parked`,
@@ -90,6 +99,8 @@ def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False
     pools: dict[str, dict[str, Any]] = {}
     ended: set[str] = set()
     chain: list[tuple[str, str]] = []  # ("pool", pool id) or ("node", entry index), in journal order
+    titles: dict[str, str] = {}
+    unit_tasks: dict[str, list[str]] = {}
     nodes: list[dict[str, Any]] = []  # one entry per run of a wave step, read from its events
     for ev in events:
         if isinstance(ev, NodeStartedEvent) and not board_task(ev.task_id, journal.run_id):
@@ -109,6 +120,8 @@ def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False
             if ("pool", ev.node_id) not in chain:
                 chain.append(("pool", ev.node_id))
             ended.discard(ev.node_id)
+            titles.update(ev.titles)
+            unit_tasks.update(ev.unit_tasks)
             pools[ev.node_id] = {
                 "node_id": ev.node_id,
                 "units": [
@@ -120,6 +133,8 @@ def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False
         elif isinstance(ev, PoolEndedEvent):
             ended.add(ev.node_id)
         elif isinstance(ev, PoolUnitAddedEvent) and ev.node_id in pools:
+            titles.update(ev.titles)
+            unit_tasks[ev.unit] = ev.unit_tasks or [ev.unit]
             pool_units = pools[ev.node_id]["units"]
             if (known := next((u for u in pool_units if u["id"] == ev.unit), None)) is not None:
                 known.update(run_id=None, status="waiting", lane=None)
@@ -146,15 +161,22 @@ def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False
             if unit is None:
                 continue
             if isinstance(ev, UnitRunStartedEvent):
-                unit.update(run_id=ev.run_id or unit["run_id"], lane=ev.lane, status="running")
+                unit.update(run_id=ev.run_id or unit["run_id"], lane=ev.lane, status="running", error=None)
             elif isinstance(ev, UnitRunParkedEvent):
                 unit.update(status="waiting" if ev.waits else "interrupted")
             else:
-                unit.update(run_id=ev.run_id or unit["run_id"], status=ev.status)
+                unit.update(run_id=ev.run_id or unit["run_id"], status=ev.status, error=ev.error)
     for pool in pools.values():
         pool["waiting"] = [u["id"] for u in pool["units"] if u["run_id"] is None and u["status"] == "waiting"]
         for unit in pool["units"]:
-            unit["packages"] = _unit_packages(runs_dir, unit["run_id"])
+            run = _unit_state(runs_dir, unit["run_id"])
+            tasks = unit_tasks.get(unit["id"]) or [unit["id"]]
+            if run is not None and run.title:
+                titles.setdefault(tasks[0], run.title)  # a journal without `titles` names the run's task
+            unit["title"] = unit_title(tasks, titles)
+            unit["tasks"] = [{"id": t, "title": titles.get(t)} for t in tasks]
+            unit.setdefault("error", None)
+            unit["packages"] = run.packages if run is not None else None
     steps: list[dict[str, Any]] = []
     for kind, ident in chain:
         if kind == "pool":
@@ -183,7 +205,8 @@ def build_wave_view(runs_dir: Path, journal: EventJournal, *, live: bool = False
     return {
         "run_id": state.run_id or journal.run_id,
         "workflow": state.workflow,
-        "status": state.status,
+        # the journal of a run that has not ended reads as interrupted, whether or not a process runs it
+        "status": "running" if live else state.status,
         "live": live,
         "step": open_pool or current_node(state),
         "pools": list(pools.values()),

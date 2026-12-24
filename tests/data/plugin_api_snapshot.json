@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.5",
+  "contract_version": "4.6",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -1734,6 +1734,11 @@
           "default": "None",
           "required": false,
           "type": "dopflow.journal.SourceFile | None"
+        },
+        "worktree": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
         }
       },
       "kind": "model"

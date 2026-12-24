@@ -15,6 +15,7 @@ import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,9 @@ from dopflow.journal import (
     read_state,
     runner_label,
     scheduler_alive,
+    step_cost_text,
 )
-from dopflow.outputs import is_findings_key
+from dopflow.outputs import is_findings_key, summary_text, verdict_text
 from dopflow.protocols import LogStep
 from dopflow.tail import session_log_path
 
@@ -96,11 +98,14 @@ class SessionStart:
     previous: str | None
     harness: str
     run_dir: Path
+    verdict: str | None = None  # these two for a heading alone, not part of `row`
+    summary: str | None = None
 
     def row(self) -> dict[str, Any]:
         """The session as `dop session list --json` prints it."""
         data = asdict(self)
-        del data["run_dir"]
+        for key in ("run_dir", "verdict", "summary"):
+            del data[key]
         return data
 
     def prompt_text(self) -> str:
@@ -215,6 +220,7 @@ def run_sessions(journal: EventJournal, *, live: set[str] | None = None) -> list
             ending.cost_usd, ending.cost_usd_estimated = ev.cost_usd, ev.cost_usd_estimated
             if isinstance(ev, NodeCompletedEvent):
                 ending.result = _completed_result(ev)
+                ending.verdict, ending.summary = verdict_text(ev.outputs), summary_text(ev.outputs)
             elif isinstance(ev, NodeFailedEvent):
                 ending.result, ending.error = "failed", ev.error
             else:
@@ -299,17 +305,19 @@ def find_session(runs_dir: Path, ref: str) -> SessionStart:
 # ------------------------------------------------------------------ readable text
 
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_UNPRINTABLE = re.compile("[\x80-\x9f\u202a-\u202e\u2066-\u2069]")  # C1 controls and text direction overrides
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_FILE_LINK = re.compile(r"\[([^\]\n]+)\]\(file://[^)\s]*\)")  # its target is a path in a lane or a review copy
 _LOST = re.compile(r"<|(?<![^\W_])_+|_+(?![^\W_])")  # a tag, or underscores at a word's edge
 
 
 def clean(text: str) -> str:
-    """`text` without terminal escapes and control characters; a line redrawn in place (a progress
+    """`text` without terminal escapes, control characters and text direction overrides; a line redrawn in place (a progress
     bar's carriage returns) keeps its last state."""
     text = text.replace("\r\n", "\n")
     lines = (ln.rstrip("\r").rsplit("\r", 1)[-1] for ln in text.split("\n"))
-    return _ESCAPES.sub("", "\n".join(lines))
+    return _ESCAPES.sub("", _UNPRINTABLE.sub("", "\n".join(lines)))
 
 
 def fenced(text: str, language: str = "") -> str:
@@ -328,7 +336,8 @@ def _json_block(line: str) -> str | None:
         value = json.loads(text)
     except ValueError:
         return None
-    return json.dumps(value, ensure_ascii=False, indent=2) if value else None
+    # reading the JSON turns an escaped control character into the character itself
+    return clean(json.dumps(value, ensure_ascii=False, indent=2)) if value else None
 
 
 def _keep_literals(line: str) -> str:
@@ -444,6 +453,84 @@ def _render_step(step: LogStep, full: bool) -> str:
     if output:
         head += f"\n\n{fenced(output if full else _shortened(output))}"
     return head
+
+
+def render_said(sessions: list[SessionStart], reader: Callable[[str], LogRead | None], *, newest_first: bool = False) -> str:
+    """What the agents of `sessions` wrote to be read, as Markdown under a heading per session and the
+    command for its log: no tool call, no output and no link target of a local file, so that someone
+    who does not know the tools can follow the work.
+
+    `reader` gives the `LogReader` of a harness. A session without a readable log says so.
+    """
+    by_log: dict[str, list[SessionStart]] = {}
+    for s in sessions:
+        by_log.setdefault(s.log_path or s.ref, []).append(s)
+    several = len({s.task for s in sessions}) > 1
+    blocks: list[tuple[str, str]] = []
+    for starts in by_log.values():
+        said = _said(starts[0], reader(starts[0].harness))
+        # the tasks of a unit can share a log: each start has its part when the log tells them apart
+        own = len(said) == len(starts)
+        groups = [([s], part) for s, part in zip(starts, said, strict=True)] if own else [(starts, [t for part in said for t in part])]
+        for group, texts in groups:
+            first = group[0]
+            started = datetime.fromisoformat(first.started_at).astimezone()
+            tasks = ", ".join(dict.fromkeys(s.task for s in group if several and s.task))
+            name = first.ref.rsplit("/", 1)[-1].removesuffix("#1")
+            took = sum(s.duration_ms for s in group)
+            parts = [name, tasks, f"{started:%H:%M}", format_duration(took) if took else "", _group_cost(group)]
+            parts += [_model_text(first), _result_text(group[-1])]
+            texts = texts or ["*Nothing said yet.*"]
+            title = " ".join(clean(" · ".join(p for p in parts if p)).split())  # model and verdict are outside text
+            head = [f"### {_keep_literals(title)}"]
+            head += [_words(s.summary) for s in group if s.summary]
+            head.append(f"`dop session log {group[-1].ref}`")
+            blocks.append((first.started_at, "\n\n".join(head + (texts[::-1] if newest_first else texts))))
+    blocks.sort(key=lambda block: block[0])
+    if newest_first:
+        blocks.reverse()
+    return "\n\n".join([text for _, text in blocks] or ["No agent session yet."]) + "\n"
+
+
+def _group_cost(group: list[SessionStart]) -> str:
+    known = [s.cost_usd for s in group if s.cost_usd is not None]
+    estimated = [s.cost_usd_estimated for s in group if s.cost_usd_estimated is not None]
+    return step_cost_text(sum(known) if known else None, sum(estimated) if estimated else None)
+
+
+def _model_text(s: SessionStart) -> str:
+    """The model with its effort, without the harness; the harness when the journal names no model."""
+    model = s.runner.removeprefix(f"{s.harness}:")
+    return " ".join([s.harness if model == "default" else model, *([s.effort] if s.effort else [])])
+
+
+def _result_text(s: SessionStart) -> str:
+    """The result, with the verdict the step gave before it or in place of a bare `ok`."""
+    return " · ".join(t for t in (s.verdict, s.result) if t and not (s.verdict and t == "ok"))
+
+
+def _words(text: str) -> str:
+    """What an agent wrote, readable and without the target of a link to a local file."""
+    return readable(_FILE_LINK.sub(r"\1", text.strip()))
+
+
+def _said(s: SessionStart, read: LogRead | None) -> list[list[str]]:
+    """The texts in the log of `s`, a list per session that began in it."""
+    path = Path(s.log_path) if s.log_path else None
+    if path is None or not path.is_file():
+        return [["*The session log is gone.*"]]
+    if read is None:
+        return [[f"*The harness {s.harness} has no log reader.*"]]
+    parts: list[list[str]] = [[]]
+    begun = False
+    for step in read([ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln.strip()]):
+        if step.kind == "session":
+            if begun:
+                parts.append([])
+            begun = True
+        elif step.kind in {"text", "result"} and step.text.strip():
+            parts[-1].append(_words(step.text))
+    return parts
 
 
 def render_log(s: SessionStart, read: LogRead | None, *, full: bool = False) -> str:

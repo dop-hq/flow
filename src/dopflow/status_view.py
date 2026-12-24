@@ -445,6 +445,7 @@ def _load_run_state_with_live(run_dir: Path) -> RunState:
             usage=stats.usage,
             models=(stats.model, rec.actual_model, rec.model),
         )
+        rec.cost_usd, rec.cost_usd_estimated = live_cost, live_est
         if live_cost is not None:
             state.total_cost_usd += live_cost
             state.has_known_cost = True

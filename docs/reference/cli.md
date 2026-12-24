@@ -231,7 +231,7 @@ dop reset [OPTIONS] {task_id}
 
 ## `dop status`
 
-Show the running scheduler, or else the latest run reconstructed from `events.jsonl`, and any unfinished runs. While a scheduler runs: a compact header with progress bar and totals, active lanes with flow breadcrumbs and recent session activity, accounts with quota bars, waiting tasks, recent events and unfinished runs, redrawn every two seconds on a terminal (scroll with arrows/PgUp/PgDn/Home/End/j/k, toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes it, `q` leaves) and printed once otherwise. `--json` prints one object once, also on a terminal: workflow, live, started_at, updated_at, stopped_at, stop_reason, units, waiting and accounts; without a live scheduler it describes the latest run with `live: false`, and with no runs the empty object. `--json --context` prints `{stages, next}` including optional burst profile/cost state and host load. Reads only files under the runs directory, and only `s` writes one.
+Show the running scheduler, or else the latest run reconstructed from `events.jsonl`, and any unfinished runs. While a scheduler runs: a compact header with progress bar and totals, active lanes with flow breadcrumbs and recent session activity, accounts with quota bars, waiting tasks, recent events and unfinished runs, redrawn every two seconds on a terminal (scroll with arrows/PgUp/PgDn/Home/End/j/k, toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes it, `q` leaves) and printed once otherwise. `--json` prints one object once, also on a terminal: workflow, live, started_at, updated_at, stopped_at, stop_reason, units, waiting and accounts, and for a console `rows`, one per unit with its step, times, cost and detail lines, and `summary`, the lines above them; without a live scheduler it describes the latest run with `live: false`, and with no runs the empty object. `--json --watch` prints that object as one line at once and again after each change, until it is interrupted or nobody reads it. `--json --context` prints `{stages, next}` including optional burst profile/cost state and host load. Reads only files under the runs directory, and only `s` writes one.
 
 ```text
 dop status [OPTIONS]
@@ -239,6 +239,7 @@ dop status [OPTIONS]
 
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--json`: Print the scheduler, or else the latest run, as one JSON object, once
+- `--watch`: With --json, stay open and print the object again as one line after each change
 - `--context`: With --json, print compact `{stages, next}` header summary for yard-tui
 
 ## `dop tail`
@@ -526,6 +527,18 @@ dop session diff [OPTIONS] {SESSION}
 ```
 
 - `ref`: A session as `dop session list` names it: <run>/<task>/<node>#<attempt>
+- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+
+### `dop session said`
+
+Print only what the agents wrote to be read, as Markdown: their steps in between and their closing words, without tool calls and output. A heading names each session with its duration, cost, model and result; below it stand its summary and the command that prints the session with its tool calls. The id of a wave gives its own steps. Prints what the logs hold now. Reads the run directory; writes nothing.
+
+```text
+dop session said [OPTIONS] {ref}
+```
+
+- `ref`: A run, for all its sessions, or one session
+- `--newest-first`: Begin with what was said last
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop session log`

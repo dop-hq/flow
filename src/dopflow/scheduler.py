@@ -562,7 +562,8 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
     Keys: workflow, live, started_at, updated_at, stopped_at, stop_reason, units (id, title,
     status, lane, run_id, current_node, error), waiting (id, title, reason) and accounts; for a
     running or the latest wave also `wave`: run_id, workflow, status, live, step and pools (node_id,
-    units with id, order, run_id, status and lane, and the waiting unit ids in start order).
+    units with id, title, tasks, order, run_id, status, lane and error, and the waiting unit ids in
+    start order). `status_rows.status_document` adds `rows` and `summary` to it.
     """
     sched = read_state(runs_dir)
     wave_journal, wave_live = running_or_latest_wave(runs_dir)
@@ -571,6 +572,19 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
         units = sched.get("units")
         if not isinstance(units, dict):
             units = {}
+        in_pool = [u for p in wave.get("wave", {}).get("pools", []) for u in p["units"]]
+        titles = {u["id"]: u["title"] for u in in_pool}
+        waiting = [
+            {"id": w.get("id"), "title": w.get("title"), "reason": w.get("reason")}
+            for w in sched.get("waiting") or []
+            if isinstance(w, dict)
+        ]
+        # a wave's scheduler names no waiting task: the units its pools have not started wait
+        waiting += [
+            {"id": u, "title": titles.get(u), "reason": f"waits for a lane, number {n} in the start order"}
+            for p in wave.get("wave", {}).get("pools", [])
+            for n, u in enumerate(p["waiting"], 1)
+        ]
         return {
             "workflow": sched.get("workflow"),
             "live": True,
@@ -578,12 +592,12 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
             "updated_at": sched.get("updated_at"),
             "stopped_at": None,
             "stop_reason": None,
-            "units": [_unit_json(runs_dir, u, info) for u, info in units.items() if isinstance(info, dict)],
-            "waiting": [
-                {"id": w.get("id"), "title": w.get("title"), "reason": w.get("reason")}
-                for w in sched.get("waiting") or []
-                if isinstance(w, dict)
+            "units": [
+                _unit_json(runs_dir, u, {"title": titles.get(u), **info})
+                for u, info in units.items()
+                if isinstance(info, dict)
             ],
+            "waiting": waiting,
             "accounts": list(sched.get("accounts") or []),
             **wave,
         }

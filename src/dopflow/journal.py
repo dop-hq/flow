@@ -117,6 +117,12 @@ def runner_label(harness: str | None, model: str | None, effort: str | None = No
     return f"{label}/{effort}" if effort else label
 
 
+def step_cost_text(known: float | None, estimated: float | None) -> str:
+    """The cost of one step in a list of them: `$0.94`, an estimate as `~$0.44`; empty without any."""
+    parts = [f"${known:.2f}"] if known is not None else []
+    return " + ".join([*parts, *([f"~${estimated:.2f}"] if estimated is not None else [])])
+
+
 def agent_route_text(
     harness: str | None, model: str | None, effort: str | None = None, account: str | None = None
 ) -> str | None:
@@ -234,6 +240,8 @@ class RunStartedEvent(_BaseEvent):
     wave_only: str | None = None
     wave_run: str | None = None
     wave_outputs: dict[str, Any] | None = None
+    # the name of the folder the run works in, as the workspace provider gave it
+    worktree: str | None = None
     # the workflow's outputs declared with `record: true`, which `dop report` lists per task
     recorded_outputs: list[str] | None = None
     unit_tasks: list[str] | None = None
@@ -263,6 +271,8 @@ class PoolStartedEvent(_BaseEvent):
     kept_out: list[KeptOut] = Field(default_factory=list)
     unit_tasks: dict[str, list[str]] = Field(default_factory=dict)
     """The tasks of each unit, in the order the unit's passes run them; absent for a unit of one task."""
+    titles: dict[str, str] = Field(default_factory=dict)
+    """The title of each task of the units, as the board gave it."""
     order: Literal["critical-path", "board"] | None = None
     """The start order in effect (`critical-path` or `board`)."""
     order_source: str | None = None
@@ -299,6 +309,8 @@ class PoolUnitAddedEvent(_BaseEvent):
     unit: str
     unit_tasks: list[str] = Field(default_factory=list)
     """The unit's tasks in pass order; empty when the unit is its own one task."""
+    titles: dict[str, str] = Field(default_factory=dict)
+    """The title of each task of the unit, as the board gave it."""
     source: Literal["add", "refresh", "intake"] | None = None
     """`dop wave add`, `dop wave refresh` or the pool's `intake: live`."""
 
@@ -1561,6 +1573,9 @@ class RunState(BaseModel):
     wave_run: str | None = None
     # the tasks of a unit run, in pass order; None for a run of one task
     unit_tasks: list[str] | None = None
+    # the title of the run's task (its first one) and the name of the folder the run works in
+    title: str | None = None
+    worktree: str | None = None
     # the tasks the run's land flow landed, as its last `run_completed` journals them
     landed_tasks: list[str] = Field(default_factory=list)
     # the packages of a unit run of several tasks, in pass order, and the tasks its split left out;
@@ -1738,6 +1753,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.wave_unit_tasks = ev.wave_unit_tasks
             state.unit_tasks = ev.unit_tasks
             state.wave_run = ev.wave_run
+            state.title = ev.task.title if ev.task is not None else state.title
+            state.worktree = ev.worktree
             state.started_at = state.started_at or ev.ts
             if ev.resumed:
                 state.resumes += 1

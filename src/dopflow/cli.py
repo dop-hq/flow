@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -226,8 +227,10 @@ from dopflow.session_view import (
     render_diff,
     render_log,
     render_prompt,
+    render_said,
 )
 from dopflow.skill_audit import SkillAuditError, evaluate_metrics, record_check, render, skill_audit
+from dopflow.status_rows import status_document, watch_status
 from dopflow.status_scroll import ScrollView, read_key
 from dopflow.status_view import StatusOptions, live_footer, soft_stop_state
 from dopflow.stops import request_stop, stop_requested
@@ -3147,6 +3150,24 @@ def _status_context(runs_dir: Path, policy_path: Path | None = None) -> dict[str
     return {"stages": stages, "next": " · ".join(summary_parts)}
 
 
+def _watch_status(runs_dir: Path) -> None:
+    """`dop status --json --watch`: ends on an interrupt and once nobody reads its output."""
+    out = sys.stdout.fileno()
+    poll = select.poll()
+    poll.register(out, 0)  # a pipe whose reader is gone reports an error without being asked for one
+
+    def write(line: str) -> None:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+    try:
+        watch_status(runs_dir, write, closed=lambda: bool(poll.poll(0)))
+    except KeyboardInterrupt:
+        pass
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), out)  # the flush at exit has somewhere to go
+
+
 def _other_landed_dirty(
     runs_dir: Path, sched: dict[str, Any] | None, wave_journal: EventJournal | None, *, shown: str
 ) -> list[str]:
@@ -3174,6 +3195,10 @@ def status(
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the scheduler, or else the latest run, as one JSON object, once")
     ] = False,
+    watch: Annotated[
+        bool,
+        typer.Option("--watch", help="With --json, stay open and print the object again as one line after each change"),
+    ] = False,
     context: Annotated[
         bool,
         typer.Option("--context", help="With --json, print compact `{stages, next}` header summary for yard-tui"),
@@ -3187,17 +3212,25 @@ def status(
     toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes
     it, `q` leaves) and printed once otherwise. `--json`
     prints one object once, also on a terminal: workflow, live, started_at, updated_at,
-    stopped_at, stop_reason, units, waiting and accounts; without a live scheduler it describes
-    the latest run with `live: false`, and with no runs the empty object. `--json --context` prints
+    stopped_at, stop_reason, units, waiting and accounts, and for a console `rows`, one per unit with
+    its step, times, cost and detail lines, and `summary`, the lines above them; without a live
+    scheduler it describes the latest run with `live: false`, and with no runs the empty object.
+    `--json --watch` prints that object as one line at once and again after each change, until it is
+    interrupted or nobody reads it. `--json --context` prints
     `{stages, next}` including optional burst profile/cost state and host load. Reads only files
     under the runs directory, and only `s` writes one.
     """
     runs_dir = _default_runs_dir(runs_dir)
+    if watch and (not as_json or context):
+        raise typer.BadParameter("--watch goes with --json, and without --context")
+    if watch:
+        _watch_status(runs_dir)
+        return
     if as_json and context:
         typer.echo(json.dumps(_status_context(runs_dir), ensure_ascii=False, indent=2))
         return
     if as_json:
-        typer.echo(json.dumps(status_json(runs_dir), ensure_ascii=False, indent=2))
+        typer.echo(json.dumps(status_document(runs_dir), ensure_ascii=False, indent=2))
         return
     sched = read_state(runs_dir)
     if sched is not None and scheduler_alive(sched):
@@ -3913,6 +3946,29 @@ def session_diff(ref: SessionRef, runs_dir: SessionRunsDir = None) -> None:
         session = find_session(runs_dir, ref)
         before: SessionStart | None = find_session(runs_dir, session.previous) if session.previous else None
         typer.echo(render_diff(session, before), nl=False)
+
+
+@session_app.command("said")
+def session_said(
+    ref: Annotated[str, typer.Argument(help="A run, for all its sessions, or one session", show_default=False)],
+    newest_first: Annotated[bool, typer.Option("--newest-first", help="Begin with what was said last")] = False,
+    runs_dir: SessionRunsDir = None,
+) -> None:
+    """Print only what the agents wrote to be read, as Markdown: their steps in between and their
+    closing words, without tool calls and output. A heading names each session with its duration, cost,
+    model and result; below it stand its summary and the command that prints the session with its tool
+    calls. The id of a wave gives its own steps.
+
+    Prints what the logs hold now. Reads the run directory; writes nothing.
+    """
+    runs_dir = _default_runs_dir(runs_dir)
+    with _session_errors():
+        sessions = (
+            [find_session(runs_dir, ref)]
+            if "/" in ref
+            else [s for s in list_sessions(runs_dir, ref) if s.run_id == ref]
+        )
+        typer.echo(render_said(sessions, harness_log_reader, newest_first=newest_first), nl=False)
 
 
 @session_app.command("log")

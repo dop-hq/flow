@@ -579,6 +579,7 @@ class StepEngine(
                 run_base=run_base,
                 wave_run=unit.wave.id if unit is not None else None,
                 wave_outputs=dict(unit.outputs) if unit is not None else None,
+                worktree=ws.path.name or None,
                 actor=actor,
                 recorded_outputs=self.workflow.recorded_outputs or None,
             )

@@ -1,4 +1,4 @@
-# A yard-tui console over dopflow: live scheduler lanes, waiting queue, account quotas, run history and
+# A yard-tui console over dopflow: the running wave, waiting queue, account quotas, run history and
 # agent sessions, read from the JSON `dop status`, `dop report` and `dop session list` print.
 # Copy it to .dopflow/yard-tui.toml of your project and start `yard-tui --manifest .dopflow/yard-tui.toml`.
 # Every command runs in cwd, which yard-tui reads relative to this file: ".." is the project root.
@@ -13,27 +13,35 @@ stages = "stages"
 next = "next"
 refresh = 10
 
+# the units of the running or latest wave; `dop status --json --watch` prints them again when something changes
 [[views]]
 key = "1"
-title = "Scheduler"
-source = { command = ["dop", "status", "--json"], rows = "units" }
+title = "Wave"
+source = { stream = ["dop", "status", "--json", "--watch"], rows = "rows" }
+summary = "summary"
+tone = "tone"
 columns = [
     "id",
     "status",
-    "lane",
-    { field = "current_node", label = "node" },
-    "run_id",
+    "step",
+    { since = "step_started", until = "ended", label = "step for" },
+    { since = "started", until = "ended", label = "unit for" },
+    { field = "cost_usd", label = "$" },
+    { field = "cost_usd_estimated", label = "~$" },
+    "note",
     "title",
-    "error",
 ]
 id = "id"
-detail = { command = ["dop", "report", "{run_id}"], format = "markdown" }
-refresh = 5
+
+[views.detail]
+field = "detail"
+also = { key = "z", label = "Report", command = ["dop", "report", "{run_id}"], format = "markdown" }
+side = { key = "m", label = "Accounts", field = "accounts" }
 
 [[views.actions]]
 key = "c"
 label = "Ask agent"
-chat = "Unit {id} (run {run_id}) is {status} at {current_node}. Inspect it with `dop report {run_id}` and explain what is happening."
+chat = "Unit {id} (run {run_id}) is {status} at {step}. Inspect it with `dop report {run_id}` and explain what is happening."
 
 [[views.actions]]
 key = "x"

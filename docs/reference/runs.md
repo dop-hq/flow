@@ -101,8 +101,9 @@ Every `run_started` (the first start and each resume) carries:
 - the workflow's outputs declared with `record: true` (`recorded_outputs`), absent when it declares none ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
 
 A wave run's `run_started` carries `wave_units`, the units of the wave as the intake admitted them, `wave_unit_tasks`, the task IDs of each unit that is not its own one task, and no task.
+The `run_started` of a wave run, a unit run and any other task run carries `worktree`, the name of the folder the run works in, as the workspace provider gave it.
 A unit run's `run_started` carries its task (the first of a unit of several), `unit_tasks`, the task IDs of a unit of several tasks in the order of their passes, `wave_run`, the id of the wave run that started it, and `wave_outputs`, the outputs of the wave steps that ended before its pool, which it reads as its own.
-The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run) or `not_started`, and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
+The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `titles` (the title of each task by its ID), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run) or `not_started`, and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
 When a unit run parks on an account limit or through an `exec` module's `park_on_exit`, the wave run journals `unit_run_parked`: `node_id`, `unit`, `run_id`, `account`, `until` (when the account frees up, epoch seconds), `wait_seconds`, `reason` (for a non-quota park) and `waits`.
 `waits: true` means the pool waits for that reset and then continues the unit run, which journals another `unit_run_started` with the same `run_id`.
 `waits: false` with an `account` or `until` means the reset lies beyond `policy.wait_for_reset_up_to_min`, so the pool holds the unit and starts no further one; without both, the pool sets the unit aside and goes on with its other units ([scheduler.md](scheduler.md#waves)).
@@ -211,6 +212,7 @@ When unfinished runs exist (runs without `run_completed`), `dop status` lists th
 ### dop status --json
 
 `dop status --json` prints one JSON object once and never redraws, also on a terminal.
+With `--watch` it stays open and streams the object ([below](#watching-for-changes)).
 It is the contract for consoles; `scheduler.json` itself has none.
 Its keys:
 
@@ -219,16 +221,68 @@ Its keys:
 - `started_at`, `updated_at`, `stopped_at`: UTC times, `null` when unknown;
 - `stop_reason`: why it stopped, `null` while it runs;
 - `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started) and `error`;
-- `waiting`: the tasks that wait to start, each with `id`, `title` and `reason`;
-- `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, utilization and reset time of each window, `blocked`, `reason`, …); `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown.
+- `waiting`: the tasks that wait to start, or the units of a running wave that its pools have not started, each with `id`, `title` and `reason`;
+- `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, utilization and reset time of each window, `blocked`, `reason`, …); `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown;
+- `summary`: a list of lines that sum the wave or the scheduler up: workflow, landed units of all, failed and parked ones, lanes in use, waiting units and cost, then each account in use with its utilization and each blocked account with its reset;
+- `rows`: a list with one entry per unit, for a console to show as a table ([rows](#rows)).
 
 While a scheduler runs, `units` are its units with its unit status (`running`, `ok`, `failed`, `parked`, `interrupted`).
 A wave's unit also reads `waiting` while its pool waits for its account's reset, and `interrupted` while the pool holds it beyond the wait.
 Without a live scheduler the object describes the latest run with `live: false`: one unit, the run's task, with the run's status (`completed`, `failed`, `parked`, `interrupted`, `running`, `closed`), `stopped_at` its end, `stop_reason` its close reason, task park or waiting reason, and empty `waiting` and `accounts`.
-For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
-With no runs it prints the same keys with `null` values and empty lists, and exits 0.
+For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, title, tasks, order, run_id, status, lane, error, packages}` in start order (`title` the title of the unit's first task with the number of its others, as in `Move the header (+1)`, `tasks` its tasks as `{id, title}`, `packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
+While a process runs the wave, `wave.status` is `running`.
+With no runs it prints the same keys with `null` values and empty lists, `summary` says so, and it exits 0.
 
-[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
+#### rows
+
+`rows` holds every unit of the running or latest wave once, or without a wave the units of the scheduler or the latest run.
+Units that failed, parked or were interrupted come first, then the running ones, then the waiting ones in start order, then the landed ones, the latest first.
+While a wave step outside a pool runs or waits, and when the wave ended at one without success, a row with the id `wave` stands for it.
+A key that does not apply is `null`.
+
+- `id`, `title`, `tasks`: the unit, its title and its task IDs;
+- `status`: the unit's status as in `wave`; a unit whose wave no process runs any more reads `interrupted`;
+- `tone`: how a console colours the row: `good` (landed), `bad` (failed), `warn` (needs a look), `live` (runs) or `dim`;
+- `run_id`, `lane`: the unit run and its lane;
+- `worktree`: the name of the lane's folder on disk, `null` for a run journaled without it;
+- `step`, `attempt`: the step the unit is at, with its round from the second one on (`review ↻3`), and the attempt number of that step; between two steps the one that ended, with a `✓`;
+- `runner`: runner, model, effort and account of an agent step, `null` for any other;
+- `started`, `step_started`, `ended`, `last_activity`: the start of the unit run and of its step (between two steps, the end of the last one), its end, and the last write to the running session's log, in epoch seconds;
+- `cost_usd`, `cost_usd_estimated`: the recorded cost and, apart from it, the estimated one, a running session included;
+- `place`: the place of a waiting unit in the start order of its pool;
+- `note`: one line on why the unit failed, parked, waits or needs a look;
+- `detail`: the lines of a detail panel: how long the unit run took (while it runs, since when) with its cost, the tasks of a unit of several, the current step with who does it, the last session activity with its time, the error or park reason, the unit run, and then every step the run started, the latest first, with its mark, start, duration, cost (`~` before an estimate), who did it (the model of an agent, `script` for a command) and what it came to: its verdict and findings, `clean` for none, or the error of a failed step in full, up to its last 200 lines; a command that went well is `dim`;
+- `accounts`: the lines of a side panel, the same in every row: each account with its sessions in use, both windows as a bar with the limit and the reset, and its block, then the tokens of all runs shown.
+
+The verdict is a step's output `<module>.verdict` when it holds a short word, such as `pass`.
+
+A line of `detail` and `accounts` is a string, `{text, tone}`, or a list of both that make up one line.
+No text names an age, only the time something happened, so a console counts ages on from the epoch seconds.
+
+Units of a wave land one after the other, and the journal of a unit that waits for its turn says nothing.
+So when a unit has run no step for 30 seconds while another one lands, `note` names that one as the probable reason.
+
+A round begins when a step starts again after it completed or after it sent the flow back itself.
+A start after an error, a wait or a resume belongs to the round before.
+
+A running row turns `warn` in two cases, and `note` and `detail` say which:
+
+- its step runs for more than a minute and longer than twice the median and than each of the step's last ten green runs in the same workflow, counted from three such runs on (a command that left findings is no green run);
+- its agent session has logged nothing for ten minutes.
+
+#### Watching for changes
+
+`dop status --json --watch` prints the whole object as one line at once, and again as one line after each change.
+It looks once a second for a write to a journal, to `scheduler.json` or to the log of a running session, and reads everything anew every 30 seconds, since a row turns `warn` without a write.
+A change of `updated_at` or of an account's `wait_seconds` alone prints no line.
+The stream goes on when a wave ends and when the next one starts, and writes no file.
+It ends on SIGINT, on SIGTERM and when nobody reads its output any more.
+`--watch` goes with `--json` and without `--context`.
+
+The keys before `rows` read the same with and without `--watch`.
+Titles, reasons and session lines come from outside dopflow; every text of the object is free of terminal escapes and control characters.
+
+[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: a Wave view over the stream of `dop status --json --watch` (`rows` with `summary`, the row's `detail`, `dop report <run_id>` on `z` and `accounts` as a side panel on `m`), Waiting (`waiting`) and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
 Its `[context]` header reads `dop status --json --context` for pipeline stages, scheduler counts, optional burst profile and spend, and host load.
 `dop init` writes this manifest to `.dopflow/yard-tui.toml` of a project ([policy.md](policy.md#dop-init)); start `yard-tui --manifest .dopflow/yard-tui.toml`.
 Its `cwd = ".."` is relative to the manifest and names the project root, where the commands run and find the runs directory.
@@ -399,7 +453,7 @@ The pool reads the board again for `add` and `refresh`, so a task you changed on
 Every command refuses with exit code 1 when no wave runs, before a pool starts, or after the pool has ended.
 
 - `dop wave add <task>` adds the unit holding `<task>` to the running pool; the intake must admit `<task>`, and `--workflow` defaults to the running wave's workflow file.
-  The pool re-checks the intake and journals `pool_unit_added` (`node_id`, `unit`, `unit_tasks`, and `source` as `add`, `refresh` or `intake`) in the wave journal.
+  The pool re-checks the intake and journals `pool_unit_added` (`node_id`, `unit`, `unit_tasks`, `titles`, and `source` as `add`, `refresh` or `intake`) in the wave journal.
 - `dop wave refresh` loads once, now, what [`intake: live`](workflow.md#live-intake) loads by itself, also into a pool with `intake: fixed`, and journals `pool_unit_added` for each unit.
   It takes in units the pool does not hold, new tasks of landed units, and units that ended without landing (parked, not started, failed).
   An ended unit stays ended when the intake does not admit the task it stopped at, or when it depends on a task that stays ended.
@@ -450,6 +504,7 @@ It reads the run directory and writes nothing.
 | `dop session list [run-id]` | one row per session start: its reference, runner, context, result and time |
 | `dop session prompt <session>` | the prompt dopflow handed to the session |
 | `dop session diff <session>` | what changed in the prompt since the node's previous session in the same run, such as the findings of a review |
+| `dop session said <run-id or session>` | only what the agents wrote to be read, without tool calls |
 | `dop session log <session>` | what the session did: assistant text, tool calls and their output |
 
 `<session>` is the [attempt reference](#attempt-references) `dop session list` prints, such as `20261209-1429-9fda/TASK-0033/implement#2`.
@@ -478,6 +533,10 @@ An `exec` node has no session and no row.
 The prompt is dopflow's part alone: what the harness adds by itself, such as its system prompt, `CLAUDE.md`, skills and hooks, is not in it.
 `dop session prompt` prints it as Markdown that keeps every line break and indents a line of JSON over several lines; `--raw` prints the file unchanged.
 A prompt that is no longer in the run directory lists as `prompt: gone`, and printing it exits with code 1.
+
+`dop session said` prints the steps in between and the closing words of every session of a run, or of one session, under a heading with the step, its start, duration, cost, model with effort, verdict and result; below it stand what the step's `<module>.summary` output says and the command that prints the session with its tool calls.
+A link to a local file shows its name alone, and a wave's id gives the wave's own steps without its units.
+It follows the work without its tool calls; `--newest-first` begins with what was said last.
 
 `dop session log` reads the log through the `read_log` of the harness the node ran on, the optional `LogReader` capability of a `RunnerAdapter`; claude and agy have one, and the log of a harness without it prints as raw lines.
 Each step prints as a Markdown block of its own, and a long tool output shows its first 6 and last 12 lines unless `--full` is given.

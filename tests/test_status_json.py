@@ -27,6 +27,8 @@ STATUS_KEYS = {
     "units",
     "waiting",
     "accounts",
+    "rows",
+    "summary",
 }
 UNIT_KEYS = {"id", "title", "status", "lane", "run_id", "current_node", "error"}
 YARD_TUI = Path(__file__).resolve().parent.parent / "examples" / "yard-tui.toml"
@@ -114,6 +116,8 @@ def test_status_json_with_no_runs_prints_the_empty_shape(tmp_path: Path) -> None
         "units": [],
         "waiting": [],
         "accounts": [],
+        "rows": [],
+        "summary": ["no runs"],
     }
 
 
@@ -146,11 +150,17 @@ def _rows(data: Any, path: str) -> list[dict[str, Any]]:
     return data
 
 
+_FIELD_KEYS = ("field", "since", "until")
+
+
 def _fields(view: dict[str, Any]) -> set[str]:
-    fields = {c if isinstance(c, str) else c["field"] for c in view["columns"]}
-    fields.add(view["id"])
-    if detail := view.get("detail"):
-        fields.update(re.findall(r"\{(\w+)\}", " ".join(detail["command"])))
+    """Every row field the view names: its columns, its id, its tone and what its detail reads."""
+    fields = {f for c in view["columns"] for f in ([c] if isinstance(c, str) else [c[k] for k in _FIELD_KEYS if k in c])}
+    fields |= {view["id"], *([view["tone"]] if "tone" in view else [])}
+    detail = view.get("detail", {})
+    for panel in (detail, detail.get("also", {}), detail.get("side", {})):
+        fields |= {panel["field"]} if "field" in panel else set()
+        fields.update(re.findall(r"\{(\w+)\}", " ".join(panel.get("command", []))))
     return fields
 
 
@@ -181,9 +191,11 @@ def test_yard_tui_example_views_match_the_json_dop_prints(tmp_path: Path, monkey
     assert manifest["yard-tui"]["cwd"] == ".."
     assert "dopflow" in manifest["yard-tui"]["title"]
     views = {v["title"]: v for v in manifest["views"]}
-    assert set(views) == {"Scheduler", "Waiting", "Accounts", "Runs", "Sessions"}
-    assert views["Scheduler"]["source"]["command"] == ["dop", "status", "--json"]
-    assert views["Scheduler"]["detail"]["command"][:2] == ["dop", "report"]
+    assert set(views) == {"Wave", "Waiting", "Accounts", "Runs", "Sessions"}
+    wave = views["Wave"]
+    assert wave["source"] == {"stream": ["dop", "status", "--json", "--watch"], "rows": "rows"}
+    assert (wave["summary"], wave["tone"], wave["detail"]["field"]) == ("summary", "tone", "detail")
+    assert (wave["detail"]["side"]["key"], wave["detail"]["side"]["field"]) == ("m", "accounts")
     assert views["Waiting"]["source"] == {"command": ["dop", "status", "--json"], "rows": "waiting"}
     assert views["Accounts"]["source"] == {"command": ["dop", "status", "--json"], "rows": "accounts"}
     assert views["Runs"]["source"]["command"][:4] == ["dop", "report", "--json", "--since"]
@@ -200,22 +212,26 @@ def test_yard_tui_example_views_match_the_json_dop_prints(tmp_path: Path, monkey
         assert res.exit_code == 0, res.output
         return json.loads(res.output)
 
-    outputs = {title: run(view["source"]["command"]) for title, view in views.items()}
+    # a stream prints the same document as the command without `--watch`
+    outputs = {
+        title: run([a for a in view["source"].get("command") or view["source"]["stream"] if a != "--watch"])
+        for title, view in views.items()
+    }
     if "context" in manifest:
         ctx_out = run(manifest["context"]["command"])
         assert "stages" in ctx_out and "next" in ctx_out
-    # Waiting and Accounts hold rows while the scheduler is live; Scheduler and Runs hold rows
+    # Waiting and Accounts hold rows while the scheduler is live; Wave and Runs hold rows
     # both live and after the run finishes.
     for title, view in views.items():
         datasets = [live] if title in {"Waiting", "Accounts"} else [outputs[title]]
-        if title == "Scheduler":
+        if title == "Wave":
             datasets.append(live)
         for data in datasets:
             rows = _rows(data, view["source"]["rows"])
             assert rows, title
             for row in rows:
                 assert _fields(view) <= set(row), (title, _fields(view) - set(row))
-                if detail := view.get("detail"):
+                if "command" in (detail := view.get("detail", {})):
                     cmd = [re.sub(r"\{(\w+)\}", lambda m, r=row: str(r[m.group(1)]), a) for a in detail["command"]]
                     res = CliRunner().invoke(app, cmd[1:])
                     assert res.exit_code == 0, res.output

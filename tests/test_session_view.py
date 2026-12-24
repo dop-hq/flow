@@ -196,6 +196,79 @@ def test_log_prints_each_step_as_its_own_block(runs: Path, fake_harness: Any) ->
     assert "line 20\n" in _dop(runs, "log", f"{UNIT}/T-1/review#1", "--full")
 
 
+def test_said_prints_only_what_the_agents_wrote_for_the_whole_run(runs: Path, fake_harness: Any) -> None:
+    fake_harness(_steps)
+
+    def write(name: str, *said: str) -> None:
+        steps = [LogStep(kind="session", title="m-1")]
+        for text in said:
+            steps += [LogStep(kind="text", text=text), LogStep(kind="tool", title="Bash", text="ls", output="secret")]
+        steps.append(LogStep(kind="result", title="success"))
+        log = runs / UNIT / "logs" / f"{name}.jsonl"
+        log.write_text("".join(s.model_dump_json() + "\n" for s in steps), encoding="utf-8")
+
+    write("implement-1", "I look.", "I build.")
+    write("review-1", "Off by <one>.", "See [a.py](file:///tmp/copy/a.py#L3).")
+    write("implement-2")
+    text = _dop(runs, "said", UNIT)
+    assert "Bash" not in text and "secret" not in text and "success" not in text
+    heads = [line.split(" · ")[0] for line in text.splitlines() if line.startswith("### ")]
+    assert heads == ["### implement", "### review", "### implement#2"]  # a resumed start shares its log
+    assert text.index("I look.") < text.index("I build.") < text.index("Off by \\<one>.") < text.index("Nothing said yet")
+    assert "See a.py." in text
+    latest = _dop(runs, "said", UNIT, "--newest-first")
+    assert latest.index("Nothing said yet") < latest.index("Off by") < latest.index("I build.") < latest.index("I look.")
+    assert f"`dop session log {UNIT}/T-1/review#1`" in text
+    one = _dop(runs, "said", f"{UNIT}/T-1/review#1")
+    assert "Off by" in one and "I build." not in one and "1 finding" in one
+
+
+def test_said_heads_a_session_with_its_cost_and_puts_its_summary_first(runs: Path, fake_harness: Any) -> None:
+    fake_harness(_steps)
+    run = Journal(runs, "20261204-1000-ffff")
+    run.add(_run("20261204-1000-ffff"))
+    run.start("review", "T-1", "Review.", effort="medium")
+    outputs = {"review.findings": [{"body": "x"}], "review.verdict": "pa\x1b[31mss\x9b", "review.summary": "Fine, see [a.py](file:///tmp/a.py)."}
+    run.add(_end("review", "T-1", cost_usd=0.94, cost_usd_estimated=0.1, outputs=outputs))
+    steps = [LogStep(kind="session"), LogStep(kind="text", text="First."), LogStep(kind="text", text="Last.")]
+    log = run.dir / "logs" / "review-1.jsonl"
+    log.write_text("".join(s.model_dump_json() + "\n" for s in steps), encoding="utf-8")
+    text = _dop(runs, "said", "20261204-1000-ffff", "--newest-first")
+    assert " · 1m 1s · $0.94 + ~$0.10 · m medium · pass · 1 finding\n" in text
+    assert text.index("Fine, see a.py.") < text.index("`dop session log") < text.index("Last.") < text.index("First.")
+    (row,) = json.loads(_dop(runs, "list", "20261204-1000-ffff", "--json"))["sessions"]
+    assert row["result"] == "1 finding" and not {"summary", "verdict"} & set(row)
+
+
+def test_said_gives_each_task_its_part_of_a_log_they_share(runs: Path, fake_harness: Any) -> None:
+    fake_harness(_steps)
+    shared = Journal(runs, "20261203-1000-eeee")
+    shared.add(_run("20261203-1000-eeee"))
+    for task in ("T-1", "T-2"):
+        shared.start("build", task, "Build.")
+        shared.add(_end("build", task))
+    steps = [LogStep(kind="session"), LogStep(kind="text", text="One."), LogStep(kind="session"), LogStep(kind="text", text="Two.")]
+    log = shared.dir / "logs" / "build-1.jsonl"
+    log.write_text("".join(s.model_dump_json() + "\n" for s in steps), encoding="utf-8")
+    text = _dop(runs, "said", "20261203-1000-eeee")
+    assert text.index("build · T-1") < text.index("One.") < text.index("build · T-2") < text.index("Two.")
+    log.write_text("".join(s.model_dump_json() + "\n" for s in steps[1:2] + steps[3:]), encoding="utf-8")
+    assert "build · T-1, T-2" in _dop(runs, "said", "20261203-1000-eeee")  # nothing tells them apart
+
+
+def test_said_names_a_log_that_is_gone_and_a_run_without_sessions(runs: Path, fake_harness: Any) -> None:
+    fake_harness(_steps)
+    assert "log is gone" in _dop(runs, "said", SOLO)
+    Journal(runs, "20261202-1000-dddd").add(_run("20261202-1000-dddd"))
+    assert "No agent session yet." in _dop(runs, "said", "20261202-1000-dddd")
+    _dop(runs, "said", "nope", code=1)
+    fake_harness_log = runs / SOLO / "logs" / "implement-1.jsonl"
+    fake_harness_log.write_text("{}\n", encoding="utf-8")
+    unregister_harness("fake")
+    register_harness("fake", lambda **_: FakeRunnerAdapter("fake", reader=None))
+    assert "no log reader" in _dop(runs, "said", SOLO)
+
+
 def test_log_without_a_reader_prints_the_raw_lines(runs: Path, fake_harness: Any) -> None:
     fake_harness(None)
     ref = f"{UNIT}/T-1/review#1"
@@ -215,5 +288,7 @@ def test_readable_keeps_what_a_markdown_viewer_would_lose() -> None:
 
 
 def test_clean_and_fenced() -> None:
+    assert clean("a\x9b31mb\u202ec") == "a31mbc"
+    assert "\x9b" not in readable('{"a": "\\u009b31m"}')
     assert clean("10%\r50%\r100%\r\nok\x1b[0m\tx") == "100%\nok\tx"
     assert fenced("a ```` b") == "`````\na ```` b\n`````"

@@ -59,6 +59,18 @@ def is_findings_key(key: str) -> bool:
     return key.endswith(".findings")
 
 
+def verdict_text(outputs: dict[str, Any]) -> str | None:
+    """The word a step's output `<module>.verdict` holds, such as `pass`; None without one or for a longer text."""
+    found = next((v for k, v in outputs.items() if k.endswith(".verdict") and isinstance(v, str)), "").strip()
+    return found if found and len(found) <= 24 and "\n" not in found else None
+
+
+def summary_text(outputs: dict[str, Any]) -> str | None:
+    """What a step's outputs `<module>.summary` say; None without any."""
+    found = [v.strip() for k, v in outputs.items() if k.endswith(".summary") and isinstance(v, str) and v.strip()]
+    return "\n\n".join(found) or None
+
+
 def is_verdicts_key(key: str) -> bool:
     """A declared output named `<module>.verdicts` holds a `list[Verdict]`: what the node says it
     did with the findings that sent it back. It is always optional and never steers."""

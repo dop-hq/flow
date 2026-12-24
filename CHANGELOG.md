@@ -64,6 +64,12 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dop status --json` gains `rows`, one per unit with its step, round, times, cost, note and detail lines, and `summary`; `detail` lists every step the run started with its cost, model and result, and a unit that waits for another one to land says so; `--watch` keeps it open and prints the object again as one line after each change. For a running wave `units` carry their titles, `waiting` lists the units its pools have not started, and `wave.status` is `running`.
+- `dop session said <run-id or session>` prints only what the agents wrote to be read, without tool calls and output, for every session of a run or for one, under its duration, cost, model, result and summary; `--newest-first` begins with what was said last.
+  `run_started` journals `worktree`, the name of the run's folder, and `pool_started` and `pool_unit_added` journal the tasks' `titles`. Journals without them stay readable: `worktree` is `null` there and a waiting unit has no title.
+  `CONTRACT_VERSION` is `4.6` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.5` keep loading.
+  The first view of the `yard-tui.toml` that `dop init` writes reads the stream. Migration: none; copy the view from `examples/yard-tui.toml` into an existing manifest to get it.
+
 - `RunRead` and `AttemptRead` gain an optional `last_event_at`: the time of the last event in the run's journal, and of the last event that belongs to the attempt. It tells a companion when a run whose process is gone stopped.
   `CONTRACT_VERSION` is `4.5` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.4` keep loading.
   Nothing needs migrating.

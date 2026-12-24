@@ -47,7 +47,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -355,6 +355,11 @@ class _WaveStateFile:
             tmp.replace(self.path)
 
 
+def _titles(tasks: Iterable[Task]) -> dict[str, str]:
+    """The title of each task by its id; a task whose title is its id is left out."""
+    return {t.id: t.title for t in tasks if t.title and t.title != t.id}
+
+
 def _dedup_changes(changes: list[ConfigChange]) -> list[ConfigChange]:
     """Deduplicate configuration changes by `(item, old, new)` while preserving order."""
     seen: set[tuple[str, str | None, str | None]] = set()
@@ -659,6 +664,7 @@ class WaveMixin(EngineHost):
                 wave_units=units,
                 wave_unit_tasks=unit_tasks or None,
                 wave_only=only_task,
+                worktree=ws.path.name or None,
                 actor=actor,
                 recorded_outputs=self.workflow.recorded_outputs or None,
             )
@@ -898,6 +904,7 @@ class WaveMixin(EngineHost):
                     items=items,
                     kept_out=kept_out,
                     unit_tasks=unit_tasks,
+                    titles=_titles(t for ts in tasks.values() for t in ts),
                     order=order,
                     order_source=order_source,
                     intake=intake if over_wave else None,
@@ -1178,7 +1185,11 @@ class WaveMixin(EngineHost):
                 dropped.difference_update(tids)
                 run.journal.append(
                     PoolUnitAddedEvent(
-                        node_id=nid, unit=unit_id, unit_tasks=tids if tids != [unit_id] else [], source="add"
+                        node_id=nid,
+                        unit=unit_id,
+                        unit_tasks=tids if tids != [unit_id] else [],
+                        titles=_titles(found_tasks),
+                        source="add",
                     )
                 )
                 mark_wave_command_done(run.journal.run_dir, cmd.id, applied=True)
@@ -1285,7 +1296,11 @@ class WaveMixin(EngineHost):
                     state.write()
                 run.journal.append(
                     PoolUnitAddedEvent(
-                        node_id=nid, unit=unit_id, unit_tasks=tids if tids != [unit_id] else [], source=source
+                        node_id=nid,
+                        unit=unit_id,
+                        unit_tasks=tids if tids != [unit_id] else [],
+                        titles=_titles(unit),
+                        source=source,
                     )
                 )
                 added.append(unit_id)
