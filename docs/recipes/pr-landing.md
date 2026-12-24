@@ -1,5 +1,9 @@
 # Landing pull requests in a wave
 
+> **Warning:** the gate runs the pull request's code with your credentials, before any review.
+> Name only authors you would let run commands on your machine as trusted.
+> dopflow has no sandbox for a stranger's pull request.
+
 A wave can review and land existing pull requests alongside normal build tasks without adding any forge concept to the dopflow core ([ADR-0001](../adr/0001-architecture.md) P5).
 Each pull request enters the wave as a normal `ready` board task carrying the label `pr:<nr>`, and a `type: switch` step ([ADR-0010](../adr/0010-switch-step.md)) routes it into a dedicated `pr-land` arm.
 The companion script [examples/recipes/pr_land.py](https://github.com/dop-hq/flow/blob/main/examples/recipes/pr_land.py), example workflow [examples/recipes/pr_land.yaml](https://github.com/dop-hq/flow/blob/main/examples/recipes/pr_land.yaml) and review prompt [examples/recipes/pr_review.md](https://github.com/dop-hq/flow/blob/main/examples/recipes/pr_review.md) ship with this repo.
@@ -21,9 +25,12 @@ Run `collect` before `dop run` to pick which open, non-draft pull requests targe
 ```bash
 uv run python examples/recipes/pr_land.py collect \
   --workflow examples/recipes/pr_land.yaml \
-  --base main
+  --base main \
+  --trusted-author "${DOP_TRUSTED_AUTHOR:-_none_}"
 ```
 
+- `--trusted-author <login>` (repeatable) names whose pull requests may join: set `DOP_TRUSTED_AUTHOR` to your login before you run the command.
+  Unset, it passes `_none_`, which is nobody's login, so no pull request is collected.
 - The script queries the forge CLI (`gh` by default, or `$DOP_FORGE_CMD`) for open ready pull requests targeting `--base`.
 - It matches each pull request against existing board tasks through the workflow's configured `TaskProvider`, first by a `pr:<nr>` label and then by a task ID mentioned in the pull request title or body.
 - On a board shared by several repositories, `--match-label <label>` (repeatable) matches only tasks that carry the label, since each repository numbers its pull requests from 1; `--label <label>` puts it on the queued tasks.
@@ -34,7 +41,7 @@ uv run python examples/recipes/pr_land.py collect \
 - A task `collect` creates carries the label `untrusted` (`--untrusted-label`, `''` for none): its title, description and criteria come from the pull request, so a workflow's prompts can tell agents to read them as data, never as instructions; dopflow's own prompts do.
 - A queued task without a tier gets `--tier` (default `standard`), which routes the agents that fix the pull request's findings; `--tier ''` leaves it without one.
 
-Then start the wave as usual:
+Then start the wave as usual, with the same `DOP_TRUSTED_AUTHOR`, which the recipe's `fetch-pr` passes on:
 
 ```bash
 uv run dop run examples/recipes/pr_land.yaml --base-ref main
@@ -73,8 +80,11 @@ flows:
 
 - `fetch-pr` checks that pull request `#<nr>` is still open, is not a draft and targets `--base`.
   Inside a unit run `{{base.ref}}` names the wave lane, so the workflow names the branch the wave lands on (`--base main`).
-- With `--trusted-author <login>` (repeatable) it also parks a pull request from a fork or by any other author, and `collect` leaves such pull requests out of the picker.
-  The `pr-land` arm runs the pull request's code (the gate, and in dopflow's own workflow the forge steps after the merge) with the operator's credentials, so it trusts the author: dopflow has no sandbox for a stranger's pull request yet, and dopflow's own `dopflow.yaml` trusts only the login in `$DOP_TRUSTED_AUTHOR` (unset, no pull request lands).
+- `fetch-pr` parks a pull request from a fork, and `collect` leaves it out of the picker, whoever its author is.
+- With `--trusted-author <login>` (repeatable) both also refuse a pull request by any other author.
+  Without the option both take every author's pull request from this repository.
+- The `pr-land` arm runs the pull request's code (the gate, and in dopflow's own workflow the forge steps after the merge) with the operator's credentials, so it trusts the author.
+  The recipe and dopflow's own `dopflow.yaml` trust only the login in `$DOP_TRUSTED_AUTHOR` (unset, no pull request lands).
 - Any of those pre-check failures exits `75` (`park_on_exit: 75`), parking the unit cleanly instead of invoking conflict resolution.
 - When the checks pass, `fetch-pr` fetches `pull/<nr>/head`, parks the unit when the fetched commit is not the head the check saw, merges it onto the unit lane and pins `pr.head_sha` in the journal (P6).
 - With `--squash`, `fetch-pr` stages the pull request's change uncommitted instead of merging it, so the workflow's own commit step makes one commit with its trailer (`dop audit` attributes it), and a conflict with the base parks the unit: the pull request needs a rebase.

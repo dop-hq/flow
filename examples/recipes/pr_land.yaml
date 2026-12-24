@@ -1,7 +1,9 @@
 # yaml-language-server: $schema=https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json
 # Minimal wave workflow that lands both normal build tasks and existing pull requests (`pr:<nr>`).
+# WARNING: the gate runs a pull request's code with your credentials, before any review.
+# Only pull requests from this repository by the login in $DOP_TRUSTED_AUTHOR land (unset: none).
 # Queue PRs interactively before starting the wave:
-#   uv run python examples/recipes/pr_land.py collect --workflow examples/recipes/pr_land.yaml --base main
+#   uv run python examples/recipes/pr_land.py collect --workflow examples/recipes/pr_land.yaml --base main --trusted-author "${DOP_TRUSTED_AUTHOR:-_none_}"
 #   uv run dop run examples/recipes/pr_land.yaml --base-ref main
 version: 1
 name: pr-land
@@ -39,7 +41,9 @@ modules:
     type: exec
     access: worktree-write
     park_on_exit: 75
-    cmd: "python examples/recipes/pr_land.py fetch --pr {{pr.number}} --base main"
+    cmd: >-
+      python examples/recipes/pr_land.py fetch --pr {{pr.number}} --base main
+      --trusted-author "${DOP_TRUSTED_AUTHOR:-_none_}"
     outputs: [pr.number, pr.head_sha, pr.base_ref, pr.url, pr.title]
 
   implement:

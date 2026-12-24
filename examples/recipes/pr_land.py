@@ -152,13 +152,13 @@ def list_open_prs(
 
 
 def untrusted_reason(pr: PullRequest, trusted_authors: Sequence[str]) -> str | None:
-    """Why the pull request may not run in a lane, or None. Without `trusted_authors` every pull
-    request may; with them only one from this repository (no fork) by a listed author: the workflow
-    runs its code with the operator's credentials, so it trusts its author."""
-    if not trusted_authors:
-        return None
+    """Why the pull request may not run in a lane, or None. The workflow runs its code with the
+    operator's credentials, so a fork never may. Without `trusted_authors` every pull request from
+    this repository may; with them only one by a listed author."""
     if pr.cross_repository:
         return f"PR #{pr.number} comes from a fork; only pull requests from this repository land"
+    if not trusted_authors:
+        return None
     if pr.author.lower() not in {a.lower() for a in trusted_authors}:
         return f"PR #{pr.number} is by {pr.author or 'an unknown author'}, not a trusted author ({', '.join(trusted_authors)})"
     return None
@@ -449,7 +449,7 @@ def fetch_pr(
     """Validate and merge PR `#pr_number` onto the current lane.
 
     Returns `(exit_code, outputs_or_none, message)`. Pre-check failures (draft, closed, base branch
-    mismatch, a fork or an author outside `trusted_authors` when they are given, a head that moved
+    mismatch, a fork, an author outside `trusted_authors` when they are given, a head that moved
     between the check and the fetch) return exit code 75
     (`park_on_exit`). Without `squash` a merge conflict returns git's non-zero code so the
     workflow's `on_fail: {call: resolve}` edge handles it. With `squash` the pull request's change
@@ -656,7 +656,7 @@ def _cmd_collect(args: argparse.Namespace, runner: CommandRunner) -> int:
             print(f"skipped: {reason}", file=sys.stderr)
     prs = [pr for pr in prs if untrusted_reason(pr, trusted) is None]
     if not prs:
-        print(f"No open ready pull requests by a trusted author targeting {args.base}.")
+        print(f"No open ready pull requests targeting {args.base} may run in a lane.")
         return 0
 
     tasks = [t for t in provider.list_tasks() if set(args.match_label) <= set(t.labels)]
@@ -726,7 +726,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--trusted-author",
         action="append",
         default=[],
-        help="Only PRs from this repository by this author (repeatable; none given: every PR)",
+        help="Only PRs from this repository by this author (repeatable; none given: every author; forks: never)",
     )
     p_collect.add_argument(
         "--untrusted-label",
@@ -759,7 +759,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--trusted-author",
         action="append",
         default=[],
-        help="Only PRs from this repository by this author (repeatable; none given: every PR)",
+        help="Only PRs from this repository by this author (repeatable; none given: every author; forks: never)",
     )
     p_fetch.add_argument(
         "--squash",

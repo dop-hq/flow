@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -11,6 +12,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import pytest
 import yaml
 
 from dopflow.protocols import Task
@@ -448,3 +450,62 @@ def test_collect_on_a_shared_board_leaves_another_repos_task_alone(tmp_path: Pat
     created = [t for i, t in tasks.items() if i != "T-1"]
     assert len(created) == 1
     assert {"repo:mine", "pr:5"} <= set(created[0]["labels"])
+
+
+_FORK_BY_STRANGER = {
+    "number": 44, "state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefName": "feat/x",
+    "headRefOid": "deadbeef1234", "title": "Feat X", "url": "", "body": "",
+    "author": {"login": "stranger"}, "isCrossRepository": True,
+}
+
+# no option at all, and the value the recipe passes while `$DOP_TRUSTED_AUTHOR` is unset
+_TRUSTS_NOBODY_ELSE: list[list[str]] = [[], ["--trusted-author", "_none_"], ["--trusted-author", "alice"]]
+
+
+@pytest.mark.parametrize("trust", _TRUSTS_NOBODY_ELSE)
+def test_collect_refuses_a_fork_by_an_unknown_author(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], trust: list[str]
+) -> None:
+    board = tmp_path / "tasks.yaml"
+    board.write_text(yaml.safe_dump({"tasks": []}))
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return _proc(stdout=json.dumps([_FORK_BY_STRANGER]))
+
+    rc = _module().main(
+        ["collect", "--workflow", str(ROOT / "examples" / "recipes" / "pr_land.yaml"), "--tasks", str(board),
+         "--repo", str(tmp_path), "--all", *trust],
+        runner=runner,
+    )
+
+    assert rc == 0
+    assert yaml.safe_load(board.read_text())["tasks"] == []
+    assert "comes from a fork" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("trust", _TRUSTS_NOBODY_ELSE)
+def test_fetch_refuses_a_fork_by_an_unknown_author(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], trust: list[str]
+) -> None:
+    calls: list[list[str]] = []
+
+    rc = _module().main(
+        ["fetch", "--pr", "44", "--base", "main", "--repo", str(tmp_path), *trust],
+        runner=_pr_runner(calls, _FORK_BY_STRANGER),
+    )
+
+    assert rc == 75
+    assert not any(c[0] == "git" for c in calls)
+    assert "comes from a fork" in capsys.readouterr().err
+
+
+def test_recipe_and_documented_commands_trust_nobody_by_default() -> None:
+    option = '--trusted-author "${DOP_TRUSTED_AUTHOR:-_none_}"'
+    recipe = ROOT / "examples" / "recipes" / "pr_land.yaml"
+    page = (ROOT / "docs" / "recipes" / "pr-landing.md").read_text(encoding="utf-8")
+    assert option in load_workflow(recipe).modules["fetch-pr"].cmd
+    # shell commands, with their continuation lines joined
+    for text in (recipe.read_text(encoding="utf-8"), page):
+        commands = [line for line in re.sub(r"\s*\\\n\s*", " ", text).splitlines() if "pr_land.py collect --" in line]
+        assert commands
+        assert all(option in command for command in commands), commands
