@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from dopflow.plugin import CONTRACT_VERSION, CanonicalStatus, Task
+from dopflow.plugin import CanonicalStatus, Task
 
 if TYPE_CHECKING:
     from dopflow.plugin import TaskProviderWorkflow
@@ -21,7 +21,7 @@ class JsonTaskProvider:
     """
 
     name = "example-json"
-    contract_version = CONTRACT_VERSION
+    contract_version = "4.5"  # dopflow.plugin contract this provider is built against
     capabilities: ClassVar[set[str]] = {"can_sync"}
 
     def __init__(self, path: Path) -> None:
