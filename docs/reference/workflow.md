@@ -638,6 +638,11 @@ Trailing newlines of a text read from stdin are dropped.
 When no such file exists, the last fenced JSON block of the node's text counts instead; when any exists, only files count.
 The journal names the channel (`output_channel`).
 
+The outputs belong to the session that delivers them.
+A session continued under its own session id keeps what it delivered, after an account limit or a resumed run.
+A session that replaces another one starts with nothing delivered: a takeover, a restart, or the fresh session after the runner no longer knows the session id (`resume_failed`), and also a node that starts again without a recorded session id.
+It must deliver every required output itself.
+
 An output entry `{name: implement.summary, optional: true}` declares an optional output ([ADR-0003](../adr/0003-optional-outputs.md)); a plain name stays required.
 A missing optional output leaves the node ok.
 The journal lists it under `absent`, and the history records it as `{attempt, node, absent: true}` without a value, so it stays apart from an explicit empty value.

@@ -29,6 +29,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- Only a continued session keeps the outputs it delivered.
+  After a takeover, a restart or a fresh session in place of an unknown session id, the node counts the new session's outputs alone and fails when a required one is missing.
+  Migration: none for workflows and journals.
+
 - An error while a session's output is read, such as a full disk, ends the runner and its processes instead of leaving them editing the lane.
   An unexpected or malformed event line of the `claude` runner is skipped.
   An `exec` node ends with its command, also when a background process holds its output open.

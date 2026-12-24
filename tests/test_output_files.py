@@ -219,8 +219,11 @@ def test_review_prompt_uses_dop_output() -> None:
 
 
 
-def test_a_resumed_execution_keeps_the_files_its_session_delivered(repo: Path, tmp_path: Path) -> None:
-    from dopflow.journal import EventJournal, NodeStartedEvent, RunStartedEvent
+@pytest.mark.parametrize("session_id", ["s", None])
+def test_a_resumed_execution_keeps_the_files_only_of_a_session_it_continues(
+    repo: Path, tmp_path: Path, session_id: str | None
+) -> None:
+    from dopflow.journal import EventJournal, NodeStartedEvent, RunStartedEvent, SessionBoundEvent
 
     wf = WorkflowSpec.model_validate(
         {
@@ -242,6 +245,8 @@ def test_a_resumed_execution_keeps_the_files_its_session_delivered(repo: Path, t
             node_type="agent", task_id="TASK-1", attempt=1, harness="claude", model="m",
         )
     )
+    if session_id is not None:
+        j.append(SessionBoundEvent(node_id="build/review", task_id="TASK-1", session_id=session_id))
     out_dir = j.run_dir / "outputs" / "build_review-TASK-1-1"
     out_dir.mkdir(parents=True)
     (out_dir / "review.findings.json").write_text(json.dumps(GOOD), encoding="utf-8")
@@ -260,9 +265,12 @@ def test_a_resumed_execution_keeps_the_files_its_session_delivered(repo: Path, t
         wf, runs_dir=runs, workspace=FakeWorkspaceProvider(tmp_path / "ws", shared=False), harness_factory=lambda name: Harness()
     )
     outcome = asyncio.run(engine.run(only_task="TASK-1", run_id=j.run_id))
-    assert outcome.ok is True
     assert (out_dir / "declared.json").is_file()
-    assert outcome.state.outputs["review.findings"][0]["body"] == "x"
+    if session_id is None:  # nothing to continue: the fresh session delivers its own
+        assert outcome.ok is False
+    else:
+        assert outcome.ok is True, outcome.error
+        assert outcome.state.outputs["review.findings"][0]["body"] == "x"
 
 
 def test_output_dir_stays_under_the_run_outputs_for_any_task_id(tmp_path: Path) -> None:

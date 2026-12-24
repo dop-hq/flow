@@ -294,12 +294,19 @@ class AgentMixin(EngineHost):
             "DOP_LANE": ws.lane,
             **_deprecated_env(task.id),
         }
-        output_dir: Path | None = None
-        if mod.outputs:
-            output_dir = _output_dir(journal.run_dir, nid, task.id, attempt)
-            if interrupted_rec is None:  # a resumed execution keeps what its session already delivered
+        output_dir = _output_dir(journal.run_dir, nid, task.id, attempt) if mod.outputs else None
+
+        def open_output_dir(*, keep: bool) -> None:
+            """The directory the next session delivers into. `keep` is for a session that continues
+            the one before it; any other session starts with nothing delivered."""
+            if output_dir is None:
+                return
+            if not keep:
                 shutil.rmtree(output_dir, ignore_errors=True)
             write_declared(output_dir, mod.outputs, mod.optional_outputs, mod.output_enums, mod.output_shapes)
+
+        open_output_dir(keep=interrupted_rec is not None and resume_session_id is not None)
+        if output_dir is not None:
             session_env[OUTPUT_DIR_ENV] = str(output_dir)
 
         def on_event(ev: dict[str, Any]) -> None:
@@ -422,6 +429,7 @@ class AgentMixin(EngineHost):
                             )
                             prompt_rel = _write_prompt(journal.run_dir, nid, attempt, fresh_prompt, limit_waits)
                             journal_started()
+                            open_output_dir(keep=False)
                             fresh_req = req.model_copy(
                                 update={
                                     "resume_session_id": None,
@@ -480,6 +488,7 @@ class AgentMixin(EngineHost):
                             reason=f"account limit on {route.account}",
                         )
                 route = new_route
+                open_output_dir(keep=resume_session_id is not None)
                 log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.{limit_waits}.jsonl"
                 prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt, limit_waits)
                 journal_started()

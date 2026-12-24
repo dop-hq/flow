@@ -362,3 +362,121 @@ def test_node_started_journals_no_effort_for_a_claude_model_without_suffix(tmp_p
     assert [(r.model, r.effort) for r in reqs] == [("opus", None)]
     starts = [e for e in _events(outcome) if e.event == "node_started"]
     assert [(s.harness, s.model, s.effort) for s in starts] == [("claude", "opus", None)]
+
+
+def _review_engine(
+    tmp_path: Path, clock: Clock, handler: Any, **options: Any
+) -> tuple[StepEngine, list[SessionRequest]]:
+    engine, reqs = _engine(tmp_path, clock, handler, wait_for_reset_up_to_min=10, **options)
+    engine.workflow = WorkflowSpec.model_validate(
+        {
+            "name": "review",
+            "modules": {
+                "rev": {
+                    "type": "agent",
+                    "requires": "llm(task:standard)",
+                    "prompt": "review",
+                    "outputs": ["review.findings"],
+                }
+            },
+            "flows": {"build": [{"use": "rev"}]},
+        }
+    )
+    return engine, reqs
+
+
+def _deliver_no_findings(req: SessionRequest) -> None:
+    (Path(req.env["DOP_OUTPUT_DIR"]) / "review.findings.json").write_text("[]", encoding="utf-8")
+
+
+def _first_delivers_then_limit(second_text: str, reset_in: int = 3600) -> Any:
+    """The first session delivers an empty findings list and hits the limit; the next one only says `second_text`."""
+    calls: list[SessionRequest] = []
+
+    async def handler(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        calls.append(req)
+        if len(calls) == 1:
+            _deliver_no_findings(req)
+            return _limited("sess-a", reset_in=reset_in)
+        return SessionResult(ok=True, session_id="sess-b", text=second_text)
+
+    return handler
+
+
+_HIGH = '```json\n{"review.findings": [{"file": "a.py", "line": 1, "severity": "high", "body": "broken"}]}\n```'
+
+
+def _severities(outcome: Any) -> list[str]:
+    (done,) = [e for e in _events(outcome) if e.event == "node_completed"]
+    return [f["severity"] for f in done.outputs["review.findings"]]
+
+
+@pytest.mark.parametrize("mode", ["takeover", "restart"])
+def test_a_session_on_another_account_must_deliver_its_own_outputs(tmp_path: Path, mode: str) -> None:
+    engine, reqs = _review_engine(tmp_path, Clock(), _first_delivers_then_limit("done"), on_harness_switch=mode)
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert len(reqs) == 2
+    assert outcome.ok is False
+    (failed,) = [e for e in _events(outcome) if isinstance(e, NodeFailedEvent)]
+    assert "review.findings" in failed.error
+
+
+@pytest.mark.parametrize("mode", ["takeover", "restart"])
+def test_an_empty_list_of_a_replaced_session_hides_no_high_finding(tmp_path: Path, mode: str) -> None:
+    engine, _ = _review_engine(tmp_path, Clock(), _first_delivers_then_limit(_HIGH), on_harness_switch=mode)
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert outcome.ok is True, outcome.error
+    assert _severities(outcome) == ["high"]
+
+
+def test_a_session_continued_after_a_limit_keeps_its_outputs(tmp_path: Path) -> None:
+    engine, reqs = _review_engine(tmp_path, Clock(), _first_delivers_then_limit("done", reset_in=300))
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert outcome.ok is True, outcome.error
+    assert reqs[1].resume_session_id == "sess-a"
+    assert _severities(outcome) == []
+
+
+@pytest.mark.parametrize("mode", ["takeover", "restart", "continue"])
+def test_a_resumed_run_keeps_outputs_only_for_the_continued_session(tmp_path: Path, mode: str) -> None:
+    clock = Clock()
+    handler = _first_delivers_then_limit("done")
+    engine, _ = _review_engine(tmp_path, clock, handler, on_harness_switch="park")
+    assert asyncio.run(engine.run(only_task="TASK-1")).parked is True
+
+    if mode == "continue":
+        clock.now += 4000
+    engine2, reqs2 = _review_engine(
+        tmp_path, clock, handler, on_harness_switch=None if mode == "continue" else mode
+    )
+    assert engine2.router is not None
+    if mode != "continue":
+        engine2.router.report_limit("acct-a", resets_at=int(T0) + 3600)
+    outcome = asyncio.run(engine2.run(only_task="TASK-1"))
+
+    assert len(reqs2) == 1
+    if mode == "continue":
+        assert outcome.ok is True, outcome.error
+        assert _severities(outcome) == []
+    else:
+        assert reqs2[0].resume_session_id is None
+        assert outcome.ok is False
+
+
+def test_a_fresh_session_for_an_unknown_session_id_must_deliver_its_own_outputs(tmp_path: Path) -> None:
+    async def handler(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        if len(reqs) == 1:
+            _deliver_no_findings(req)
+            return _limited("sess-a", reset_in=300)
+        if req.resume_session_id is not None:
+            return SessionResult(ok=False, end_kind="error", resume_failed=True)
+        return SessionResult(ok=True, session_id="sess-b", text="done")
+
+    engine, reqs = _review_engine(tmp_path, Clock(), handler)
+    outcome = asyncio.run(engine.run(only_task="TASK-1"))
+
+    assert len(reqs) == 3
+    assert outcome.ok is False
