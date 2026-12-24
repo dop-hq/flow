@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
-import tempfile
+import re
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,12 @@ import yaml
 
 from dopflow_pm.config import default_policy_path
 from dopflow_pm.memory import PmMemoryStore
+from dopflow_pm.policy_edit import (
+    PolicyEditError,
+    edit_policy_text,
+    load_policy_text,
+    write_atomically,
+)
 from dopflow_pm.slack import open_socket_url
 
 SLACK_APP_MANIFEST_YAML = """display_information:
@@ -60,23 +67,33 @@ class SetupResult:
     slack_env_path: Path | None = None
 
 
-def write_slack_env_file(path: Path, *, app_token: str, bot_token: str) -> Path:
-    """Write Slack tokens to a local `0600` env file outside Git and outside `policy.yaml`."""
+def write_slack_env_file(
+    path: Path,
+    *,
+    app_token: str,
+    bot_token: str,
+    app_token_env: str = "SLACK_APP_TOKEN",
+    bot_token_env: str = "SLACK_BOT_TOKEN",
+) -> Path:
+    """Write Slack tokens to a local `0600` env file outside Git and outside `policy.yaml`.
+
+    An empty token leaves its stored line as it is, and so does every other line of the file.
+    """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lines = [
-        "# Machine-local Slack Socket Mode tokens for dopflow-pm (chmod 600, never commit)",
-        f'SLACK_APP_TOKEN="{app_token}"',
-        f'SLACK_BOT_TOKEN="{bot_token}"',
-    ]
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = ["# Machine-local Slack Socket Mode tokens for dopflow-pm (chmod 600, never commit)"]
+    for name, token in ((app_token_env, app_token), (bot_token_env, bot_token)):
+        if not token:
+            continue
+        assignment = re.compile(rf"\s*(export\s+)?{re.escape(name)}\s*=")
+        new_line = f'{name}="{token}"'
+        if any(assignment.match(line) for line in lines):
+            lines = [new_line if assignment.match(line) else line for line in lines]
+        else:
+            lines.append(new_line)
+    write_atomically(path, "\n".join(lines) + "\n", mode=0o600)
     return path
 
 
@@ -98,26 +115,6 @@ def verify_slack_bot_token(bot_token: str, *, timeout: float = 15.0) -> str:
     team = str(data.get("team") or "workspace")
     user = str(data.get("user") or "bot")
     return f"{user}@{team}"
-
-
-def merge_policy_pm(
-    existing: dict[str, Any],
-    *,
-    pm_block: dict[str, Any],
-    enable_notifier: bool = True,
-) -> dict[str, Any]:
-    """Return a copy of `existing` policy data with `pm:` and `notifiers: [..., 'pm']` merged."""
-    merged = dict(existing)
-    merged.setdefault("version", 1)
-    merged.setdefault("accounts", {})
-    if enable_notifier:
-        raw_notifiers = merged.get("notifiers")
-        notifiers = list(raw_notifiers) if isinstance(raw_notifiers, list) else []
-        if "pm" not in notifiers:
-            notifiers.append("pm")
-        merged["notifiers"] = notifiers
-    merged["pm"] = pm_block
-    return merged
 
 
 def _resolve_target_policy_path(policy: Path | None) -> Path:
@@ -142,10 +139,18 @@ def _prompt_non_empty(
         if not val:
             echo_fn("  Please enter a value.")
             continue
-        if prefix and not val.startswith(prefix):
+        if prefix and val != default and not val.startswith(prefix):
             echo_fn(f"  Expected a value starting with '{prefix}' (got '{val}').")
             continue
         return val
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _number(value: float) -> int | float:
+    return int(value) if value == int(value) else value
 
 
 def run_setup_wizard(
@@ -159,17 +164,42 @@ def run_setup_wizard(
     verify_app_token_fn: Callable[[str], str] = open_socket_url,
     verify_bot_token_fn: Callable[[str], str] = verify_slack_bot_token,
 ) -> SetupResult:
-    """Walk the operator step by step through `dopflow-pm` and Slack Socket Mode setup."""
+    """Walk the operator step by step through `dopflow-pm` and Slack Socket Mode setup.
+
+    The `pm:` values of an existing policy are the defaults of the prompts, and keys the wizard does
+    not ask for stay as they are.
+
+    Raises:
+        PolicyEditError: the existing policy file is not a YAML mapping.
+    """
     root = repo.resolve()
     target_policy = _resolve_target_policy_path(policy_path)
-    default_project = root.name or "default"
+    old_text = target_policy.read_bytes().decode("utf-8") if target_policy.is_file() else ""
+    existing = load_policy_text(old_text)
+    old_pm = _mapping(existing.get("pm"))
+    old_runner = _mapping(old_pm.get("runner"))
+    old_slack = _mapping(old_pm.get("slack"))
+    old_dispatch = _mapping(old_pm.get("dispatch"))
+
+    def put(block: dict[str, Any], key: str, value: Any, default: Any) -> None:
+        # an existing block gains a key only when the answer differs from what the key means unset
+        if not old_pm or block.get(key, default) != value:
+            block[key] = value
+
+    def ask(label: str, block: dict[str, Any], key: str, default: Any) -> str:
+        current = block.get(key, default)
+        if isinstance(current, float):
+            current = _number(current)
+        return str(prompt_fn(label, default=str(current))).strip()
+
+    default_project = old_pm.get("project") or root.name or "default"
 
     echo_fn("=== dopflow-pm Interactive Setup (ADR-0009) ===\n")
 
     # Step 1: Project & shared local memory
     echo_fn("Step 1/5 — Shared file-backed memory (outside Git feature branches)")
     project = _prompt_non_empty("Project name", default=default_project, prompt_fn=prompt_fn, echo_fn=echo_fn)
-    env_state_dir = os.environ.get("DOP_PM_STATE_DIR", "").strip()
+    env_state_dir = str(old_pm.get("state_dir") or os.environ.get("DOP_PM_STATE_DIR", "")).strip()
     state_dir = (
         Path(env_state_dir).expanduser().resolve()
         if env_state_dir
@@ -194,30 +224,41 @@ def run_setup_wizard(
     echo_fn("  2 = Execute proposed dop commands after explicit operator Go")
     echo_fn("  3 = Opt-in bounded task dispatch (with WIP/budget/quota/stop-on-red gates)")
     while True:
-        stage_raw = str(prompt_fn("Authority stage [1/2/3]", default="1")).strip()
+        stage_raw = ask("Authority stage [1/2/3]", old_pm, "stage", 1)
         if stage_raw in {"1", "2", "3"}:
             stage = int(stage_raw)
             break
         echo_fn("  Please enter 1, 2, or 3.")
 
     while True:
-        harness = str(prompt_fn("Default terminal harness [claude/agy]", default="claude")).strip().lower()
+        harness = ask("Default terminal harness [claude/agy]", old_runner, "harness", "claude").lower()
         if harness in {"claude", "agy"}:
             break
         echo_fn("  Please enter 'claude' or 'agy'.")
 
-    staleness_min = float(str(prompt_fn("Active run staleness threshold (minutes)", default="30")).strip())
-    parked_min = float(str(prompt_fn("Parked run staleness threshold (minutes)", default="120")).strip())
+    staleness_min = _number(
+        float(ask("Active run staleness threshold (minutes)", old_pm, "staleness_minutes", 30))
+    )
+    parked_min = _number(
+        float(ask("Parked run staleness threshold (minutes)", old_pm, "parked_staleness_minutes", 120))
+    )
     echo_fn("")
 
     # Step 3: Slack Socket Mode step-by-step walkthrough
     echo_fn("Step 3/5 — Slack Socket Mode (outbound WebSocket only, no public port)")
-    configure_slack = bool(confirm_fn("Configure Slack Socket Mode now?", default=True))
-    slack_block: dict[str, Any] = {"enabled": False}
+    slack_default = bool(old_slack.get("enabled", False)) if old_pm else True
+    configure_slack = bool(confirm_fn("Configure Slack Socket Mode now?", default=slack_default))
+    slack_block: dict[str, Any] = dict(old_slack) if old_slack else {"enabled": False}
     slack_verified = False
     slack_env_path: Path | None = None
 
     if configure_slack:
+        app_token_env = str(old_slack.get("app_token_env") or "SLACK_APP_TOKEN")
+        bot_token_env = str(old_slack.get("bot_token_env") or "SLACK_BOT_TOKEN")
+        env_target = Path(old_slack.get("env_file") or state_dir / "slack.env").expanduser()
+        if env_target.is_file():
+            echo_fn(f"  Stored tokens found in {env_target}: leave a token prompt blank to keep it.")
+
         echo_fn("\n  [Slack 1/4] Create a Slack App via Manifest (recommended):")
         echo_fn("    - Open https://api.slack.com/apps -> Create New App")
         echo_fn("    - Under 'From scratch', choose 'Paste a manifest' -> Continue -> select your workspace.")
@@ -289,62 +330,83 @@ def run_setup_wizard(
         echo_fn("    - In Slack, run '/invite @dopflow-pm' in your target channel.")
         echo_fn("    - Channel ID: right-click channel -> View channel details -> bottom (starts with 'C').")
         echo_fn("    - Member ID:  Profile -> ... -> Copy member ID (starts with 'U').")
+        old_users = list(old_slack.get("allowed_user_ids") or [])
         channel_id = _prompt_non_empty(
             "  Slack Channel ID (e.g. C0123456789)",
+            default=str(old_slack.get("channel") or ""),
             prefix="C",
             prompt_fn=prompt_fn,
             echo_fn=echo_fn,
         )
         user_id = _prompt_non_empty(
             "  Allowed Slack Member ID (e.g. U0123456789)",
+            default=str(old_users[0]) if old_users else "",
             prefix="U",
             prompt_fn=prompt_fn,
             echo_fn=echo_fn,
         )
 
-        env_target = state_dir / "slack.env"
         if app_token or bot_token:
             if dry_run:
                 echo_fn(f"  Dry run: would write Slack tokens (chmod 600) to {env_target}")
             else:
-                slack_env_path = write_slack_env_file(env_target, app_token=app_token, bot_token=bot_token)
-                echo_fn(f"  Saved Slack tokens (chmod 600) to {slack_env_path} (never written to policy.yaml).")
+                write_slack_env_file(
+                    env_target,
+                    app_token=app_token,
+                    bot_token=bot_token,
+                    app_token_env=app_token_env,
+                    bot_token_env=bot_token_env,
+                )
+                echo_fn(f"  Saved Slack tokens (chmod 600) to {env_target} (never written to policy.yaml).")
+        if not dry_run and env_target.is_file():
+            slack_env_path = env_target
 
-        slack_block = {
-            "enabled": True,
-            "channel": channel_id,
-            "app_token_env": "SLACK_APP_TOKEN",
-            "bot_token_env": "SLACK_BOT_TOKEN",
-            "env_file": str(env_target),
-            "allowed_user_ids": [user_id],
-            "thread_window": 10,
-        }
+        if not old_slack.get("channel"):
+            slack_block = {
+                "app_token_env": app_token_env,
+                "bot_token_env": bot_token_env,
+                "thread_window": 10,
+                **old_slack,
+            }
+        put(slack_block, "enabled", True, False)
+        put(slack_block, "channel", channel_id, "")
+        # the answer stands for the first allowed user; further ones stay
+        if not old_users or user_id != str(old_users[0]):
+            slack_block["allowed_user_ids"] = [user_id, *(u for u in old_users[1:] if u != user_id)]
+        if "env_file" not in slack_block and (app_token or bot_token or not old_slack.get("channel")):
+            slack_block["env_file"] = str(env_target)
     echo_fn("")
 
     # Step 4: Stage 3 bounded dispatch (opt-in)
-    dispatch_block: dict[str, Any] = {"enabled": False}
+    dispatch_block: dict[str, Any] = dict(old_dispatch) if old_dispatch else {"enabled": False}
     if stage == 3:
         echo_fn("Step 4/5 — Stage 3 bounded task dispatch (opt-in)")
-        enable_dispatch = bool(confirm_fn("Enable bounded task dispatch?", default=False))
-        wip_cap = int(str(prompt_fn("WIP cap", default="2")).strip())
-        batch_cap = int(str(prompt_fn("Batch cap per dispatch", default="2")).strip())
-        budget = int(str(prompt_fn("Dispatch budget per 24h window", default="4")).strip())
-        min_headroom = float(str(prompt_fn("Min non-opt_in quota headroom (0.0-1.0)", default="0.15")).strip())
-        dispatch_block = {
-            "enabled": enable_dispatch,
-            "wip_cap": wip_cap,
-            "batch_cap": batch_cap,
-            "budget_per_window": budget,
-            "budget_window_hours": 24,
-            "min_quota_headroom": min_headroom,
-            "start_wave": False,
-            "stop_on_red": True,
-        }
+        enable_dispatch = bool(
+            confirm_fn("Enable bounded task dispatch?", default=bool(old_dispatch.get("enabled", False)))
+        )
+        wip_cap = int(ask("WIP cap", old_dispatch, "wip_cap", 2))
+        batch_cap = int(ask("Batch cap per dispatch", old_dispatch, "batch_cap", 2))
+        budget = int(ask("Dispatch budget per 24h window", old_dispatch, "budget_per_window", 4))
+        min_headroom = float(
+            ask("Min non-opt_in quota headroom (0.0-1.0)", old_dispatch, "min_quota_headroom", 0.15)
+        )
+        if "wip_cap" not in old_dispatch:
+            dispatch_block = {
+                "budget_window_hours": 24,
+                "start_wave": False,
+                "stop_on_red": True,
+                **old_dispatch,
+            }
+        put(dispatch_block, "enabled", enable_dispatch, False)
+        put(dispatch_block, "wip_cap", wip_cap, 2)
+        put(dispatch_block, "batch_cap", batch_cap, 2)
+        put(dispatch_block, "budget_per_window", budget, 4)
+        put(dispatch_block, "min_quota_headroom", min_headroom, 0.15)
         echo_fn("")
     else:
         echo_fn("Step 4/5 — Stage 3 bounded dispatch skipped (stage < 3)\n")
 
-    pm_block: dict[str, Any] = {
+    pm_block: dict[str, Any] = dict(old_pm) or {
         "project": project,
         "stage": stage,
         "staleness_minutes": staleness_min,
@@ -355,30 +417,59 @@ def run_setup_wizard(
         "slack": slack_block,
         "dispatch": dispatch_block,
     }
+    if old_pm:
+        put(pm_block, "project", project, default_project)
+        put(pm_block, "stage", stage, 1)
+        put(pm_block, "staleness_minutes", staleness_min, 30)
+        put(pm_block, "parked_staleness_minutes", parked_min, 120)
+        runner_block = dict(old_runner)
+        put(runner_block, "harness", harness, "claude")
+        for key, block, old in (
+            ("runner", runner_block, old_runner),
+            ("slack", slack_block, old_slack or {"enabled": False}),
+            ("dispatch", dispatch_block, old_dispatch or {"enabled": False}),
+        ):
+            if block != old:
+                pm_block[key] = block
 
     # Step 5: Preview & write policy.yaml
     echo_fn(f"Step 5/5 — Update {target_policy}")
-    existing: dict[str, Any] = {}
-    if target_policy.is_file():
-        loaded = yaml.safe_load(target_policy.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            existing = loaded
-    enable_notifier = bool(confirm_fn("Add 'pm' to policy.yaml notifiers?", default=True))
-    merged = merge_policy_pm(existing, pm_block=pm_block, enable_notifier=enable_notifier)
-    preview = yaml.safe_dump({"notifiers": merged.get("notifiers", []), "pm": pm_block}, sort_keys=False)
-    echo_fn("\nPlanned policy.yaml additions:")
-    echo_fn(preview)
+    old_text = target_policy.read_bytes().decode("utf-8") if target_policy.is_file() else ""
+    add_notifier = None
+    listed = "pm" in (load_policy_text(old_text).get("notifiers") or [])
+    if not listed and confirm_fn("Add 'pm' to policy.yaml notifiers?", default=True):
+        add_notifier = "pm"
 
     wrote_policy = False
-    if dry_run:
-        echo_fn("Dry run enabled: policy.yaml was not modified.")
-    elif confirm_fn(f"Write updated configuration to {target_policy}?", default=True):
-        target_policy.parent.mkdir(parents=True, exist_ok=True)
-        target_policy.write_text(yaml.safe_dump(merged, sort_keys=False), encoding="utf-8")
-        wrote_policy = True
-        echo_fn(f"Saved {target_policy}.")
+    try:
+        base = old_text if old_text.strip() else "version: 1\naccounts: {}\n"
+        new_text = edit_policy_text(base, pm_block=pm_block, add_notifier=add_notifier)
+    except PolicyEditError as exc:
+        echo_fn(f"Cannot edit {target_policy} in place: {exc}.")
+        echo_fn("Apply these settings by hand:")
+        echo_fn(yaml.safe_dump({"pm": pm_block}, sort_keys=False))
     else:
-        echo_fn("Skipped writing policy.yaml.")
+        diff = difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=str(target_policy),
+            tofile=f"{target_policy} (new)",
+            lineterm="",
+        )
+        if new_text == old_text:
+            echo_fn(f"{target_policy} is up to date.")
+        else:
+            echo_fn("\nPlanned policy.yaml changes:")
+            echo_fn("\n".join(diff))
+            if dry_run:
+                echo_fn("Dry run enabled: policy.yaml was not modified.")
+            elif confirm_fn(f"Write updated configuration to {target_policy}?", default=True):
+                target_policy.parent.mkdir(parents=True, exist_ok=True)
+                write_atomically(target_policy, new_text)
+                wrote_policy = True
+                echo_fn(f"Saved {target_policy}.")
+            else:
+                echo_fn("Skipped writing policy.yaml.")
 
     echo_fn("\n=== Next steps ===")
     if configure_slack and slack_env_path is not None:

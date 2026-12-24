@@ -36,7 +36,7 @@ from dopflow_pm.evidence import (
 )
 from dopflow_pm.memory import PmMemoryStore
 from dopflow_pm.notifier import PmNotifier, classify_event
-from dopflow_pm.setup_wizard import merge_policy_pm, run_setup_wizard
+from dopflow_pm.setup_wizard import run_setup_wizard
 from dopflow_pm.slack import SlackSocketClient
 
 # ------------------------------------------------------------------ AC #1: Notifier
@@ -511,8 +511,3 @@ def test_setup_wizard_guides_slack_config_preserves_policy_and_never_writes_toke
     assert saved["pm"]["slack"]["enabled"] is True
     assert saved["pm"]["slack"]["channel"] == "C0123456789"
     assert saved["pm"]["slack"]["allowed_user_ids"] == ["U0123456789"]
-
-    # merge_policy_pm deduplicates 'pm' in notifiers
-    merged_again = merge_policy_pm(saved, pm_block=saved["pm"], enable_notifier=True)
-    assert merged_again["notifiers"].count("pm") == 1
-

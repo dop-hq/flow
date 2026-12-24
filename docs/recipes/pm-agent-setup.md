@@ -41,8 +41,21 @@ Run the guided wizard to walk step by step through memory initialization, author
 dop pm setup
 ```
 
-Pass `--dry-run` to preview the planned `policy.yaml` additions without modifying any file.
+Pass `--dry-run` to preview the planned `policy.yaml` changes as a diff without modifying any file.
 The wizard creates the state directory with mode `700`, writes `slack.env` with mode `0600` (through a unique temporary file replaced atomically with `os.replace`), and never writes raw Slack tokens into `policy.yaml`.
+
+### Running the wizard again
+
+A further run changes only what you answer differently, so it serves to replace a single value such as the bot token.
+
+- The values of the `pm:` block are the defaults of the prompts, and keys the wizard does not ask for, such as `runs_dir`, `state_max_lines` or `slack.thread_window`, stay.
+- A token prompt left blank keeps the stored token; other lines of the env file named by `slack.env_file` stay too.
+- The Member ID prompt stands for the first entry of `slack.allowed_user_ids`; further entries stay.
+- Declining Slack setup keeps the `slack:` block, and a stage below `3` keeps the `dispatch:` block.
+- In `policy.yaml` the wizard edits the `pm:` block and, when you confirm it, adds `pm` to `notifiers:`; everything else stays byte for byte, comments included.
+- A `pm:` block whose values do not change keeps its text; a changed one is written anew, without the comments inside it.
+- The wizard shows the change as a diff, asks before writing, and replaces the file atomically.
+- When the layout does not allow such an edit, for example a YAML alias into the `pm:` block, the wizard leaves the file as it is and prints the block to apply by hand.
 
 ## Initialize shared memory
 

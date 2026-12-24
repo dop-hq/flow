@@ -29,6 +29,7 @@ BUILTIN_PLUGINS: dict[str, set[str]] = {
         "dopflow_pm.notifier",
         "dopflow_pm.redact",
         "dopflow_pm.runs",
+        "dopflow_pm.policy_edit",
         "dopflow_pm.setup_wizard",
         "dopflow_pm.slack",
         "dopflow_pm.spool",

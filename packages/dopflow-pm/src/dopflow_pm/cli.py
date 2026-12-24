@@ -13,6 +13,7 @@ import typer
 from dopflow_pm.config import load_pm_config
 from dopflow_pm.daemon import DaemonError, DeliveryError, PmDaemon, PmService
 from dopflow_pm.evidence import ApprovalRequiredError, UnknownProposalError
+from dopflow_pm.policy_edit import PolicyEditError
 from dopflow_pm.runs import DopStatusError
 from dopflow_pm.setup_wizard import run_setup_wizard
 
@@ -42,7 +43,10 @@ def cmd_setup(
 ) -> None:
     """Interactive step-by-step setup wizard for `dopflow-pm` and Slack Socket Mode."""
     root = (repo or Path.cwd()).resolve()
-    run_setup_wizard(repo=root, policy_path=policy, dry_run=dry_run)
+    try:
+        run_setup_wizard(repo=root, policy_path=policy, dry_run=dry_run)
+    except PolicyEditError as exc:
+        raise _fail(f"dop pm setup: cannot read the policy file: {exc}") from exc
 
 
 @app.command("init")
