@@ -87,6 +87,7 @@ def test_an_ended_run_offers_nothing(tmp_path: Path, command: str) -> None:
     assert f"dop report {outcome.run_id}" in text
 
 
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_a_failed_wave_offers_resume_and_close_but_not_its_failed_unit(tmp_path: Path) -> None:
     workflow = wave_workflow()
     workflow["modules"]["merge"]["cmd"] = "merge"
@@ -168,6 +169,7 @@ def _only_run(project: Project) -> str:
     return next(p.parent.name for p in project.runs_dir.glob("*/events.jsonl"))
 
 
+@pytest.mark.usefixtures("offline_harness_clis")
 @pytest.mark.usefixtures("_machine_policy")
 def test_go_resume_continues_a_run_the_real_cli_parked(tmp_path: Path) -> None:
     project, flag = _parking(tmp_path)

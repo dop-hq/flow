@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from dopflow.lane_env import lane_environment
-from dopflow.processes import read_into, read_until_exit
+from dopflow.processes import read_into, read_until_exit, start_group
 
 LineCallback = Callable[[str], None]
 
@@ -69,16 +69,19 @@ async def default_process_spawner(
     """Spawn `argv` with the lane environment and stream its stdout line by line.
 
     The process runs in a process group of its own, which ends with the call: when the process
-    exits, when reading its output raises (an exception of `on_line` included) and on cancel."""
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
-        env=lane_environment(env, withhold_credentials=withhold_credentials),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        limit=64 * 1024 * 1024,
-        start_new_session=True,
+    exits, when reading its output raises (an exception of `on_line` included) and on cancel, also
+    a cancel that arrives while the process starts."""
+    proc = await start_group(
+        asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=lane_environment(env, withhold_credentials=withhold_credentials),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=64 * 1024 * 1024,
+            start_new_session=True,
+        )
     )
     lines: list[str] = []
 

@@ -286,6 +286,7 @@ def test_a_run_started_on_a_detached_head_parks_once_a_branch_is_checked_out(tmp
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_switching_the_branch_during_a_wave_parks_the_wave_landing(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     start = _git(repo, "rev-parse", "main")
@@ -312,6 +313,7 @@ def test_switching_the_branch_during_a_wave_parks_the_wave_landing(tmp_path: Pat
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_the_integration_branch_is_cut_from_the_base_of_the_wave_start(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
 
@@ -346,6 +348,7 @@ def test_a_land_flow_writes_the_checkout_that_has_the_target_branch(tmp_path: Pa
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_a_wave_parks_when_the_operator_checks_out_its_integration_branch(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
 
@@ -396,6 +399,7 @@ def _deleting_main(repo: Path) -> Handler:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_a_wave_parks_when_its_base_is_gone_and_the_integration_branch_is_still_to_be_cut(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     start = _git(repo, "rev-parse", "main")
@@ -419,6 +423,7 @@ def test_a_wave_parks_when_its_base_is_gone_and_the_integration_branch_is_still_
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_a_wave_lands_on_an_existing_integration_branch_when_its_base_is_gone(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _git(repo, "branch", "integration")

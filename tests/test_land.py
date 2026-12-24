@@ -4,6 +4,7 @@ gate and review run again, and the base checkout fast-forwards onto the lane bra
 import asyncio
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
+from waits import queued, until
 
 from dopflow.cli import app
 from dopflow.engine import ExecResult, StepEngine, build_plan, default_exec_runner
@@ -586,7 +588,11 @@ def test_a_locked_step_never_runs_in_two_lanes_at_once(
         if cmd.startswith("merge"):
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
-            await asyncio.sleep(0.05)
+            # every lane stands at the lock before one leaves it, so a lock that admits more shows
+            await until(
+                lambda: state["active"] + len(state["merged"]) + sum(map(queued, engine._locks.values())) >= 3,
+                "all three lanes at the merge",
+            )
             state["active"] -= 1
             state["merged"].append(env["DOP_LANE"])
         return ExecResult(0)
@@ -631,6 +637,17 @@ async def _lane_edits_readme_and_adds_new(req: SessionRequest) -> str:
     return "done"
 
 
+def _watched_sleep(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """A `sleep` command that leaves a file behind, and the `PATH` that finds it: a command that
+    waits in a loop shows the file once it found what it waits for still missing."""
+    sleeping, bin_dir = tmp_path / "sleeping", tmp_path / "sleep-bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "sleep"
+    stub.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(sleeping))}\nexec /bin/sleep 0.1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return sleeping, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+
 @pytest.mark.parametrize(
     "clean",
     [
@@ -645,16 +662,17 @@ def test_base_clean_waits_for_an_uncommitted_edit_to_a_lane_file_then_merges(
     tasks = _tasks(tmp_path / "tasks.yaml", "T-1")
     (repo / "README").write_text("operator's edit\n", encoding="utf-8")  # uncommitted, in the base checkout
     waited: dict[str, Any] = {}
+    sleeping, stubs = _watched_sleep(tmp_path)
 
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         if "base-clean" in cmd:
             async def clean_later() -> None:
-                await asyncio.sleep(0.5)
+                await until(sleeping.exists, "base-clean to wait for the base")
                 waited["dirty"] = _git(repo, "status", "--porcelain")
                 clean(repo)
 
             later = asyncio.create_task(clean_later())
-            result = await default_exec_runner(cmd, cwd, env)
+            result = await default_exec_runner(cmd, cwd, {**env, **stubs})
             await later
             return result
         return await default_exec_runner(cmd, cwd, env)
@@ -692,17 +710,18 @@ def test_base_clean_passes_once_the_edit_is_committed_and_the_moved_base_goes_ba
     # the operator's edit matches the lane's, so the rebase onto the commit has no conflict
     (repo / "README").write_text("lane\n", encoding="utf-8")
     cleaned = {"done": False}
+    sleeping, stubs = _watched_sleep(tmp_path)
 
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         if "base-clean" in cmd and not cleaned["done"]:
             cleaned["done"] = True
 
             async def commit_later() -> None:
-                await asyncio.sleep(0.5)
+                await until(sleeping.exists, "base-clean to wait for the base")
                 _git(repo, "commit", "-q", "-am", "operator")
 
             later = asyncio.create_task(commit_later())
-            result = await default_exec_runner(cmd, cwd, env)
+            result = await default_exec_runner(cmd, cwd, {**env, **stubs})
             await later
             return result
         return await default_exec_runner(cmd, cwd, env)

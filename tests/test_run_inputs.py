@@ -374,6 +374,7 @@ def _wave_workflow_doc(cmd: str = "true") -> dict[str, Any]:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_run_journals_the_parsed_policy_and_warns_when_the_file_changed(tmp_path: Path) -> None:
     wf_file = tmp_path / "workflow.yaml"
     wf_file.write_text(yaml.safe_dump(_wave_workflow_doc()), encoding="utf-8")
@@ -411,6 +412,7 @@ def test_wave_run_journals_the_parsed_policy_and_warns_when_the_file_changed(tmp
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_run_journals_the_parsed_workflow_and_warns_when_the_file_changed(tmp_path: Path) -> None:
     wf_file = tmp_path / "workflow.yaml"
     wf_file.write_text(yaml.safe_dump(_wave_workflow_doc("true")), encoding="utf-8")

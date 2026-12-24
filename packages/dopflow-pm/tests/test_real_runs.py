@@ -8,6 +8,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from pm_runs import (
     PARK_REASON,
     Harness,
@@ -77,6 +78,7 @@ def test_evidence_of_an_exhausted_review_loop_holds_its_findings(tmp_path: Path)
     assert "[high] src/a.py:12 off by one" in text
 
 
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_a_parked_task_briefing_carries_the_park_reason(tmp_path: Path) -> None:
     project = make_project(tmp_path, wave_workflow(), "T-1")
     notifier = _spooling_notifier(tmp_path)

@@ -22,6 +22,7 @@ from test_wave import (
     _wave,
 )
 from typer.testing import CliRunner
+from waits import cancel_when, journaled
 
 from dopflow.cli import app
 from dopflow.engine import ExecResult, StepEngine, WaveRefused, interrupted_waves
@@ -74,14 +75,17 @@ def _wave_data() -> dict[str, Any]:
     return data
 
 
-def _interrupt(engine: StepEngine) -> str:
-    """Run the wave until its hanging unit run holds it, then cancel it, as a signal does."""
+def _interrupt(engine: StepEngine, *, hung: str, ended: tuple[str, ...] = ()) -> str:
+    """Run the wave until the session of task `hung` holds it and the units in `ended` ended, then
+    cancel it, as a signal does."""
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
+    def reached() -> bool:
+        runs = engine.runs_dir
+        return journaled(runs, SessionBoundEvent, session_id=f"s-{hung}") and all(
+            journaled(runs, UnitRunEndedEvent, unit=unit) for unit in ended
+        )
 
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    asyncio.run(cancel_when(engine.run_wave(), reached, f"the hanging session of {hung} and {ended} ended"))
     (journal,) = interrupted_waves(engine.runs_dir)
     return journal.run_id
 
@@ -96,8 +100,8 @@ def _board(tmp_path: Path) -> FakeTaskProvider:
 def _interrupted_wave(tmp_path: Path) -> tuple[FakeTaskProvider, str]:
     tasks = _board(tmp_path)
     wf = WorkflowSpec.model_validate(_wave_data())
-    run_id = _interrupt(_engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), Execs()))
-    return tasks, run_id
+    engine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), Execs())
+    return tasks, _interrupt(engine, hung="T-2", ended=("T-1",))
 
 
 def test_a_wave_interrupted_inside_a_pool_continues_ended_units_skipped_interrupted_ones_with_their_sessions(
@@ -181,6 +185,7 @@ def test_an_ended_unit_run_missing_from_the_wave_journal_is_read_from_its_own_jo
     assert tasks.get_task("T-1").status == "done"
 
 
+@pytest.mark.order_free
 def test_a_pool_that_had_not_started_reads_the_board_again_when_the_wave_resumes(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "TASK-1"})
     data = _fix_data()
@@ -199,7 +204,10 @@ def test_a_pool_that_had_not_started_reads_the_board_again_when_the_wave_resumes
 
     first = Gate(tasks, ["TASK-2"], create=[{"title": "fix", "status": "todo"}])
     first.hang = True
-    _interrupt(_engine(wf, tmp_path, tasks, FakeHarness(), first))
+    engine = _engine(wf, tmp_path, tasks, FakeHarness(), first)
+    hangs_in_gate = lambda: any(c.startswith("gate") for c in first.cmds())
+    asyncio.run(cancel_when(engine.run_wave(), hangs_in_gate, "the hanging gate"))
+    assert journaled(engine.runs_dir, NodeStartedEvent, node_id="build/gate")
     assert first.cmds()[-1].startswith("gate")
     tasks.set_status("TASK-2", "ready")  # while the wave was interrupted: the board decides at pool start
 
@@ -282,6 +290,7 @@ def test_dop_resume_continues_the_interrupted_wave_and_dop_run_does_too(tmp_path
     assert outcome.run_id == run_id and outcome.ok
 
 
+@pytest.mark.order_free
 def test_dop_resume_with_no_wave_to_continue_starts_nothing(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     execs = Execs()
@@ -300,6 +309,7 @@ def test_only_does_not_start_a_wave_while_one_waits_to_be_continued(tmp_path: Pa
         _wave(engine, only="T-1")
 
 
+@pytest.mark.order_free
 def test_the_cli_resumes_a_wave_and_closes_a_failed_one(tmp_path: Path) -> None:
     wave_file = tmp_path / "wave.yaml"
     wave_file.write_text(yaml.safe_dump(_wave_data()), encoding="utf-8")
@@ -320,6 +330,7 @@ def test_the_cli_resumes_a_wave_and_closes_a_failed_one(tmp_path: Path) -> None:
     assert os.path.exists(failed.events_path)
 
 
+@pytest.mark.order_free
 def test_a_failed_wave_run_of_another_workflow_blocks_dop_run_and_dop_resume_and_names_dop_close(
     tmp_path: Path,
 ) -> None:
@@ -406,6 +417,7 @@ def _attempts_of(tmp_path: Path, run_id: str, step: str) -> list[Any]:
     return [a for a in read.attempts if a.step_id == step]
 
 
+@pytest.mark.order_free
 def test_a_resumed_failed_wave_step_runs_as_the_next_attempt_and_continues_its_session(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     harness = WrapHarness("fail", "fail", "ok")
@@ -431,17 +443,18 @@ def test_a_resumed_failed_wave_step_runs_as_the_next_attempt_and_continues_its_s
         assert log is not None and a.ref in str(log.steps)
 
 
+@pytest.mark.order_free
 def test_a_rerun_attempt_that_was_interrupted_continues_under_its_number(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     harness = WrapHarness("fail", "hang", "ok")
     first = _run_wrap(tmp_path, tasks, harness, resume=False)
 
-    async def go() -> None:
-        engine = _engine(WorkflowSpec.model_validate(_wrap_data()), tmp_path, tasks, harness, Execs())
-        await asyncio.wait_for(engine.run_wave(resume=True), timeout=1.0)
+    engine = _engine(WorkflowSpec.model_validate(_wrap_data()), tmp_path, tasks, harness, Execs())
 
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    def hangs() -> bool:
+        return len(harness.wraps) == 2 and journaled(engine.runs_dir, NodeStartedEvent, module="wrap", attempt=2)
+
+    asyncio.run(cancel_when(engine.run_wave(resume=True), hangs, "the hanging second attempt of wrap"))
     third = _run_wrap(tmp_path, tasks, harness, resume=True)
     assert third.ok, third.error
     attempts = _attempts_of(tmp_path, first.run_id, "wrap")
@@ -449,6 +462,7 @@ def test_a_rerun_attempt_that_was_interrupted_continues_under_its_number(tmp_pat
     assert harness.wraps[-1].resume_session_id == "s-wrap"
 
 
+@pytest.mark.order_free
 def test_a_rerun_attempt_does_not_repeat_the_board_writes_of_the_failed_one(tmp_path: Path) -> None:
     created: list[str] = []
 
@@ -465,6 +479,7 @@ def test_a_rerun_attempt_does_not_repeat_the_board_writes_of_the_failed_one(tmp_
     assert [t.title for t in tasks.list_tasks() if t.title == "Follow-up"] == ["Follow-up"]
 
 
+@pytest.mark.order_free
 def test_a_resume_leaves_edge_rounds_and_their_max_as_they_were(tmp_path: Path) -> None:
     data = _wave_data()
     data["modules"]["repair"] = {"type": "exec", "cmd": "repair {{wave.id}}"}
@@ -488,6 +503,7 @@ def test_a_resume_leaves_edge_rounds_and_their_max_as_they_were(tmp_path: Path) 
     assert [a.attempt for a in _attempts_of(tmp_path, first.run_id, "finish")] == [1, 2, 3, 4]
 
 
+@pytest.mark.order_free
 def test_a_rerun_review_compares_its_findings_with_the_round_before_the_failed_attempt(tmp_path: Path) -> None:
     data = _wave_data()
     data["modules"]["wrap"] = {
@@ -540,6 +556,7 @@ def _failed_wrap() -> list[Any]:
     ]
 
 
+@pytest.mark.order_free
 def test_the_rerun_of_a_failed_step_holds_its_session_and_created_tasks_before_it_starts() -> None:
     # the resume stopped before the node started, and the run is resumed once more
     log = build_replay_log([*_failed_wrap(), RunStartedEvent(**_WAVE_START, resumed=True)])
@@ -551,6 +568,7 @@ def test_the_rerun_of_a_failed_step_holds_its_session_and_created_tasks_before_i
     assert log.rerun_attempts("build/wrap", 1) == []
 
 
+@pytest.mark.order_free
 def test_a_journal_that_reruns_a_failed_step_under_its_number_replays_it_as_one_execution() -> None:
     log = build_replay_log([*_failed_wrap(), NodeStartedEvent(**_WRAP_NODE, attempt=1)])
     (rec,) = log.executions["build/wrap"]

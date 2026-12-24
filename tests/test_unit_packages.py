@@ -2,14 +2,13 @@
 a pool's `split:` module delivers `unit.packages`, the engine checks it before the first pass, and a
 unit run journals it and keeps it on resume."""
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_wave import Execs, FakeHarness, _data, _engine, _events, _tasks, _unit_runs, _wave
-from test_wave_resume import HangingHarness
+from test_wave_resume import HangingHarness, _interrupt
 
 from dopflow.engine import ExecResult, StepEngine, interrupted_waves
 from dopflow.journal import (
@@ -25,7 +24,7 @@ from dopflow.protocols import Task
 from dopflow.schema import WorkflowSpec
 from dopflow.unit_plan import PlanRefused, UnitPlan, check_plan, default_plan, parse_plan
 
-pytestmark = pytest.mark.usefixtures("pool_order")
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
 
 
 class PlanExecs(Execs):
@@ -397,11 +396,7 @@ def test_a_resumed_unit_run_keeps_the_split_its_journal_records(tmp_path: Path) 
     execs = PlanExecs(_plan(["T-1", "T-2"], ["T-3"]))
     engine: StepEngine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-3"}), execs)
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
-
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    _interrupt(engine, hung="T-3")
     (journal,) = interrupted_waves(engine.runs_dir)
     assert execs.splits() == 1
     # the board changed meanwhile, and the split would now say something else
@@ -429,11 +424,7 @@ def test_a_resumed_unit_run_that_began_before_it_had_a_plan_runs_one_package_per
     wf = WorkflowSpec.model_validate(data)
     engine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), PlanExecs(None))
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
-
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    _interrupt(engine, hung="T-2")
     # the workflow gains a split while the run is interrupted: the run began, so it keeps its passes
     execs = PlanExecs(_plan(["T-1", "T-2", "T-3"]))
     harness = FakeHarness()
@@ -546,11 +537,7 @@ def test_dop_plan_names_the_packages_of_the_unit_run_it_would_continue(tmp_path:
     execs = PlanExecs(_plan(["T-1", "T-2"], ["T-3"], left_out=[]))
     engine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-3"}), execs)
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
-
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    _interrupt(engine, hung="T-3")
     plan = build_plan(wf, runs_dir=tmp_path / "runs", task=Task(id="P", title="P"))
     assert plan.packages == [["T-1", "T-2"], ["T-3"]]
 

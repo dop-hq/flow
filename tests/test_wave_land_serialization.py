@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import yaml
+from waits import BOUND_S, queued, until
 
 from dopflow.engine import ExecResult, StepEngine, default_exec_runner
 from dopflow.engine.run_state import UnitLink, WaveInfo
@@ -116,6 +117,7 @@ def test_parallel_units_serialize_land_on_same_wave_branch_without_ff_failure(tm
     land_peak = 0
     unit_land_trace: list[tuple[str, str]] = []
     in_land: set[str] = set()
+    landed: set[str] = set()
 
     async def tracked_exec(cmd: str, cwd: Path, env: dict[str, str], **kwargs: Any) -> ExecResult:
         nonlocal build_active, build_peak, land_active, land_peak
@@ -125,7 +127,7 @@ def test_parallel_units_serialize_land_on_same_wave_branch_without_ff_failure(tm
             build_active += 1
             build_peak = max(build_peak, build_active)
             try:
-                await asyncio.sleep(0.08)
+                await until(lambda: build_peak >= 2, "both units building")
                 return await default_exec_runner(cmd, cwd, env, **kwargs)
             finally:
                 build_active -= 1
@@ -137,8 +139,12 @@ def test_parallel_units_serialize_land_on_same_wave_branch_without_ff_failure(tm
             return await default_exec_runner(cmd, cwd, env, **kwargs)
         if is_unit and cmd == "true":
             unit_land_trace.append((task_id, "gate"))
-            # Hold inside gate so concurrent land flows would rebase onto the same wave head and race on merge.
-            await asyncio.sleep(0.15)
+            # Hold inside gate until the other unit stands at the land lock: without the lock both
+            # would rebase onto the same wave head and race on merge.
+            await until(
+                lambda: len(landed | in_land) + sum(map(queued, engine._land_locks.values())) >= 2,
+                "the other unit at the land flow",
+            )
             return await default_exec_runner(cmd, cwd, env, **kwargs)
         if is_unit and "merge -q --ff-only" in cmd:
             unit_land_trace.append((task_id, "merge"))
@@ -146,6 +152,7 @@ def test_parallel_units_serialize_land_on_same_wave_branch_without_ff_failure(tm
                 return await default_exec_runner(cmd, cwd, env, **kwargs)
             finally:
                 in_land.discard(task_id)
+                landed.add(task_id)
         return await default_exec_runner(cmd, cwd, env, **kwargs)
 
     tasks = _tasks(tmp_path / "tasks.yaml", "T-1", "T-2")
@@ -183,7 +190,7 @@ def test_other_unit_builds_in_parallel_while_first_unit_lands(tmp_path: Path) ->
         nonlocal land_active, land_peak
         task_id = env.get("DOP_TASK_ID", "")
         if cmd == "impl T-2":
-            await asyncio.wait_for(t1_in_land.wait(), timeout=2.0)
+            await asyncio.wait_for(t1_in_land.wait(), timeout=BOUND_S)
             t2_built.set()
             return ExecResult(0)
         if cmd == "rebase" and task_id in {"T-1", "T-2"}:
@@ -192,7 +199,7 @@ def test_other_unit_builds_in_parallel_while_first_unit_lands(tmp_path: Path) ->
             return ExecResult(0)
         if cmd == "gate" and task_id == "T-1":
             t1_in_land.set()
-            await asyncio.wait_for(t2_built.wait(), timeout=2.0)
+            await asyncio.wait_for(t2_built.wait(), timeout=BOUND_S)
             return ExecResult(0)
         if cmd == "merge" and task_id in {"T-1", "T-2"}:
             land_active -= 1
@@ -224,13 +231,13 @@ def test_land_lock_released_on_failure(tmp_path: Path) -> None:
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str], **_: Any) -> ExecResult:
         task_id = env.get("DOP_TASK_ID", "")
         if cmd == "impl T-2":
-            await asyncio.wait_for(t1_in_land.wait(), timeout=2.0)
+            await asyncio.wait_for(t1_in_land.wait(), timeout=BOUND_S)
             t2_ready_to_land.set()
             return ExecResult(0)
         if cmd == "gate" and task_id == "T-1":
             t1_in_land.set()
-            await asyncio.wait_for(t2_ready_to_land.wait(), timeout=2.0)
-            await asyncio.sleep(0.05)  # let T-2 queue on the land lock
+            await asyncio.wait_for(t2_ready_to_land.wait(), timeout=BOUND_S)
+            await until(lambda: any(map(queued, engine._land_locks.values())), "T-2 at the land lock")
             return ExecResult(1, stderr="gate failed")
         return ExecResult(0)
 
@@ -243,7 +250,7 @@ def test_land_lock_released_on_failure(tmp_path: Path) -> None:
         exec_runner=exec_runner,
         installed_harnesses=["claude"],
     )
-    outcome = asyncio.run(asyncio.wait_for(engine.run_wave(), timeout=5.0))
+    outcome = asyncio.run(asyncio.wait_for(engine.run_wave(), timeout=BOUND_S))
     assert outcome.ok and outcome.landed, outcome.error
     by_unit = {u.unit_id: u for u in outcome.units}
     assert by_unit["T-1"].status == "failed" and not by_unit["T-1"].landed
@@ -286,13 +293,13 @@ def test_land_lock_released_on_park(tmp_path: Path, park_mode: str) -> None:
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str], **_: Any) -> ExecResult:
         task_id = env.get("DOP_TASK_ID", "")
         if cmd == "impl T-2":
-            await asyncio.wait_for(t1_in_land.wait(), timeout=2.0)
+            await asyncio.wait_for(t1_in_land.wait(), timeout=BOUND_S)
             t2_ready_to_land.set()
             return ExecResult(0)
         if cmd == "gate" and task_id == "T-1":
             t1_in_land.set()
-            await asyncio.wait_for(t2_ready_to_land.wait(), timeout=2.0)
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(t2_ready_to_land.wait(), timeout=BOUND_S)
+            await until(lambda: any(map(queued, engine._land_locks.values())), "T-2 at the land lock")
             return ExecResult(75 if park_mode == "park_on_exit" else 1, stderr="base dirty")
         if cmd == "repair" and task_id == "T-1":
             return ExecResult(1, stderr="cannot repair")
@@ -307,13 +314,14 @@ def test_land_lock_released_on_park(tmp_path: Path, park_mode: str) -> None:
         exec_runner=exec_runner,
         installed_harnesses=["claude"],
     )
-    outcome = asyncio.run(asyncio.wait_for(engine.run_wave(), timeout=5.0))
+    outcome = asyncio.run(asyncio.wait_for(engine.run_wave(), timeout=BOUND_S))
     assert outcome.parked
     by_unit = {u.unit_id: u for u in outcome.units}
     assert by_unit["T-1"].status == "interrupted" and not by_unit["T-1"].landed
     assert by_unit["T-2"].status == "ok" and by_unit["T-2"].landed
 
 
+@pytest.mark.order_free
 def test_land_lock_released_on_cancellation(tmp_path: Path) -> None:
     """Cancelling a unit run while it executes `scheduler.land` releases the land lock for waiting units."""
     wf = _wave_workflow(concurrency=2)
@@ -323,7 +331,7 @@ def test_land_lock_released_on_cancellation(tmp_path: Path) -> None:
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str], **_: Any) -> ExecResult:
         task_id = env.get("DOP_TASK_ID", "")
         if cmd == "impl T-2":
-            await asyncio.wait_for(t1_in_land.wait(), timeout=2.0)
+            await asyncio.wait_for(t1_in_land.wait(), timeout=BOUND_S)
             t2_built.set()
             return ExecResult(0)
         if cmd == "gate" and task_id == "T-1":
@@ -349,17 +357,18 @@ def test_land_lock_released_on_cancellation(tmp_path: Path) -> None:
     async def drive() -> Any:
         task1 = asyncio.create_task(engine.run(only_task="T-1", unit=link1))
         task2 = asyncio.create_task(engine.run(only_task="T-2", unit=link2))
-        await asyncio.wait_for(t2_built.wait(), timeout=2.0)
-        await asyncio.sleep(0.05)  # let T-2 queue on the land lock
+        await asyncio.wait_for(t2_built.wait(), timeout=BOUND_S)
+        await until(lambda: any(map(queued, engine._land_locks.values())), "T-2 at the land lock")
         task1.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task1
-        return await asyncio.wait_for(task2, timeout=2.0)
+        return await asyncio.wait_for(task2, timeout=BOUND_S)
 
     outcome2 = asyncio.run(drive())
     assert outcome2.ok and outcome2.landed
 
 
+@pytest.mark.order_free
 def test_units_targeting_different_branches_land_in_parallel(tmp_path: Path) -> None:
     """The land lock is scoped per target branch, so units landing onto distinct branches do not block each other."""
     wf = _wave_workflow(concurrency=2)
@@ -370,10 +379,10 @@ def test_units_targeting_different_branches_land_in_parallel(tmp_path: Path) -> 
         task_id = env.get("DOP_TASK_ID", "")
         if cmd == "gate" and task_id == "T-1":
             t1_in_gate.set()
-            await asyncio.wait_for(t2_in_gate.wait(), timeout=2.0)
+            await asyncio.wait_for(t2_in_gate.wait(), timeout=BOUND_S)
         elif cmd == "gate" and task_id == "T-2":
             t2_in_gate.set()
-            await asyncio.wait_for(t1_in_gate.wait(), timeout=2.0)
+            await asyncio.wait_for(t1_in_gate.wait(), timeout=BOUND_S)
         return ExecResult(0)
 
     tasks = _tasks(tmp_path / "tasks.yaml", "T-1", "T-2")

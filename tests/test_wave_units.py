@@ -210,6 +210,7 @@ def test_a_later_wave_continues_a_stopped_unit_on_its_kept_lane(tmp_path: Path) 
     assert _status(tasks)["T-1"] == "done"
 
 
+@pytest.mark.order_free
 def test_an_experiment_still_picks_its_arm_per_task(tmp_path: Path) -> None:
     from dopflow.routing import PolicyRouter, assign_experiment_arm
     from dopflow.schema import PolicySpec
@@ -246,6 +247,7 @@ def test_an_experiment_still_picks_its_arm_per_task(tmp_path: Path) -> None:
     assert sorted(steps) == sorted([f"commit {on_a}", f"commit-b {on_b}"])
 
 
+@pytest.mark.order_free
 def test_the_scheduler_mode_keeps_refusing_units_of_several_tasks(tmp_path: Path) -> None:
     from dopflow.scheduler import Scheduler, SchedulerRefused
 
@@ -257,6 +259,7 @@ def test_the_scheduler_mode_keeps_refusing_units_of_several_tasks(tmp_path: Path
         asyncio.run(Scheduler(engine, tasks=tasks).run())
 
 
+@pytest.mark.order_free
 def test_land_per_belongs_to_a_pool_step() -> None:
     data = _unit_data(land_per="task")
     assert WorkflowSpec.model_validate(data).flows["build"][0].land_per == "task"
@@ -285,6 +288,7 @@ def test_units_by_label_group_the_tasks_of_a_label(tmp_path: Path) -> None:
     assert {p for c, p in execs.calls if c.startswith("commit T-1")} == {_lane(tmp_path, "unit:a")}
 
 
+@pytest.mark.order_free
 def test_a_wave_refuses_nothing_for_units_by_parent(tmp_path: Path) -> None:
     engine = _engine(WorkflowSpec.model_validate(_unit_data()), tmp_path, _board(tmp_path), FakeHarness(), Execs())
     engine.refuse_wave()  # raises WaveRefused for what a wave cannot run; units of several tasks it can
@@ -297,7 +301,8 @@ def test_an_interrupted_unit_run_continues_at_its_task_and_replays_the_passes_th
 
     tasks = _board(tmp_path)
     wf = WorkflowSpec.model_validate(_unit_data())
-    _interrupt(_engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), Execs()))
+    engine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), Execs())
+    _interrupt(engine, hung="T-2", ended=("S-1",))
     assert _status(tasks)["T-1"] == "in_review" and _status(tasks)["T-2"] == "in_progress"
 
     harness, execs = FakeHarness(), Execs()
@@ -318,6 +323,7 @@ def test_an_interrupted_unit_run_continues_at_its_task_and_replays_the_passes_th
     ]
 
 
+@pytest.mark.order_free
 def test_unit_id_is_the_task_id_for_a_unit_of_one_task_and_warns_about_nothing(tmp_path: Path) -> None:
     from dopflow.engine.context import _task_context
     from dopflow.protocols import Task
@@ -328,6 +334,7 @@ def test_unit_id_is_the_task_id_for_a_unit_of_one_task_and_warns_about_nothing(t
     assert ctx["unit"]["id"] == "P" and ctx["unit"]["tasks"] == ["T-1", "T-2"] and ctx["task"]["id"] == "T-1"
 
 
+@pytest.mark.order_free
 def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_path: Path) -> None:
     from dopflow.journal import EventJournal, kept_lane_tasks
     from dopflow.journal import RunStartedEvent as Started

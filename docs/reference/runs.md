@@ -299,7 +299,7 @@ dopflow sends it SIGTERM, then SIGKILL, when:
 
 - the runner or command exits and leaves processes running, such as a server started with `&`, whether or not they redirect their output;
 - reading a session's output raises, such as on a full disk or a line over 64 MiB, and the node ends with that error;
-- dopflow cancels the node.
+- dopflow cancels the node; a cancel that arrives while the process starts takes effect once it has started, and ends the group too.
 
 The node keeps the exit code of the runner or command and the output written until then.
 A process that moved into a session of its own (`setsid`) is outside the group and runs on; dopflow stops reading its output after 1 s.

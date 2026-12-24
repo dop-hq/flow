@@ -244,6 +244,7 @@ def test_dopflow_yaml_entry_flow_holds_a_pool_over_wave_units_and_validates() ->
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_dopflow_yaml_lands_a_wave_on_its_integration_branch_and_opens_its_pull_request(
     tmp_path: Path, wave_stub: _WaveStub
 ) -> None:
@@ -339,6 +340,7 @@ def test_dopflow_yaml_lands_a_wave_on_its_integration_branch_and_opens_its_pull_
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_dopflow_yaml_only_flag_runs_a_single_task_wave(
     tmp_path: Path, wave_stub: _WaveStub
 ) -> None:
@@ -415,6 +417,7 @@ elif args[:2] == ["pr", "create"]:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_dopflow_yaml_lands_a_pull_request_task_and_closes_the_pull_request_after_opening_the_waves(
     tmp_path: Path, wave_stub: _WaveStub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -500,6 +503,7 @@ def test_reword_last_commit_guard_fails_when_head_equals_merge_base(tmp_path: Pa
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_dopflow_yaml_parks_on_an_empty_base_repair_and_resume_lands_the_wave(
     tmp_path: Path, wave_stub: _WaveStub
 ) -> None:
@@ -563,6 +567,7 @@ def test_dopflow_yaml_parks_on_an_empty_base_repair_and_resume_lands_the_wave(
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_conflicting_wave_lane_rebase_preserves_unit_commit_messages_and_trailers(
     tmp_path: Path, wave_stub: _WaveStub
 ) -> None:
@@ -627,6 +632,7 @@ def test_conflicting_wave_lane_rebase_preserves_unit_commit_messages_and_trailer
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_lane_resolve_review_finding_requires_committed_fix_and_lands(
     tmp_path: Path, wave_stub: _WaveStub
 ) -> None:

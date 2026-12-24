@@ -1,5 +1,7 @@
-"""The CI workflow gates every push and pull request on the lowest and newest Python."""
+"""The CI workflow gates every push and pull request on every Python from the lowest to the newest, and
+runs the suite in parallel."""
 
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -45,7 +47,14 @@ def test_matrix_spans_lowest_and_newest_python() -> None:
     assert str(versions[0]) == str(requires)
     # The newest Python the lock has wheels for (cp314 for cel-expr-python); bump with the lock.
     assert str(versions[-1]) == "3.14"
-    assert len(versions) >= 2
+    lowest, newest = (int(str(v).removeprefix("3.")) for v in (versions[0], versions[-1]))
+    assert [str(v) for v in versions] == [f"3.{minor}" for minor in range(lowest, newest + 1)]
+
+
+def test_the_suite_runs_in_parallel_on_a_fixed_number_of_workers() -> None:
+    options = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
+    assert options["addopts"] == ["-n", "4"]  # not one per core: lanes share a machine
+    assert "uv run pytest -q\n" in _runs() + "\n"  # no option of CI's own overrides it
 
 
 def test_ci_syncs_from_the_lock() -> None:

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import test_wave as wave_tests
 import yaml
+from test_wave_resume import _interrupt
 from typer.testing import CliRunner
 
 from dopflow import __version__
@@ -498,6 +499,7 @@ def test_second_resume_after_acceptance_goes_on_unless_config_changes_again(tmp_
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_resume_stops_on_change_and_continues_when_accepted(tmp_path: Path) -> None:
     tasks = wave_tests._tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     data = wave_tests._data(resume={"on_change": "stop"})
@@ -792,8 +794,7 @@ def test_wave_resume_stops_before_first_node_when_interrupted_unit_prompt_change
         eng.accept_changes = accept
         return eng
 
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(asyncio.wait_for(make_engine(HangingT2(), wave_tests.Execs()).run_wave(), timeout=1.0))
+    _interrupt(make_engine(HangingT2(), wave_tests.Execs()), hung="T-2", ended=("T-1",))
 
     from dopflow.engine import interrupted_waves
     from dopflow.journal import UnitRunEndedEvent, UnitRunStartedEvent

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from test_engine_and_cli import FakeHarness
 from test_limit_retry import Clock
+from waits import journaled, until
 
 from dopflow.engine import ExecResult, StepEngine
 from dopflow.journal import (
@@ -413,8 +414,8 @@ def test_park_switch_waits_for_the_blocked_account_and_holds_one_of_its_slots(tm
 
     async def scenario() -> Any:
         run = asyncio.ensure_future(engine.run(only_task="TASK-1"))
-        for _ in range(20):
-            await asyncio.sleep(0)
+        queued = "parked on acct-a: max_concurrent reached"
+        await until(lambda: journaled(engine.runs_dir, NodeWaitingEvent, reason=queued), "the node to queue")
         # past the reset, the node queues for the slot the other lane holds
         assert requests == [] and not run.done()
         router.release("acct-a")  # the other lane ends

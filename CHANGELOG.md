@@ -37,6 +37,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   An unexpected or malformed event line of the `claude` runner is skipped.
   An `exec` node ends with its command, also when a background process holds its output open.
   Migration: none for workflows and journals.
+- A node cancelled while its runner or command starts ends the whole process group, not the first process alone.
+  Migration: none for workflows and journals.
 - In a wave, a unit run that parks through `park_on_exit` or a spent `retry_on_exit` is set aside: the pool's other units start and land, a resume continues it after them, and the wave run parks once nothing else can run. An account limit beyond the wait still holds the pool.
   A kept unit lane brings the unit's own commits only: commits an earlier wave lane brought onto it are left out before the unit run starts (journaled `lane_commits_left_out`, the lane as it stood kept on `refs/dop/kept`), and a unit whose own work cannot be replayed without them fails, naming them.
   A wave run in which no unit landed skips its land flow (journaled `land_skipped`) and ends ok.

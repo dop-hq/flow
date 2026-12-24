@@ -53,7 +53,7 @@ def _alive(pid: int) -> bool:
     return not (stat.is_file() and stat.read_text().split(")")[-1].split()[0] == "Z")
 
 
-def _wait(cond: Any, timeout: float = 30) -> bool:
+def _wait(cond: Any, timeout: float = 60) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if cond():
@@ -63,6 +63,7 @@ def _wait(cond: Any, timeout: float = 30) -> bool:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_detached_scheduler_outlives_the_calling_shell(tmp_path: Path) -> None:
     release = tmp_path / "release"
     wf_file, tasks_file, runs_dir = _setup(tmp_path, f"while [ ! -e {release} ]; do sleep 0.1; done")
@@ -101,6 +102,7 @@ def test_detached_scheduler_outlives_the_calling_shell(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_the_detached_scheduler_loads_no_module_from_the_working_directory(tmp_path: Path) -> None:
     wf_file, tasks_file, runs_dir = _setup(tmp_path, "true")
     policy = tmp_path / "policy.yaml"
@@ -356,6 +358,7 @@ def _detach_args(wf_file: Path, tasks_file: Path, runs_dir: Path) -> list[str]:
 
 @_POSIX
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_detach_reports_a_child_that_is_refused_over_an_open_failed_wave(tmp_path: Path) -> None:
     tasks_file = tmp_path / "tasks.yaml"
     tasks_file.write_text(yaml.safe_dump({"tasks": [{"id": "T-1", "title": "T-1", "status": "ready"}]}), encoding="utf-8")

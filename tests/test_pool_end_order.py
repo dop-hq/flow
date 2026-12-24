@@ -9,15 +9,32 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pool_orders import one_unit_at_a_time
 from test_wave import Execs, FakeHarness, _data, _engine, _events, _tasks, _wave
+from waits import BOUND_S
 
 from dopflow.engine import StepEngine
 from dopflow.journal import PoolEndedEvent
 from dopflow.protocols import SessionRequest, SessionResult
 from dopflow.schema import PolicySpec, WorkflowSpec
-from dopflow.testing import FakeRunnerAdapter, pool_end_order
+from dopflow.testing import FakeRunnerAdapter, fake_adapter, pool_end_order
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _wait_for_the_units_ahead(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests assert the exact order units end in, and every unit of theirs ends by itself:
+    the kit waits for the ones ordered ahead however long a loaded machine takes."""
+    monkeypatch.setattr(fake_adapter, "_GRACE_S", BOUND_S)
+    monkeypatch.setattr(fake_adapter, "_NAMED_GRACE_S", BOUND_S)
+    init = StepEngine.__init__
+
+    def patient(self: StepEngine, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        self.wave_poll_s = BOUND_S  # the pool's wait ends with its poll interval too
+
+    monkeypatch.setattr(StepEngine, "__init__", patient)
 
 
 # ------------------------------------------------------------------ AC #1: FakeRunnerAdapter & pool_end_order
@@ -139,6 +156,48 @@ def test_pool_end_order_forces_forward_and_reverse_for_agent_and_exec_only_pools
 
     assert run_exec_only_pool("forward", tmp_path / "exec-fwd") == ["T-1", "T-2"]
     assert run_exec_only_pool("reverse", tmp_path / "exec-rev") == ["T-2", "T-1"]
+
+
+# ------------------------------------------------------------------ one order for a pool of one unit at a time
+
+
+@pytest.mark.order_free
+def test_a_test_marked_order_free_runs_once_with_units_ending_forward(pool_order: str) -> None:
+    assert pool_order == "forward"
+
+
+def test_the_order_free_guard_fails_once_a_pool_runs_two_units_at_once(tmp_path: Path) -> None:
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"})
+    wf = WorkflowSpec.model_validate(_data())  # its pool runs two units at once
+    with pytest.raises(pytest.fail.Exception, match="order_free.*T-1 and T-2 ran at once"), one_unit_at_a_time():
+        assert _wave(_engine(wf, tmp_path, tasks, FakeHarness(), Execs())).ok
+
+
+def test_the_order_free_guard_fails_on_two_adapter_sessions_at_once_outside_a_pool(tmp_path: Path) -> None:
+    both = asyncio.Barrier(2)
+
+    async def handler(req: SessionRequest, _on_event: Any) -> SessionResult:
+        await both.wait()
+        return SessionResult(ok=True, session_id="s", text="done")
+
+    adapter = FakeRunnerAdapter(handler=handler)
+
+    async def run_both() -> None:
+        requests = [
+            SessionRequest(prompt=t, cwd=tmp_path, model="fake-model", env={"DOP_TASK_ID": t}) for t in ("T-1", "T-2")
+        ]
+        await asyncio.wait_for(asyncio.gather(*map(adapter.run, requests)), BOUND_S)
+
+    with pytest.raises(pytest.fail.Exception, match="T-1 and T-2 ran at once"), one_unit_at_a_time():
+        asyncio.run(run_both())
+
+
+def test_the_order_free_guard_passes_a_pool_that_runs_one_unit_at_a_time(tmp_path: Path) -> None:
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"})
+    data = _data()
+    data["flows"]["build"][1]["concurrency"] = 1
+    with one_unit_at_a_time():
+        assert _wave(_engine(WorkflowSpec.model_validate(data), tmp_path, tasks, FakeHarness(), Execs())).ok
 
 
 def test_engine_and_schemas_gain_no_pool_end_order_setting() -> None:

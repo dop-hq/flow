@@ -35,7 +35,7 @@ from dopflow.routing import PolicyRouter
 from dopflow.schema import WorkflowSpec
 from dopflow.testing import FakeTaskProvider
 
-pytestmark = pytest.mark.usefixtures("pool_order")
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
 
 
 # ------------------------------------------------------------------ park_on_exit
@@ -108,7 +108,7 @@ def test_a_unit_parked_through_park_on_exit_is_set_aside_and_the_other_units_run
 def test_a_resume_runs_every_other_unit_before_it_tries_a_unit_set_aside(tmp_path: Path) -> None:
     tasks = _park_board(tmp_path)
     execs = Blocked("T-1")
-    _interrupt(_engine(_park_workflow(), tmp_path, tasks, HangingHarness(hang={"T-2"}), execs))
+    _interrupt(_engine(_park_workflow(), tmp_path, tasks, HangingHarness(hang={"T-2"}), execs), hung="T-2")
     assert _checks(execs) == ["T-1"]
 
     execs = Blocked("T-1")  # the cause is not repaired

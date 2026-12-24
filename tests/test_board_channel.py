@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from typer.testing import CliRunner
+from waits import BOUND_S
 
 from dopflow.cli import app
 from dopflow.engine import StepEngine
@@ -344,7 +345,7 @@ def test_two_parallel_lanes_writing_at_once_produce_no_lost_or_interleaved_write
             arrived += 1
             if arrived == 2:
                 both_ready.set()
-            await asyncio.wait_for(both_ready.wait(), timeout=5.0)
+            await asyncio.wait_for(both_ready.wait(), timeout=BOUND_S)
 
             # Spawn real subprocesses using `python -m dopflow board ...` so both OS processes
             # hammer the broker concurrently across both lanes.
@@ -590,7 +591,7 @@ def test_parallel_lanes_with_real_yaml_provider_lose_no_writes(tmp_path: Path) -
             arrived += 1
             if arrived == 2:
                 both_ready.set()
-            await asyncio.wait_for(both_ready.wait(), timeout=5.0)
+            await asyncio.wait_for(both_ready.wait(), timeout=BOUND_S)
             env = {**os.environ, "DOP_SOCKET": sock}
             procs = [
                 await asyncio.create_subprocess_exec(
@@ -840,6 +841,7 @@ def test_labels_dropped_keeps_stdout_as_id_and_warns_on_stderr(tmp_path: Path) -
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_step_can_create_tasks_and_requires_explicit_task_for_comments(tmp_path: Path) -> None:
     wf = WorkflowSpec.model_validate(
         {

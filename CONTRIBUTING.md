@@ -23,9 +23,16 @@ uv run dop validate dopflow.yaml --policy examples/policy.yaml
 
 Work test-first: add a failing test for the missing behaviour, then implement the change that makes it pass.
 
-A test reads only the repo's tracked files and never the host's config, usage or environment: a lane holds tracked files only, and the base checkout may hold the operator's untracked files and live state. List shipped files with `tracked("examples/*.yaml")` from `tests/tracked_files.py` instead of a glob or your own `git ls-files`, and rely on the autouse fixtures `_no_user_policy` and `_no_live_usage` in `tests/conftest.py`, and on `_no_user_policy` with `_no_live_claude_usage` or `_no_live_agy_usage` in each adapter's `tests/conftest.py`; extend them for new host state.
+`uv run pytest` runs the suite in parallel on four workers (`addopts` in `pyproject.toml`): a fixed number, so that several checkouts can test on one machine at once.
+Add `-n0` to run one test in one process, such as to read its output or to use a debugger.
+A test therefore holds under load and beside any other test:
 
-A test of units that run at once in a pool compares sets or sorted lists, never the order they end in: a pool collects ended unit runs as they finish, and the `pool_order` fixture in `tests/conftest.py` runs every pool test with concurrent units ending both forward and reversed.
+- It never waits a fixed time for a state. It waits for the journal event that shows the state, or for another observable fact, with an upper bound that fails: `until`, `journaled` and `cancel_when` in `tests/waits.py`. A fake that must act after something else waits the same way, and a test that needs sessions to overlap holds them until they do (`together` of the fake harnesses).
+- It reads only the repo's tracked files and never the host's config, usage or environment: a lane holds tracked files only, and the base checkout may hold the operator's untracked files and live state. List shipped files with `tracked("examples/*.yaml")` from `tests/tracked_files.py` instead of a glob or your own `git ls-files`, and rely on the autouse fixtures `_no_user_policy` in `tests/conftest.py` and `_no_live_usage` in the root `conftest.py`, and on `_no_user_policy` with `_no_live_claude_usage` or `_no_live_agy_usage` in each adapter's `tests/conftest.py`; extend them for new host state.
+- It starts no real harness CLI. The root `conftest.py` puts stubs of `claude` and `agy` ahead on `PATH` and fails the test that starts one; a test whose `dop` subprocess asks an adapter for its quota takes the `offline_harness_clis` fixture.
+
+A test of units that run at once in a pool compares sets or sorted lists, never the order they end in: a pool collects ended unit runs as they finish, and the `pool_order` fixture in `tests/conftest.py` runs such a test with concurrent units ending both forward and reversed.
+A pool test whose pool never runs two units at once cannot differ between the two, so it is marked `@pytest.mark.order_free` and runs once; it fails when two units do run at once.
 
 Run the test suite, the linter, the type checker and the strict docs build before opening a pull request; the lane gate in `dopflow.yaml` runs the same checks:
 
