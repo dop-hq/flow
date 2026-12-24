@@ -5,6 +5,8 @@ from __future__ import annotations
 from importlib.metadata import entry_points
 from pathlib import Path
 
+import pytest
+
 from dopflow.plugins import build_task_provider
 from dopflow.schema import WorkflowSpec
 from dopflow_yaml.provider import YamlTaskProvider
@@ -43,3 +45,21 @@ def test_yaml_provider_without_tasks_yaml_is_none(tmp_path: Path) -> None:
         _wf(), workflow_path=tmp_path / "workflow.yaml", tasks_path=None, repo=tmp_path
     )
     assert provider is None
+
+
+def test_yaml_provider_refuses_an_explicit_tasks_path_that_does_not_exist(tmp_path: Path) -> None:
+    (tmp_path / "tasks.yaml").write_text("tasks: []\n", encoding="utf-8")
+    missing = tmp_path / "other.yaml"
+    with pytest.raises(FileNotFoundError, match="other.yaml"):
+        build_task_provider(_wf(), workflow_path=tmp_path / "workflow.yaml", tasks_path=missing, repo=tmp_path)
+    assert not missing.exists()
+
+
+def test_yaml_provider_takes_an_explicit_tasks_path_over_the_one_beside_the_workflow(tmp_path: Path) -> None:
+    (tmp_path / "tasks.yaml").write_text("tasks: []\n", encoding="utf-8")
+    other = tmp_path / "other.yaml"
+    other.write_text("tasks: []\n", encoding="utf-8")
+    provider = build_task_provider(
+        _wf(), workflow_path=tmp_path / "workflow.yaml", tasks_path=other, repo=tmp_path
+    )
+    assert isinstance(provider, YamlTaskProvider) and provider.path == other

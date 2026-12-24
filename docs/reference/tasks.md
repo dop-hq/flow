@@ -10,10 +10,15 @@ Rules in `dopflow.rules` decide a task's canonical status, its intake and its un
 `tasks.provider` names the task provider: `yaml` (the default, installed with `dopflow` via `dopflow-yaml`) or `backlog-md` (installed through `dopflow[backlog-md]` or `dopflow[all]`).
 A workflow whose task provider is not installed stops `dop run` before its first node and names the extra to install.
 `dop plan` and `dop run` take `--tasks <path>` to name the tasks file or board, over the settings below.
-`yaml` reads a `tasks.yaml` next to the workflow file, else in the repo root.
+`yaml` reads the file `--tasks` names, else a `tasks.yaml` next to the workflow file, else in the repo root.
+A `--tasks` path that does not exist stops the command, as it does with `backlog-md`.
 A yaml task lists its acceptance criteria under `criteria:` and its definition-of-done items under `dod:`, each entry a string (numbered by position) or a mapping `{number, text, checked, verifier}`; a missing `number` or `verifier` is filled in as for a string.
 A task without `dod:` reads `meta.definition_of_done` as its definition of done.
-Saving the file writes each item as a mapping.
+A write to a yaml board changes the fields it sets and keeps every other key and value, unknown ones and non-ASCII text included.
+It writes the whole document anew, so comments, blank lines and the file's own quoting, indentation and anchor names are lost: keep what has to last in a key, not in a comment.
+A symlinked `tasks.yaml` stays a link, and the write goes to its target, which keeps its permissions.
+Each write reads, changes and replaces the file under a `flock` on the file's directory, through a temporary file of its own, so `dop` processes writing at once lose no change.
+The lock holds between `dopflow` processes only: an editor that saves during a run can still overwrite a write, or be overwritten.
 `backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file.
 Its task files and IDs carry the board's `task_prefix` (default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
 The prefix comes from `backlog.config.yml` in the Backlog.md root, else from `config.yml` in the board folder; a config that cannot be read is an error.
