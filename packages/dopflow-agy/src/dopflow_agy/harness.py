@@ -1,9 +1,9 @@
 """Antigravity CLI (`agy -p … --output-format stream-json`) harness adapter.
 
-Two verified `agy` quirks are handled here:
-
 A failed session counts as an account limit only when agy's own report says so (`LIMIT_TEXT` in
 the result's `error` or on stderr); the model's answer is no such signal.
+
+Two verified `agy` quirks are handled here:
 
 a) For longer commands `agy` prefixes `Duration: …` before `Command exited with code N.\\n\\nCommand
    output:\\n…`; `parse_agy_command_output` reads exit code and body with and without that line.
