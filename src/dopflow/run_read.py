@@ -32,6 +32,7 @@ from dopflow.journal import (
     RunStartedEvent,
     WhenEvaluatedEvent,
     attempt_ref,
+    board_task,
     node_key,
     runner_label,
     waiting_reason,
@@ -128,12 +129,13 @@ class AttemptRead(BaseModel):
 
 class RunRead(BaseModel):
     """A run as its journal tells it: its status (as `dop status` reconstructs it), its tasks (the
-    unit's tasks in pass order, or the one task), the wave run that started it (`wave_run`, None
+    unit's tasks in pass order, or the one task; none for a wave run), the wave run that started it (`wave_run`, None
     for a wave run or a run outside a wave), totals and every attempt in start order. `last_event_at`
     is the time of the last event in its journal, whichever step it belongs to. `waiting` says what
     the run's latest waiting node waits for. `experiments` holds each task's arms,
     `{<task>: {<experiment>: <arm>}}`, as `dop report` lists them: the arm policy.yaml assigned and
-    the latest value of each `experiment.<name>` output. A unit run of several tasks that planned
+    the latest value of each `experiment.<name>` output; the arms of a wave run's own steps stand under
+    its run id. A unit run of several tasks that planned
     its passes lists its `packages` in pass order and the tasks its split `left_out` (each parked)."""
 
     run_id: str
@@ -541,7 +543,8 @@ def _run(journal: EventJournal) -> RunRead:
     policy = load_journaled_policy(journal.run_dir, events)
     tasks = list(state.unit_tasks or [])
     if not tasks:
-        tasks = list(dict.fromkeys(ev.task_id for ev in events if isinstance(ev, NodeStartedEvent) and ev.task_id))
+        started = (board_task(ev.task_id, journal.run_id) for ev in events if isinstance(ev, NodeStartedEvent))
+        tasks = list(dict.fromkeys(t for t in started if t))
     attempts, live_tokens, live_cost, live_est = _attempts(journal.run_id, journal.run_dir, events, policy=policy)
     cost_usd = _add(state.total_cost_usd if state.has_known_cost else None, live_cost)
     cost_usd_estimated = _add(state.total_cost_usd_estimated if state.has_estimated_cost else None, live_est)

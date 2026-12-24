@@ -29,6 +29,7 @@ from dopflow.journal import (
     RunStartedEvent,
     SessionBoundEvent,
     attempt_ref,
+    board_task,
     format_duration,
     list_run_journals,
     node_key,
@@ -171,7 +172,7 @@ def run_sessions(journal: EventJournal, *, live: set[str] | None = None) -> list
                 wave=wave,
                 run_id=run_id,
                 # a wave's own steps run under the wave run's id, which is no task
-                task=ev.task_id if ev.task_id != run_id else None,
+                task=board_task(ev.task_id, run_id),
                 node=ev.node_id,
                 attempt=ev.attempt,
                 start=before.start + 1 if before is not None and before.attempt == ev.attempt else 1,
