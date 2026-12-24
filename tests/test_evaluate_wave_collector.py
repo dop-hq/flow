@@ -1096,3 +1096,29 @@ def test_collector_has_no_top_task_share_without_a_known_task_cost(tmp_path: Pat
     agg = collect.summary([{**run, "wave_steps": [step]}], REPO_ROOT)
 
     assert (agg["cost_total_usd"], agg["cost_top_task_share"], agg["cost_range_usd"]) == (0.5, None, [])
+
+
+@pytest.mark.parametrize("option", ["--after", "--until"])
+@pytest.mark.parametrize("bad_id", ["20261223", "yesterday", ""])
+def test_collector_refuses_an_unreadable_after_or_until_run_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    bad_id: str,
+) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    monkeypatch.setattr(
+        "sys.argv",
+        ["collect.py", "--runs-dir", str(runs_dir), option, bad_id],
+    )
+    with pytest.raises(SystemExit) as exc:
+        collect.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert option in err
+    assert "is no run id" in err
+    if bad_id:
+        assert bad_id in err

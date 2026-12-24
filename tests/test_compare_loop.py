@@ -248,6 +248,18 @@ def test_dop_compare_takes_after_last_json_policy_and_feedback(tmp_path: Path) -
     assert not (tmp_path / "none.jsonl").exists()
 
 
+@pytest.mark.parametrize("bad_id", ["20261223", "yesterday", ""])
+def test_dop_compare_refuses_an_unreadable_after_run_id(tmp_path: Path, bad_id: str) -> None:
+    runs = tmp_path / "runs"
+    _run(runs, "20260101-0000-aaaa", "T-1", arm="solo")
+    res = runner.invoke(app, ["compare", "--runs-dir", str(runs), "--after", bad_id])
+    assert res.exit_code == 2
+    assert "--after" in res.output
+    assert "is no run id" in res.output
+    if bad_id:
+        assert bad_id in res.output
+
+
 def test_task_with_two_arms_counts_only_in_the_committing_runs_arm(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     # earlier run in as-written failed without committing; later run in reviewed landed
