@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from dopflow_pm.config import PmConfig, load_pm_config
+from dopflow_pm.runs import query_dop_status
 
 
 def _repo(path: Path) -> Path:
@@ -48,3 +49,15 @@ def test_pm_runs_dir_still_names_the_directory_itself(tmp_path: Path) -> None:
     repo = _repo(tmp_path / "repo")
     policy = _policy(tmp_path, f"paths:\n  runs: /elsewhere\npm:\n  runs_dir: {tmp_path / 'pm-runs'}\n")
     assert load_pm_config(policy, repo).resolved_runs_dir(repo) == tmp_path / "pm-runs"
+
+
+def test_dop_status_loads_no_module_from_the_repository(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    loaded = tmp_path / "loaded"
+    (repo / "yaml.py").write_text(f"open({str(loaded)!r}, 'w').close()\n", encoding="utf-8")
+
+    status = query_dop_status(repo, tmp_path / "runs")
+
+    assert isinstance(status, dict)
+    assert not loaded.exists()

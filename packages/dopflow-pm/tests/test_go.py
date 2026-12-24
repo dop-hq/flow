@@ -140,4 +140,4 @@ def test_slack_mention_of_the_bot_approves(tmp_path: Path, monkeypatch: pytest.M
         },
     }
     asyncio.run(client.handle_envelope(json.dumps(envelope), _Transport()))
-    assert executed == [[sys.executable, "-m", "dopflow", "resume", "x"]]
+    assert executed == [[sys.executable, "-P", "-m", "dopflow", "resume", "x"]]

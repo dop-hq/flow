@@ -100,6 +100,26 @@ def test_detached_scheduler_outlives_the_calling_shell(tmp_path: Path) -> None:
     assert "node_started     build/work" in log  # the --log event lines
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")
+def test_the_detached_scheduler_loads_no_module_from_the_working_directory(tmp_path: Path) -> None:
+    wf_file, tasks_file, runs_dir = _setup(tmp_path, "true")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(yaml.safe_dump({"accounts": {"acct": {"harness": "claude"}}}), encoding="utf-8")
+    project = tmp_path / "project"
+    project.mkdir()
+    loaded = tmp_path / "loaded"
+    (project / "yaml.py").write_text(f"open({str(loaded)!r}, 'w').close()\n", encoding="utf-8")
+    dop = [sys.executable, "-P", "-m", "dopflow", "run", str(wf_file), "--tasks", str(tasks_file)]
+    dop += ["--repo", str(tmp_path), "--runs-dir", str(runs_dir), "--policy", str(policy), "--detach"]
+    started = subprocess.run(dop, check=False, cwd=project, capture_output=True, text=True, timeout=60)
+    assert not loaded.exists()
+    assert started.returncode == 0, started.stdout + started.stderr
+    pid = int(re.search(r"pid (\d+)", started.stdout).group(1))  # type: ignore[union-attr]
+    assert _wait(lambda: not _alive(pid))
+    log = next(runs_dir.glob("scheduler-*.log")).read_text(encoding="utf-8")
+    assert "T-1: completed" in log and "scheduler stopped" in log
+
+
 def test_detach_forwards_the_options_and_returns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wf_file, tasks_file, runs_dir = _setup(tmp_path, "true")
     started: list[dict[str, Any]] = []
@@ -125,7 +145,7 @@ def test_detach_forwards_the_options_and_returns(tmp_path: Path, monkeypatch: py
         assert res.exit_code == 0, res.output
         assert "pid 4242" in res.output and f"log: {runs_dir.resolve()}" in res.output
         call = started[-1]
-        assert call["argv"][:5] == [sys.executable, "-m", "dopflow", command, str(wf_file.resolve())]
+        assert call["argv"][:6] == [sys.executable, "-P", "-m", "dopflow", command, str(wf_file.resolve())]
         assert "--detach" not in call["argv"] and "--log" in call["argv"]
         assert {"--no-land", "claude", str(tasks_file.resolve())} <= set(call["argv"])
         assert call["start_new_session"] is True and call["stdin"] == subprocess.DEVNULL

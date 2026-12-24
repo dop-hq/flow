@@ -2210,7 +2210,8 @@ def _start_detached(
             soft_wrap=True,
         )
         raise typer.Exit(code=1)
-    argv = [sys.executable, "-m", "dopflow", command, str(workflow.resolve())]
+    # -P: a module name in the working directory must not shadow an installed module
+    argv = [sys.executable, "-P", "-m", "dopflow", command, str(workflow.resolve())]
     argv += ["--runs-dir", str(runs_dir.resolve()), "--repo", str(repo.resolve()), "--base-ref", base_ref]
     argv.append("--log-full" if log_full else "--log")
     if policy is not None:

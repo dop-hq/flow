@@ -44,9 +44,10 @@ class DopStatusError(RuntimeError):
 
 def dop_command(argv: list[str]) -> list[str]:
     """`argv` as it is executed: a `dop` command runs in the dopflow installation the PM agent is
-    part of, whatever the `PATH` of its service holds."""
+    part of, whatever the `PATH` of its service holds. `-P` keeps the working directory, which is the
+    repository, off the module search path."""
     if argv and argv[0] == "dop":
-        return [sys.executable, "-m", "dopflow", *argv[1:]]
+        return [sys.executable, "-P", "-m", "dopflow", *argv[1:]]
     return list(argv)
 
 
