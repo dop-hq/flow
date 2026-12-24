@@ -6,7 +6,8 @@ One wave run walks the entry flow and the land flow on a wave lane cut from the 
 `StepEngine.run` with its own journal and a unit lane cut from the wave lane's head; a unit run
 that ends ok has landed on the wave lane through `scheduler.land`. A unit that fails or parks its
 task does not land and leaves its siblings running; the pool ends ok and delivers `<pool id>.landed`
-and `<pool id>.not_landed`. When the wave lands on its base, every task whose unit landed gets
+and `<pool id>.not_landed`. A wave run in which no unit landed runs no land flow and ends ok without
+landing. When the wave lands on its base, every task whose unit landed gets
 `landed`; when the wave fails after that, they get `failure`.
 
 A unit of several tasks (`units.by: parent` or `label`) runs the pool's flow once per task on its
@@ -20,6 +21,10 @@ A unit run that parks on an account limit is resumable: while the account's rese
 sessions, and units on other accounts go on meanwhile. A reset beyond that wait holds the unit: the
 pool starts no further unit, and once no unit run runs, the wave run parks, interrupted, unless the
 reset has come within the wait by then.
+
+A unit run that parks without an account limit (an `exec` module's `park_on_exit`) waits for a
+person: the pool sets it aside and goes on starting units, and the wave run parks, interrupted, once
+nothing else can run. A resume continues it after the pool's other units.
 
 A wave run resumes from its journal. `dop run` and `dop resume` continue the interrupted wave run of
 the runs directory before they start a new one, and `dop resume` also continues a failed one of the
@@ -70,6 +75,7 @@ from dopflow.journal import (
     EventJournal,
     JournalEvent,
     KeptOut,
+    LandSkippedEvent,
     MetCriteria,
     OwedTransition,
     PoolEndedEvent,
@@ -191,6 +197,7 @@ class WaveOutcome(BaseModel):
     parked_until: int | None = None
     error: str | None = None
     board_error: str | None = None  # the wave's own board writes that failed, apart from how it ended
+    land_skipped: str | None = None  # why the wave ran no land flow
     units: list[UnitEnd] = Field(default_factory=list)
     events_path: Path
     state: RunState
@@ -691,9 +698,14 @@ class WaveMixin(EngineHost):
         parked: _RunParked | None = None
         land = self.workflow.scheduler.land if self.land else None
         landed = False
+        land_skipped: str | None = None
         refresher = asyncio.create_task(state_file.keep_current(self.wave_state_refresh_s))
         try:
             for flow_name in (self.workflow.entry, *([land] if land else [])):
+                if flow_name == land and not (wave.landed or wave.landed_tasks):
+                    land_skipped = f"no unit landed on the wave lane: the land flow '{land}' is skipped"
+                    journal.append(LandSkippedEvent(flow=flow_name, reason=land_skipped))
+                    continue
                 run.landing = flow_name == land
                 if flow_name == land and wave.land_branch:
                     check_target = getattr(self.workspace, "check_branch_target", None)
@@ -760,7 +772,9 @@ class WaveMixin(EngineHost):
         )
         board_error = self._wave_transitions(run, owed)
         self._notify_round_ended(run, ok=ok, landed=landed and ok, error=error, units=units)
-        self._release_lane(task, ws, journal, ok=ok, landed=landed)
+        # a wave that skipped its land flow has nothing to land: the provider releases its lane
+        # unless the wave's own steps left work there
+        self._release_lane(task, ws, journal, ok=ok, landed=landed or land_skipped is not None)
         state_file.write(stopped=True, stop_reason="the wave ended " + ("ok" if ok else "failed"))
         return WaveOutcome(
             run_id=journal.run_id,
@@ -768,6 +782,7 @@ class WaveMixin(EngineHost):
             landed=landed and ok,
             error=error,
             board_error=board_error,
+            land_skipped=land_skipped,
             units=run_units,
             events_path=journal.events_path,
             state=journal.reconstruct(),
@@ -924,6 +939,9 @@ class WaveMixin(EngineHost):
         # unit runs parked on an account limit whose reset lies beyond the wait: no unit starts
         # while one is held, and the wave parks once nothing runs
         held: dict[str, UnitEnd] = {}
+        # unit runs parked without an account limit wait for a person: other units start on, and
+        # the wave parks once nothing else can run
+        aside: dict[str, UnitEnd] = {}
         # the reset each unit's wait was for: a unit that parks again on it is held
         waited: dict[str, int] = {}
 
@@ -947,7 +965,7 @@ class WaveMixin(EngineHost):
                 )
             )
             if wait_s is None:
-                held[result.unit_id] = result
+                (held if is_quota else aside)[result.unit_id] = result
                 status = "interrupted"
             else:
                 held.pop(result.unit_id, None)
@@ -1065,6 +1083,8 @@ class WaveMixin(EngineHost):
                     resume_runs[unit_id] = unit_run
             pending = [*resume_runs, *pending]
             released.update(not_landed)  # the board may have changed while no one watched
+        # unit runs an earlier start of the wave set aside: continued after every other unit
+        set_aside = set(prior.set_aside) if prior is not None else set()
 
         def waiting_order() -> list[str]:
             waiting = [u for u in pending if u not in resume_runs]
@@ -1359,7 +1379,12 @@ class WaveMixin(EngineHost):
                         waiting_ranked,
                         key=lambda u: not (u in moved or any(t.id in moved for t in tasks[u])),
                     )
-                ranked = [u for u in pending if u in resume_runs] + waiting_ranked
+                resumed_runs = [u for u in pending if u in resume_runs]
+                ranked = [
+                    *(u for u in resumed_runs if u not in set_aside),
+                    *waiting_ranked,
+                    *(u for u in resumed_runs if u in set_aside),
+                ]
                 for unit_id in ranked:
                     if len(running) >= limit:
                         break
@@ -1391,10 +1416,11 @@ class WaveMixin(EngineHost):
                     else:
                         waits[unit_id] = why
                 if not running:
-                    for unit_id in pending:
-                        why = waits.get(unit_id, "it cannot start")
-                        end(UnitEnd(unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=why))
-                    pending.clear()
+                    if not aside:  # else what still waits may start once a resume continues them
+                        for unit_id in pending:
+                            why = waits.get(unit_id, "it cannot start")
+                            end(UnitEnd(unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=why))
+                        pending.clear()
                     if not has_open_commands():
                         break
                     if not has_open_commands(due=True):
@@ -1408,9 +1434,9 @@ class WaveMixin(EngineHost):
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.gather(*running, return_exceptions=True)
 
-        if held:
-            self._wave_units_ended.extend(held.values())
-            raise self._pool_parked(step, held, pending)
+        if parked_runs := {**aside, **held}:
+            self._wave_units_ended.extend(parked_runs.values())
+            raise self._pool_parked(step, parked_runs, pending)
         run.outputs[f"{step.step_id}.landed"] = landed
         run.outputs[f"{step.step_id}.not_landed"] = not_landed
         run.journal.append(PoolEndedEvent(node_id=nid, landed=landed, not_landed=not_landed))
@@ -1547,11 +1573,11 @@ class WaveMixin(EngineHost):
         max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
         return None if wait_s > max_wait_s else wait_s
 
-    def _pool_parked(self, step: StepSpec, held: dict[str, UnitEnd], pending: list[str]) -> _RunParked:
-        """The park of the wave run whose pool holds parked unit runs: for quota parks it names
+    def _pool_parked(self, step: StepSpec, parked: dict[str, UnitEnd], pending: list[str]) -> _RunParked:
+        """The park of the wave run whose pool has parked unit runs: for quota parks it names
         the account that frees up last and when; for non-quota parks it names each unit's reason."""
-        quota = [r for r in held.values() if r.parked_account is not None or r.parked_until is not None]
-        other = [r for r in held.values() if r.parked_account is None and r.parked_until is None]
+        quota = [r for r in parked.values() if r.parked_account is not None or r.parked_until is not None]
+        other = [r for r in parked.values() if r.parked_account is None and r.parked_until is None]
         parts: list[str] = []
         account: str | None = None
         until: int | None = None
@@ -1570,7 +1596,10 @@ class WaveMixin(EngineHost):
             )
         if other:
             named_other = ", ".join(f"{r.unit_id} (run {r.run_id}, {r.error or 'parked'})" for r in other)
-            parts.append(f"unit runs {named_other} parked")
+            parts.append(
+                f"unit runs {named_other} parked; dop resume continues them, "
+                "and dop close <run> leaves one out of the wave"
+            )
         text = f"pool '{step.step_id}' parked: {'; '.join(parts)}"
         if pending:
             text += f"; units not started: {', '.join(pending)}"

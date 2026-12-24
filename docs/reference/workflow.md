@@ -130,6 +130,7 @@ Module keys:
 - `park_on_exit: <code 1..255>` (`exec` only): when the command exits with this code, the node journals `node_waiting` with its stderr or stdout as `reason` and parks the run interrupted instead of failing it.
   The run keeps its lane, applies no task transition, posts the reason as a board comment when the task provider declares `can_comment`, and frees its scheduler slot so other units can start.
   `dop resume` or the next `dop run` continues the run at that node without repeating finished nodes.
+  In a wave, the pool sets a parked unit run aside and goes on with its other units, and the wave run parks once nothing else can run ([scheduler.md](scheduler.md#waves)).
 - `retry_on_exit: {codes: [<code 1..255>, …], max: 3, wait_seconds: 60}` (`exec` only): when the command exits with one of the `codes`, it runs again after `wait_seconds`, in the same attempt, at most `max` times (1..20).
   Each rerun adds a `# exit N: retry i/max` line to the node's log, and the attempt's end event records the last run's exit code.
   When the command still ends with a listed code after `max` reruns, the node parks the run exactly as `park_on_exit` does, so a code that says the machine and not the work was at fault never reaches an `on_fail` edge.
@@ -395,7 +396,7 @@ flowchart LR
   A unit that stops after some passes landed does not land as a unit: `<pool id>.not_landed` names it, and the wave's landing still moves the tasks that landed to `done`.
 - A pass that fails, exhausts a loop or parks stops the unit: every task of its package gets its `failure`, `exhausted` or `parked` transition, the unit's later packages do not start and stay as they were on the board, the unit does not land, and its lane stays.
   The tasks of earlier passes, which ended ok, keep `success`.
-- A later wave, or a later run of the unit, takes the unit's tasks the intake admits again, in a unit run of its own on the same lane, so it continues on the kept lane and splits those tasks anew.
+- A later wave, or a later run of the unit, takes the unit's tasks the intake admits again, in a unit run of its own on the same lane, so it continues on the kept lane, without commits of other work ([scheduler.md](scheduler.md#kept-unit-lanes)), and splits those tasks anew.
   A task of the unit that an earlier unit run passed counts as met for a dependency on it, while its board status has not reached `done` yet.
 - An experiment picks its arm per task ([policy.md](policy.md#experiments)): each pass walks the flow of its own tasks' arm, and a package holds tasks of one arm.
 - The scheduler mode, `dop run` without a pool in the workflow, still refuses `units.by` other than `task`.

@@ -52,6 +52,7 @@ from dopflow.journal import (
     JournalEvent,
     MetCriteria,
     NodeCompletedEvent,
+    NodeStartedEvent,
     OwedTransition,
     PassEndedEvent,
     ReplayLog,
@@ -618,6 +619,11 @@ class StepEngine(
         for old, new, where in getattr(spec, "deprecated_terms", []):
             journal.note_deprecated(old, new, where)
 
+        # before the unit run's first node, a kept lane it continues on keeps the unit's work only
+        lane_problem: str | None = None
+        if unit is not None and not any(isinstance(e, NodeStartedEvent) for e in journal.read_events()):
+            lane_problem = self._drop_foreign_commits(ws, only_task, journal)
+
         ok = True
         error: str | None = None
         failure: _FlowFailure | None = None
@@ -655,6 +661,8 @@ class StepEngine(
         pass_resumed = resumed
         if split is not None:
             try:
+                if lane_problem is not None:
+                    raise _FlowFailure(lane_problem)
                 packages = await self._plan_unit(
                     run, unit=cast(UnitLink, unit), split=split, tasks=self._unit_members_by_run[journal.run_id],
                     state_before=state_before if resumed else None, began=began,
@@ -700,6 +708,8 @@ class StepEngine(
             if land and (last or land_each):
                 flows.append(land)
             try:
+                if lane_problem is not None:
+                    raise _FlowFailure(lane_problem)
                 if land_problem is not None:
                     raise _RunParked(land_problem)
                 for flow_name in flows:
@@ -1046,6 +1056,8 @@ class StepEngine(
                 }
                 prev_commit = _latest_task_commit(prev_events, task.id)
                 contains = getattr(self.workspace, "contains", None)
+                if prev_commit is not None and self._replayed_commit(ws, journal, prev_commit):
+                    prev_commit = self._head_of(ws)  # the lane holds its change on a new commit
                 if prev_commit is not None and contains is not None and not contains(ws, prev_commit):
                     journal.append(
                         WorkDiscardedEvent(

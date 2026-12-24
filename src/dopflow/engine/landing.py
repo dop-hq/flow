@@ -17,6 +17,7 @@ from dopflow.journal import (
     BoardTransitionEvent,
     EventJournal,
     LandedDirtyEvent,
+    LaneCommitsLeftOutEvent,
     LaneReleaseEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
@@ -29,6 +30,7 @@ from dopflow.journal import (
     attempt_ref,
     node_key,
     runner_label,
+    wave_lane_heads,
 )
 from dopflow.notifiers import git_hunks, notify_all, reanchor_findings
 from dopflow.protocols import (
@@ -310,6 +312,56 @@ class LandingMixin(EngineHost):
             self._guarded_notify(journal, build_end)
         if ok and landed:
             self._guarded_notify(journal, build_landed)
+
+    def _drop_foreign_commits(self, ws: Workspace, unit_id: str, journal: EventJournal) -> str | None:
+        """Take the commits of other work off the lane `ws` of a unit run of `unit_id` before its
+        first node: a lane kept from an earlier wave holds what that wave's lane held when the lane
+        was cut from it or rebased onto it. A commit is foreign when the base lacks it, a wave lane
+        of the unit's earlier runs held it, and no landing of the unit itself put it there.
+
+        Returns why the lane cannot be used, naming the commits, or None. A workspace provider
+        without `commits_beyond_base` and `drop_commits` is not checked."""
+        beyond = getattr(self.workspace, "commits_beyond_base", None)
+        drop = getattr(self.workspace, "drop_commits", None)
+        if beyond is None or drop is None:
+            return None
+        foreign: list[str] = []
+        try:
+            lane: list[str] = beyond(ws, "HEAD")
+            if not lane:
+                return None
+            others, own = wave_lane_heads(self.runs_dir, unit_id, exclude_run=journal.run_id)
+            held = {head: set(beyond(ws, head)) for head in others}
+            found = set[str]().union(*held.values()).intersection(lane)
+            for landing in own:
+                # what the landing added to the wave lane: not what a head held that it does not build on
+                before = set[str]().union(*(h for h in held.values() if landing not in h))
+                found -= set(beyond(ws, landing)) - before
+            foreign = [c for c in lane if c in found]
+            if not foreign:
+                return None
+            refs = drop(ws, foreign, f"{journal.run_id}-{ws.lane}")
+        except Exception as exc:  # noqa: BLE001 - a lane that cannot be cleaned fails its unit, not the wave
+            named = f": {', '.join(c[:12] for c in foreign)}" if foreign else ""
+            return (
+                f"lane '{ws.lane}' may carry commits of other work that its base lacks{named}; "
+                f"they cannot be left out ({exc}). Take them off the lane in {ws.path} by hand, "
+                "then set its task ready again"
+            )
+        journal.append(LaneCommitsLeftOutEvent(lane=ws.lane, commits=foreign, refs=refs))
+        return None
+
+    def _replayed_commit(self, ws: Workspace, journal: EventJournal, commit: str) -> bool:
+        """Whether `commit` was on the lane before this run left commits of other work out of it
+        and is none of those: its change is on the lane still, under another commit."""
+        beyond = getattr(self.workspace, "commits_beyond_base", None)
+        if beyond is None:
+            return False
+        return any(
+            commit not in ev.commits and any(commit in beyond(ws, ref) for ref in ev.refs)
+            for ev in journal.read_events()
+            if isinstance(ev, LaneCommitsLeftOutEvent)
+        )
 
     def _warn_landed_dirty(self, run: LiveRun) -> None:
         """Journal `landed_dirty` when the landed lane holds uncommitted changes, read through the

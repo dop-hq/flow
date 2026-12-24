@@ -41,6 +41,8 @@ The wave run:
 - When the intake admits no task, no wave starts.
 - At most one wave runs per runs directory, and `dop run` refuses to start one while a scheduler or another wave runs there.
 - A wave runs every `units.by`; a unit of several tasks runs its tasks one after another on its unit lane ([workflow.md](workflow.md#units-of-several-tasks)).
+- A wave run in which no unit landed on the wave lane runs no land flow: it journals `land_skipped`, `dop run` says so, and the wave run ends ok without landing, so nothing blocks the next wave.
+  Its wave lane is released like a landed one, and stays when the wave's own steps left commits or changes there ([Lane release](#lane-release)).
 - An interrupted wave run is continued from its journal by `dop run` and `dop resume`, a failed one by `dop resume` once you repaired its wave lane; `dop run` starts no new wave while a failed one is neither landed nor closed, and `dop close <run-id>` closes a wave run with its open unit runs ([runs.md](runs.md#wave-resume)).
 
 A pool step:
@@ -58,6 +60,7 @@ A unit run:
 
 - has its own journal, with `wave_run` naming the wave run, and walks the pool's flow, an experiment arm's `flow` replacing it ([policy.md](policy.md#experiments)), then the `scheduler.land` flow;
   a unit of several tasks walks them once per pass, and the pool's `split` module may join its tasks into packages first ([workflow.md](workflow.md#packages));
+- continues on the unit lane an earlier run of the unit left, with the unit's own commits only ([Kept unit lanes](#kept-unit-lanes));
 - reads the outputs of the wave steps that ended before its pool under their keys, as `{{prep.note}}` or in `when:`, and its `run_started` journals them as `wave_outputs`;
 - runs on the unit lane `lane-<unit-id>` (`lane-<task-id>` for a unit of one task), where `base.*` names the wave lane: `{{base.dir}}` is the wave lane's worktree and `{{base.ref}}` its branch, so a land flow's `base-write` node and `lock: base` act on the wave lane;
   the units of a pool are cut from the same wave-lane head, so a land flow that fast-forwards rebases onto `{{base.ref}}` first, as `examples/build.yaml`'s `merge` does, or every unit after the first fails to land;
@@ -68,6 +71,28 @@ A unit run that fails, runs out of attempts or parks its task leaves its sibling
 Its unit does not land, and its lane stays with its commits.
 A unit whose dependency in the wave did not land never starts and does not land either.
 A wave step that fails fails the wave run; the wave then does not land, and its lane stays.
+
+A unit run that parks is resumable, and why it parked decides what its pool does:
+
+```mermaid
+flowchart TB
+    P["unit run parks"] --> Q{"on an account limit?"}
+    Q -->|"no"| S["set aside: other units start on"]
+    Q -->|"yes, reset within the wait"| W["pool waits, then continues it"]
+    Q -->|"yes, reset beyond the wait"| H["held: no further unit starts"]
+    S -->|"nothing else can run"| R["wave run parks"]
+    H -->|"no unit run runs"| R
+    R -->|"dop resume"| C["unit run continues"]
+```
+
+A unit run that parks without an account limit, through an `exec` module's `park_on_exit` or a spent `retry_on_exit`, waits for a person, so it holds back no other unit:
+
+- The pool sets it aside: it starts its other units on, and the parked unit run takes no place in the pool's `concurrency`.
+- A unit that depends on it waits, neither started nor ended.
+- Once nothing else can run, the wave run parks, naming each unit set aside with the reason.
+- A resume continues a unit run set aside after the pool's other units.
+  When it parks again, the pool sets it aside again.
+- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`.
 
 A unit run that parks on an account limit ([Accounts, quotas and limits](#accounts-quotas-and-limits)) is resumable, and its pool decides what follows:
 
@@ -81,6 +106,28 @@ A unit run that parks on an account limit ([Accounts, quotas and limits](#accoun
 A parked wave run ends interrupted, as a parked run does: no `run_completed`, no `pool_ended` for its pool, no task transition and no landing.
 Its held unit runs stay interrupted at their waiting node with their sessions, and the units the pool did not start keep their board status.
 `dop run` prints it as `parked (interrupted)` with the account that frees up last and when, and `dop run` or `dop resume` continues it from then on, as any interrupted wave run ([runs.md](runs.md#wave-resume)).
+
+### Kept unit lanes
+
+A unit lane stays when its unit run ends without releasing it, and a later run of the unit continues on it.
+The lane was cut from a wave lane and possibly rebased onto it, so it can hold commits of other units and of that wave's steps, which a later wave lane lacks when the earlier wave never reached the base.
+
+```mermaid
+flowchart LR
+    OLD["earlier wave lane: unit A landed"] -->|"cut"| B["kept lane of unit B: A's commit, B's commits"]
+    B -->|"next unit run of B"| F["A's commit left out, B's commits replayed"]
+    NEW["new wave lane, without A"] -->|"replayed onto"| F
+```
+
+Before the first node of a unit run, the engine leaves those commits out, so the lane brings the unit's work only:
+
+- A commit is left out when the new wave lane lacks it, a wave lane of an earlier run of the unit held it, and no landing of the unit itself put it there.
+  The engine reads which commits a wave lane held from the run journals.
+- The git-worktree provider rebuilds the lane as the new wave lane plus the unit's commits, after it keeps the lane as it stood on `refs/dop/kept/<run-id>-<lane>`.
+  Uncommitted work stays in the lane.
+  The unit run journals `lane_commits_left_out` and `dop run` warns with the commits.
+- When a commit of the unit does not apply without those left out, the unit has a merge commit on the lane, or uncommitted work is in the way, the lane stays as it is and the unit run fails, naming the foreign commits.
+- A workspace provider without `commits_beyond_base` and `drop_commits` takes a kept lane over as it is.
 
 ## Lanes and concurrency
 
@@ -195,6 +242,7 @@ Landing a lane is a flow of the workflow.
 After the entry flow ends ok, the engine runs it in the same run, journal and lane, for `dop run --only` and the scheduler alike.
 In a wave, every unit run lands on the wave lane through it, and the wave run lands the wave lane on its base through it ([Waves](#waves)), so a wave workflow without `scheduler.land` fails validation.
 `--no-land` skips it for one run; in a wave, it skips the wave's landing only.
+A wave run in which no unit landed on the wave lane skips the wave's landing by itself ([Waves](#waves)).
 Without `scheduler.land` (the default) nothing lands, and the lane stays In Review with its worktree and branch.
 A land flow that fails or whose loop runs out fails the run, which applies `failure` or `exhausted`.
 `scheduler.merge` does not exist and fails validation.
@@ -364,7 +412,7 @@ Who merges the wave's pull request into `main` stays with a person.
 ### Lane release
 
 After a run that ended ok and whose land flow merged the lane, the engine releases the lane through the workspace provider, after the last board transition and snapshot.
-A unit lane is released after it landed on the wave lane, and the wave lane after the wave landed on its base.
+A unit lane is released after it landed on the wave lane, and the wave lane after the wave landed on its base or skipped its land flow because no unit landed.
 The git-worktree provider removes the worktree (`git worktree remove`) only when it is clean, stands on the lane branch and the base contains its HEAD (`git merge-base --is-ancestor`).
 It then deletes the branch with `git branch -d`, which refuses unmerged work.
 Git counts a branch as merged against the HEAD of the checkout `git branch -d` runs in, so it runs in the worktree that has the base branch checked out.

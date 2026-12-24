@@ -425,7 +425,15 @@ class WorkspaceProvider(Protocol):
     commit and uncommitted work, and returns the kept refs; it raises, changing nothing, when it
     cannot. `--on-harness-switch restart` uses it to take a writing node back to its start; without
     it the engine calls `reset` to the node's start HEAD when the node started on a clean
-    workspace, and parks the run when it did not. `landing_branch(base_name)` and
+    workspace, and parks the run when it did not. `commits_beyond_base(ws, ref)` and
+    `drop_commits(ws, commits, label)` (optional, together) keep a kept unit lane free of other
+    work: `commits_beyond_base` returns the commits `ref` (a commit or `HEAD`) reaches and
+    `ws.base_ref` does not, parents first, and none for a `ref` that does not resolve;
+    `drop_commits` keeps the lane's work as `reset` does, then rebuilds the lane as `ws.base_ref`
+    plus its other commits, its uncommitted work in place, and returns the kept refs; it raises,
+    leaving the lane unchanged, when it cannot. Before a unit run's first node the engine drops the
+    commits an earlier wave lane brought onto its lane, and fails the unit when that raises; a
+    provider without them takes a kept lane over as it is. `landing_branch(base_name)` and
     `landing_checkout(branch)` (optional, together) keep a landing on its target:
     `landing_branch` returns the branch of the base checkout a landing on `base_name` writes
     (`base_name` when it is a branch, else the branch the base checkout is on, None when detached),

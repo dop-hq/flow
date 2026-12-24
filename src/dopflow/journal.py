@@ -396,6 +396,32 @@ class UnitRunParkedEvent(_BaseEvent):
     waits: bool
 
 
+class LandSkippedEvent(_BaseEvent):
+    """A wave run runs no land flow `flow`: `reason` says why."""
+
+    event: Literal["land_skipped"] = "land_skipped"
+    flow: str
+    reason: str
+
+
+class LaneCommitsLeftOutEvent(_BaseEvent):
+    """A unit run took `commits`, work its unit did not do, off the kept lane it continues on;
+    `refs` keep the lane as it stood before."""
+
+    event: Literal["lane_commits_left_out"] = "lane_commits_left_out"
+    lane: str
+    commits: list[str]
+    refs: list[str]
+
+    @property
+    def warning(self) -> str:
+        named = ", ".join(c[:12] for c in self.commits)
+        return (
+            f"lane '{self.lane}' held commits of other work, now left out: {named}; "
+            f"the lane as it stood is on {', '.join(self.refs)}"
+        )
+
+
 class PoolEndedEvent(_BaseEvent):
     """A wave run's pool step ended: the units that landed on the wave lane and those that did not,
     delivered as `<pool id>.landed` and `<pool id>.not_landed`."""
@@ -1036,6 +1062,7 @@ WarningEvent = (
     | NodeSkippedEvent
     | RouteFallbackEvent
     | LandedDirtyEvent
+    | LaneCommitsLeftOutEvent
 )
 
 
@@ -1086,6 +1113,8 @@ JournalEvent = Annotated[
     | UnitPlannedEvent
     | UnitRunParkedEvent
     | PoolEndedEvent
+    | LandSkippedEvent
+    | LaneCommitsLeftOutEvent
     | PolicyChangedEvent
     | ResumeConfigChangedEvent
     | ResumeChangesAcceptedEvent,
@@ -1327,8 +1356,10 @@ def format_event(
             what += " · written" if ev.ok else f" · write failed: {ev.error}"
         case SnapshotTakenEvent():
             what = f"{ev.node_id} attempt {ev.attempt} -> {ev.ref}"
-        case LandedDirtyEvent():
+        case LandedDirtyEvent() | LaneCommitsLeftOutEvent():
             what = ev.warning
+        case LandSkippedEvent():
+            what = f"{ev.flow} skipped · {ev.reason}"
         case LaneReleaseEvent():
             what = f"{ev.lane} {'released' if ev.released else 'kept'} · {ev.reason}"
         case RunCompletedEvent():
@@ -1409,7 +1440,7 @@ def format_event(
                 what = f"{ev.node_id} {ev.unit} run {ev.run_id or '—'} parked"
                 if ev.reason:
                     what += f": {ev.reason}"
-                what += " · the wave parks"
+                what += " · set aside, the other units run on"
         case PoolEndedEvent():
             what = (
                 f"{ev.node_id} landed {', '.join(ev.landed) or '—'} · "
@@ -1700,9 +1731,11 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.status = "running"
             state.error = None
             state.closed_reason = None
-            # each start warns about the engine it ran with; skipped nodes and route fallbacks stay across starts
+            # each start warns about the engine it ran with; what a run did stays across starts
             state.warning_events = [
-                w for w in state.warning_events if isinstance(w, NodeSkippedEvent | RouteFallbackEvent)
+                w
+                for w in state.warning_events
+                if isinstance(w, NodeSkippedEvent | RouteFallbackEvent | LaneCommitsLeftOutEvent)
             ]
 
         elif isinstance(ev, WarningEvent):
@@ -2217,6 +2250,8 @@ class PoolPass(BaseModel):
     """The ends of units that run again since (`pool_unit_added`); tasks they landed stay landed."""
     dropped: list[str] = Field(default_factory=list)
     """The tasks of units an operator dropped and no one added again."""
+    set_aside: list[str] = Field(default_factory=list)
+    """The units whose unit run parked without an account limit and has not started again."""
 
     def landed_tasks(self) -> set[str]:
         """Every task of the pass that reached the wave lane."""
@@ -2250,6 +2285,11 @@ def pool_passes(events: list[JournalEvent], node_id: str) -> list[PoolPass]:
             cur = passes[-1]
             if isinstance(ev, UnitRunStartedEvent) and ev.run_id:
                 cur.unit_runs[ev.unit] = ev.run_id
+                if ev.unit in cur.set_aside:
+                    cur.set_aside.remove(ev.unit)
+            elif isinstance(ev, UnitRunParkedEvent) and ev.account is None and ev.until is None:
+                if ev.unit not in cur.set_aside:
+                    cur.set_aside.append(ev.unit)
             elif isinstance(ev, UnitRunEndedEvent):
                 cur.unit_ends[ev.unit] = ev
             elif isinstance(ev, PoolUnitAddedEvent):
@@ -2493,6 +2533,33 @@ def kept_lane_met_criteria(
             if tid in wanted and tid not in state.landed_tasks:
                 verdicts[tid] = state.met_criteria.get(tid, MetCriteria())
     return {tid: v for tid, v in verdicts.items() if v.ac or v.dod}
+
+
+def wave_lane_heads(runs_dir: Path, unit_id: str, *, exclude_run: str | None = None) -> tuple[list[str], list[str]]:
+    """The commits journaled as the head of a wave lane by the waves in which a unit run of
+    `unit_id` ran, as `(others, own)`: `own` holds the heads the unit's own landings left, `others`
+    every other one. `exclude_run` does not count."""
+    journals = [
+        (journal.run_id, events, next((e for e in events if isinstance(e, RunStartedEvent)), None))
+        for journal in list_run_journals(runs_dir)
+        if journal.run_id != exclude_run
+        for events in (journal.read_events(),)
+    ]
+    waves = {start.wave_run for _, _, start in journals if start and start.wave_run and start.only_task == unit_id}
+    others: dict[str, None] = {}
+    own: dict[str, None] = {}
+    for run_id, events, start in journals:
+        if run_id in waves:  # the wave's own steps move its lane
+            for ev in events:
+                if isinstance(ev, NodeStartedEvent | NodeCompletedEvent) and ev.head:
+                    others[ev.head] = None
+        elif start is not None and start.wave_run in waves:
+            for ev in events:
+                if isinstance(ev, RunStartedEvent) and ev.base_commit:  # cut from the wave lane's head
+                    others[ev.base_commit] = None
+                elif isinstance(ev, NodeCompletedEvent) and ev.base_head:  # landed on the wave lane
+                    (own if start.only_task == unit_id else others)[ev.base_head] = None
+    return list(others), list(own)
 
 
 def list_run_journals(runs_dir: Path) -> list[EventJournal]:

@@ -159,7 +159,7 @@ flowchart LR
   Every task of its package gets the `failure`, `exhausted` or `parked` transition, the unit's later packages keep their board status and do not start, the unit does not land, and the lane stays.
   A task the split leaves out gets `parked` before the first pass, and the other packages run without it ([Parking a task](#parking-a-task)).
 - The tasks of earlier passes keep `success`, and with `land_per: task` the ones that landed on the wave lane get `landed` when the wave lands.
-- A later wave admits the unit's remaining tasks again and runs them in a unit run on the same lane (`lane-<unit id>`), which holds the change of the passes that ended before.
+- A later wave admits the unit's remaining tasks again and runs them in a unit run on the same lane (`lane-<unit id>`), which holds the change of the passes that ended before and no commits of other work ([scheduler.md](scheduler.md#kept-unit-lanes)).
   The unit run splits those tasks anew, on the lane tip.
   A dependency of such a task on a task an earlier unit run of the unit passed counts as met, though the board shows that task as `in_review` until the unit lands.
   When that unit run lands, the tasks the kept lane holds from earlier unit runs land with it, and the wave applies `landed` to them as well.

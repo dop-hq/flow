@@ -90,13 +90,15 @@ def test_an_ended_run_offers_nothing(tmp_path: Path, command: str) -> None:
 def test_a_failed_wave_offers_resume_and_close_but_not_its_failed_unit(tmp_path: Path) -> None:
     workflow = wave_workflow()
     workflow["modules"]["merge"]["cmd"] = "merge"
-    project = make_project(tmp_path, workflow, "T-1")
+    project = make_project(tmp_path, workflow, "T-1", "T-2")
 
-    async def merge_fails(cmd: str, cwd: Path, env: dict[str, str], **_: object) -> ExecResult:
-        return ExecResult(1 if cmd == "merge" else 0)
+    async def wave_merge_fails(cmd: str, cwd: Path, env: dict[str, str], **_: object) -> ExecResult:
+        # the unit's own landing merges; the wave's land flow, on the wave lane, fails
+        return ExecResult(1 if cmd == "merge" and cwd.name.startswith("wave-") else 0)
 
-    outcome = run_wave(project, exec_runner=merge_fails)
+    outcome = run_wave(project, harness=Harness(fail={"T-2"}), exec_runner=wave_merge_fails)
     assert not outcome.ok and not outcome.parked
+    assert {u.unit_id: u.landed for u in outcome.units} == {"T-1": True, "T-2": False}
     service = _service(project, tmp_path)
 
     proposed = _proposed(service, outcome.run_id)
@@ -104,7 +106,7 @@ def test_a_failed_wave_offers_resume_and_close_but_not_its_failed_unit(tmp_path:
     assert set(proposed) == {f"resume-{outcome.run_id}", f"close-{outcome.run_id}"}
     assert proposed[f"resume-{outcome.run_id}"][2] == str(project.workflow.resolve())
 
-    event = RoundEnded(round_id=outcome.run_id, ok=False, units=["T-1"])
+    event = RoundEnded(round_id=outcome.run_id, ok=False, units=["T-1", "T-2"])
     envelope = {"trigger": "wave_completed", "event": event.model_dump(mode="json")}
     # the wave's process still owns its run while it notifies
     with run_lock(project.runs_dir, outcome.run_id):

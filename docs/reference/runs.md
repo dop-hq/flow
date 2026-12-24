@@ -104,9 +104,12 @@ A wave run's `run_started` carries `wave_units`, the units of the wave as the in
 A unit run's `run_started` carries its task (the first of a unit of several), `unit_tasks`, the task IDs of a unit of several tasks in the order of their passes, `wave_run`, the id of the wave run that started it, and `wave_outputs`, the outputs of the wave steps that ended before its pool, which it reads as its own.
 The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run) or `not_started`, and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
 When a unit run parks on an account limit or through an `exec` module's `park_on_exit`, the wave run journals `unit_run_parked`: `node_id`, `unit`, `run_id`, `account`, `until` (when the account frees up, epoch seconds), `wait_seconds`, `reason` (for a non-quota park) and `waits`.
-`waits: true` means the pool waits for that reset and then continues the unit run, which journals another `unit_run_started` with the same `run_id`; `waits: false` means the reset lies beyond `policy.wait_for_reset_up_to_min`, so the pool holds the unit and starts no further one ([scheduler.md](scheduler.md#waves)).
+`waits: true` means the pool waits for that reset and then continues the unit run, which journals another `unit_run_started` with the same `run_id`.
+`waits: false` with an `account` or `until` means the reset lies beyond `policy.wait_for_reset_up_to_min`, so the pool holds the unit and starts no further one; without both, the pool sets the unit aside and goes on with its other units ([scheduler.md](scheduler.md#waves)).
 A held unit whose reset comes within the wait later journals `unit_run_parked` again, with `waits: true`.
-A unit run parked on an account limit has not ended: it journals `unit_run_parked` instead of `unit_run_ended`, and `unit_run_ended` once the continued run ends.
+A parked unit run has not ended: it journals `unit_run_parked` instead of `unit_run_ended`, and `unit_run_ended` once the continued run ends.
+A wave run that skips its land flow because no unit landed journals `land_skipped` (`flow`, `reason`).
+A unit run that leaves commits of other work out of its kept lane journals `lane_commits_left_out` (`lane`, `commits`, `refs`, the refs that keep the lane as it stood) before its first node ([scheduler.md](scheduler.md#kept-unit-lanes)).
 A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`, `met_dod`) for each task of a pass that ended ok, and its `run_completed` lists `landed_tasks`, the tasks the land flow landed.
 A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
 A unit run of several tasks whose pool names a `split` module journals `unit_planned` before its first pass: `source` (`split`), `node_id` (the split node, `<pool flow>/split`), `packages` (each `tasks` in pass order, lead first, and `reason`) and `left_out` (each `task`, `reason`, `kind`).
@@ -361,9 +364,11 @@ Per unit of a pool that had started:
 - An interrupted unit run continues with its sessions (P6), as `dop resume` continues any interrupted run, and counts in the pool's `concurrency`; its unit starts before the units that had not started.
   It keeps the packages its journal recorded (`unit_planned`), whatever the board says now, and runs no split again; a unit run that began its passes before it had a plan runs one package per task ([workflow.md](workflow.md#packages)).
 - A unit that had not started starts under the start rule, and a unit whose dependency did not land does not start.
+- A unit run the pool set aside (parked without an account limit) continues after the pool's other units ([scheduler.md](scheduler.md#waves)).
 
 A wave that you resume and that lands applies `landed` to the tasks of its landed units then, also to those a failed wave gave `failure`.
 A wave that fails again applies `failure` as before.
+A wave in which no unit landed runs no land flow, also on a resume of one that failed in it ([scheduler.md](scheduler.md#waves)).
 
 ## dop move
 
@@ -500,7 +505,7 @@ Each task has an outcome of its own, from its own events:
 
 A task carries the run's `error` when its outcome is the run's, and `criteria_checked` only when it is `completed`.
 A wave run's `Wave steps` entry and the tasks its journal names that did not land have the wave run's outcome.
-A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`, `landed_dirty`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
+A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`, `landed_dirty`, `lane_commits_left_out`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
 Each task's `attempts`, `review_rounds`, `loop_decisions` and `agents` carry `run_id` beside the attempt, and the plain-text report names `(run <run-id>)` beside each attempt and review round.
 Each attempt in `duration_ms.attempts` carries `head`, `dirty`, `cmd` and `exit_code` when journaled, and the plain-text report prints `head <sha12> (clean|dirty)` and, for `exec` attempts, `exit <code>` and `cmd <command>` on the attempt's line.
 Each task's `commit` carries `size`, the `commit_size` its commit node journaled (`files`, `added`, `deleted`), or `null` when the journal holds none; the plain-text report appends `· <files> files +<added> -<deleted>` to the commit line.

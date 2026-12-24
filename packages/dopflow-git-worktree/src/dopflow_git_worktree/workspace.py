@@ -11,6 +11,8 @@ Invariants:
 - keeping only ever *creates* refs (`git update-ref <ref> <sha> ""` fails on an existing ref);
 - a reset (`reset --hard` + `clean -fd`) happens only after keeping succeeded;
 - a restore changes the lane only after keeping succeeded, as a reset does;
+- dropping commits moves the lane only after keeping succeeded and every other commit replayed, and
+  leaves uncommitted work in place (`git reset --keep`);
 - a release removes only a clean worktree whose HEAD the base contains, and deletes its branch with
   `git branch -d`; snapshot and keep refs stay.
 """
@@ -595,6 +597,50 @@ class GitWorktreeProvider:
             self._must(["read-tree", head], ws.path)
         return refs
 
+    def commits_beyond_base(self, ws: Workspace, ref: str = "HEAD") -> list[str]:
+        """The commits `ref` reaches and the base (`ws.base_ref`) does not, parents first; none for
+        a `ref` that does not resolve."""
+        tip = self.rev_parse(ref, ws.path)
+        if tip is None or not ws.base_ref:
+            return []
+        return self._must(["rev-list", "--reverse", "--topo-order", tip, f"^{ws.base_ref}"], ws.path).split()
+
+    def drop_commits(self, ws: Workspace, commits: list[str], label: str) -> list[str]:
+        """Rebuild the lane as its base plus its other commits, without `commits`, and return the
+        refs that keep the lane as it stood. The other commits are replayed as objects first
+        (`git merge-tree`), so a merge commit among them, one that does not apply or an uncommitted
+        change in the way raises `GitError` with the lane unchanged."""
+        branch = self.lane_branch(ws.lane)
+        if self._out(["symbolic-ref", "-q", "--short", "HEAD"], ws.path) != branch:
+            raise GitError(f"the worktree {ws.path} is not on {branch}")
+        new = self.rev_parse(ws.base_ref or "", ws.path)
+        if new is None:
+            raise GitError(f"the base of {ws.path} does not resolve")
+        dropped = set(commits)
+        for commit in self.commits_beyond_base(ws):
+            if commit not in dropped:
+                new = self._replay(ws, commit, new)
+        refs = self.keep(ws, label)  # raises KeepError -> nothing changes
+        self._must(["reset", "--keep", new], ws.path)
+        return refs
+
+    def _replay(self, ws: Workspace, commit: str, onto: str) -> str:
+        """The change of `commit` as a commit on `onto`, with its author, committer and message;
+        `onto` itself when it holds that change already."""
+        short = commit[:12]
+        if len(self._must(["rev-list", "--parents", "-1", commit], ws.path).split()) != 2:
+            raise GitError(f"commit {short} is no commit with one parent and cannot be replayed")
+        res = self._run(["merge-tree", "--write-tree", f"--merge-base={commit}^", onto, commit], ws.path)
+        if res.returncode != 0:
+            raise GitError(f"commit {short} does not apply without the commits left out")
+        tree = res.stdout.split("\n", 1)[0].strip()
+        if tree == self._must(["rev-parse", f"{onto}^{{tree}}"], ws.path):
+            return onto
+        form = "%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%B"
+        fields = self._must(["log", "-1", "--date=raw", f"--format={form}", commit], ws.path).split("\0", 5)
+        env = dict(zip(_COMMIT_IDENTITY, fields, strict=False))
+        return self._must(["commit-tree", tree, "-p", onto, "-m", fields[5]], ws.path, env)
+
     def landing_branch(self, base_name: str) -> str | None:
         """The branch of the base checkout a landing on `base_name` writes: `base_name` itself when
         it is a local branch, else (`HEAD`, a tag, a commit) the branch the base checkout is on;
@@ -662,6 +708,14 @@ class GitWorktreeProvider:
 
 _CHECKOUT_KEY = "Dop-Checkout"
 """The trailer of a snapshot's message that holds `_checkout_state` when it was taken."""
+
+_COMMIT_IDENTITY = (
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+)
 
 _IDENTITY = {
     "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "dopflow"),

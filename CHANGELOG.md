@@ -33,7 +33,11 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   An unexpected or malformed event line of the `claude` runner is skipped.
   An `exec` node ends with its command, also when a background process holds its output open.
   Migration: none for workflows and journals.
-
+- In a wave, a unit run that parks through `park_on_exit` or a spent `retry_on_exit` is set aside: the pool's other units start and land, a resume continues it after them, and the wave run parks once nothing else can run. An account limit beyond the wait still holds the pool.
+  A kept unit lane brings the unit's own commits only: commits an earlier wave lane brought onto it are left out before the unit run starts (journaled `lane_commits_left_out`, the lane as it stood kept on `refs/dop/kept`), and a unit whose own work cannot be replayed without them fails, naming them.
+  A wave run in which no unit landed skips its land flow (journaled `land_skipped`) and ends ok.
+  Nothing needs migrating. A wave run that failed while landing with no landed unit ends ok on `dop resume`.
+  An older dopflow cannot read a journal that holds `land_skipped` or `lane_commits_left_out`.
 - A node whose session ends on an account limit decides by the reset of the window that blocks the account, so a spent weekly limit hands over (or parks until the weekly reset) instead of waiting for the five-hour window.
   A resume with `--harness <other> --on-harness-switch park` waits for the node's account and reserves a slot, so `max_concurrent` holds.
   With `policy.wait_for_reset_up_to_min: 0` the pool of a wave holds a parked unit run instead of waiting for any reset.
@@ -77,6 +81,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 - `{{attempt.start_head}}` names the lane's HEAD from when the node first started since it last completed. `dopflow.yaml`'s `rebase` compares against it, so a rebase repeated after a crash still triggers the land gate.
   Migration: a copy of that `rebase` command takes `before={{attempt.start_head}}`, falling back to `git rev-parse HEAD`.
+
+- `WorkspaceProvider` gains the optional methods `commits_beyond_base(ws, ref)` and `drop_commits(ws, commits, label)`, and the contract kit checks that they come together.
+  `CONTRACT_VERSION` is `4.4` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.3` keep loading.
+  Nothing needs migrating: a provider without them takes a kept lane over as it is.
 
 - `WorkspaceProvider` gains the optional methods `restore(ws, ref, label)`, `landing_branch(base_name)` and `landing_checkout(branch)`, and the contract kit checks them.
   `CONTRACT_VERSION` is `4.3` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.2` keep loading.

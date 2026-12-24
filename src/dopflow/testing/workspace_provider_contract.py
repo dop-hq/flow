@@ -139,6 +139,27 @@ def check_restore_returns_to_a_snapshot_when_supported(case: WorkspaceProviderCo
     assert provider.head(ws) == head
 
 
+def check_drops_commits_only_as_a_pair_when_supported(case: WorkspaceProviderContractCase, tmp_path: Path) -> None:
+    """Optional `commits_beyond_base` and `drop_commits` come together: a fresh lane holds no commit
+    beyond its base, an unknown ref none either, and dropping none keeps the lane's files."""
+    provider, base_ref = case.make_provider(_fresh(tmp_path, "drop"))
+    beyond = getattr(provider, "commits_beyond_base", None)
+    drop = getattr(provider, "drop_commits", None)
+    if beyond is None and drop is None:
+        return
+    assert beyond is not None and drop is not None, "commits_beyond_base and drop_commits must be provided together"
+    ws = provider.acquire("lane-drop", base_ref)
+    assert beyond(ws, "HEAD") == [], "a fresh lane holds no commit beyond its base"
+    assert beyond(ws, "0" * 40) == [], "a ref that does not resolve holds no commit"
+    wip = ws.path / "contract-wip.txt"
+    wip.write_text("wip\n", encoding="utf-8")
+    head = provider.head(ws)
+    refs = drop(ws, [], "contract-drop")
+    assert isinstance(refs, list) and refs, "drop_commits keeps the lane's work first"
+    assert wip.read_text(encoding="utf-8") == "wip\n", "uncommitted work stays in the lane"
+    assert provider.head(ws) == head
+
+
 def check_landing_checkout_has_the_landing_branch_when_supported(
     case: WorkspaceProviderContractCase, tmp_path: Path
 ) -> None:
@@ -226,6 +247,7 @@ WORKSPACE_PROVIDER_CONTRACT_CHECKS: list[Callable[[WorkspaceProviderContractCase
     check_reports_head_and_snapshot,
     check_keeps_and_resets_without_losing_work,
     check_restore_returns_to_a_snapshot_when_supported,
+    check_drops_commits_only_as_a_pair_when_supported,
     check_landing_checkout_has_the_landing_branch_when_supported,
     check_release_reports_a_lane_release_when_supported,
     check_disposable_copy_isolates_writes_when_supported,

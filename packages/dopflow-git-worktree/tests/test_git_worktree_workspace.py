@@ -576,3 +576,52 @@ def test_untracked_files_are_kept_when_show_untracked_files_is_no(tmp_path: Path
     assert kept == ["refs/dop/kept/untracked-reset-wip"]
     assert _git(repo, "show", f"{kept[0]}:new.txt") == "keep me"
     assert not new_file.exists()
+
+
+def _commit(ws: Workspace, name: str, text: str, message: str) -> str:
+    (ws.path / name).write_text(text, encoding="utf-8")
+    _git(ws.path, "add", name)
+    _git(ws.path, "commit", "-q", "--author", "Ada <ada@example.com>", "-m", message)
+    return _git(ws.path, "rev-parse", "HEAD")
+
+
+def test_drop_commits_rebuilds_the_lane_from_its_other_commits_and_keeps_uncommitted_work(tmp_path: Path) -> None:
+    provider, _ = _lane(tmp_path)
+    ws = provider.acquire("lane", "main")
+    foreign = _commit(ws, "foreign.txt", "other\n", "foreign work")
+    own = _commit(ws, "own.txt", "mine\n", "own work\n\nwith a body")
+    (ws.path / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+    assert provider.commits_beyond_base(ws) == [foreign, own]
+    assert provider.commits_beyond_base(ws, foreign) == [foreign]
+
+    kept = provider.drop_commits(ws, [foreign], "run-lane")
+
+    assert _git(ws.path, "log", "--format=%s|%an", "main..HEAD") == "own work|Ada"
+    assert _git(ws.path, "log", "-1", "--format=%B") == "own work\n\nwith a body"
+    assert _git(ws.path, "symbolic-ref", "--short", "HEAD") == "dop/lane"
+    assert not (ws.path / "foreign.txt").exists() and (ws.path / "own.txt").read_text() == "mine\n"
+    assert (ws.path / "wip.txt").read_text(encoding="utf-8") == "unsaved\n"
+    assert own in [_git(ws.path, "rev-parse", ref) for ref in kept]
+
+
+@pytest.mark.parametrize("case", ["builds on a dropped commit", "merge commit", "uncommitted change in the way"])
+def test_drop_commits_leaves_the_lane_alone_when_it_cannot(tmp_path: Path, case: str) -> None:
+    provider, _ = _lane(tmp_path)
+    ws = provider.acquire("lane", "main")
+    foreign = _commit(ws, "foreign.txt", "other\n", "foreign work")
+    if case == "builds on a dropped commit":
+        _commit(ws, "foreign.txt", "changed\n", "own work")
+    elif case == "merge commit":
+        _git(ws.path, "checkout", "-q", "-b", "side")
+        _commit(ws, "side.txt", "side\n", "side work")
+        _git(ws.path, "checkout", "-q", "dop/lane")
+        _git(ws.path, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    else:
+        (ws.path / "foreign.txt").write_text("edited\n", encoding="utf-8")
+    head = provider.head(ws)
+    state = _state(ws.path)
+
+    with pytest.raises(GitError):
+        provider.drop_commits(ws, [foreign], "run-lane")
+
+    assert provider.head(ws) == head and _state(ws.path) == state

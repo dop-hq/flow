@@ -121,6 +121,7 @@ from dopflow.journal import (
     EventJournal,
     JournalEvent,
     LandedDirtyEvent,
+    LaneCommitsLeftOutEvent,
     NodeSkippedEvent,
     PolicyChangedEvent,
     PoolEndedEvent,
@@ -1774,7 +1775,8 @@ def _log_printer(
             | WorkDiscardedEvent
             | NodeSkippedEvent
             | RouteFallbackEvent
-            | LandedDirtyEvent,
+            | LandedDirtyEvent
+            | LaneCommitsLeftOutEvent,
         ):
             err_console.print(f"[yellow]warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
 
@@ -1992,6 +1994,8 @@ def _print_wave(outcome: WaveOutcome) -> None:
         highlight=False,
         soft_wrap=True,
     )
+    if outcome.land_skipped:
+        console.print(escape(outcome.land_skipped), highlight=False, soft_wrap=True)
     if outcome.error:
         err_console.print(f"[red]error:[/red] {escape(outcome.error)}", highlight=False, soft_wrap=True)
     if outcome.board_error:
