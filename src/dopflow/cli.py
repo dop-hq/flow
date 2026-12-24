@@ -133,6 +133,7 @@ from dopflow.journal import (
     WorkDiscardedEvent,
     WorkflowChangedEvent,
     attempt_ref,
+    check_run_id,
     close_run,
     current_node,
     find_latest_run,
@@ -146,7 +147,6 @@ from dopflow.journal import (
     open_pool_pass,
     open_unit_runs,
     read_state,
-    run_id_time,
     run_order_key,
     runner_label,
     scheduler_alive,
@@ -3545,6 +3545,14 @@ def feedback_command(
     )
 
 
+def _require_run_id(option: str, value: str) -> None:
+    try:
+        check_run_id(value, option)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from None
+
+
 @app.command("compare")
 def compare_command(
     experiment: Annotated[
@@ -3597,6 +3605,7 @@ def compare_command(
     dirs = runs_dir or [_default_runs_dir(None, repo=repo, policy=policy)]
     journals = merge_journals(dirs)
     if after is not None:
+        _require_run_id("--after", after)
         journals = [j for j in journals if run_order_key(j.run_id) > run_order_key(after)]
     if last is not None:
         journals = journals[-last:]
@@ -3777,11 +3786,7 @@ def report_command(
         err_console.print("[red]Error:[/red] pass run ids or --since, not both")
         raise typer.Exit(code=2)
     if since is not None:
-        if run_id_time(since) is None:
-            err_console.print(
-                f"[red]Error:[/red] --since {since} is no run id (20261209-1429-9fda or 20261209T142905Z-9fdadbad)"
-            )
-            raise typer.Exit(code=2)
+        _require_run_id("--since", since)
         # an id whose directory holds no journal names only its minute: every run of that minute
         since_key = journal_order_key(runs_dir / since)
         journals = [j for j in list_run_journals(runs_dir) if journal_order_key(j.run_dir) >= since_key]

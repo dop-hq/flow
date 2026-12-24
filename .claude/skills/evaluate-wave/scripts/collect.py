@@ -29,7 +29,7 @@ from dopflow.audit import _parse_trailer
 from dopflow.cli import _default_runs_dir, _load_optional_policy
 from dopflow.compare import compare
 from dopflow.feedback import read_feedback
-from dopflow.journal import _RENAMED_FIELDS, EventJournal, run_order_key
+from dopflow.journal import _RENAMED_FIELDS, EventJournal, check_run_id, run_order_key
 from dopflow.report import unit_tasks
 
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -715,9 +715,18 @@ def main() -> None:
     runs_dir = _default_runs_dir(
         Path(a.runs_dir) if a.runs_dir else None, repo=repo, policy=Path(a.policy) if a.policy else None
     ).resolve()
+    def _bound(option: str, value: str | None) -> tuple[datetime, str] | None:
+        if value is None:
+            return None
+        try:
+            check_run_id(value, option)
+        except ValueError as exc:
+            p.error(str(exc))
+        return run_order_key(value)
+
     # both run id forms order by the UTC time they name (dopflow.journal.run_order_key), not as strings
-    after = run_order_key(a.after) if a.after else None
-    until = run_order_key(a.until) if a.until else None
+    after = _bound("--after", a.after)
+    until = _bound("--until", a.until)
     ids = a.runs or sorted(
         (
             d.name for d in runs_dir.iterdir()

@@ -142,6 +142,9 @@ def test_report_since_orders_by_utc_time(tmp_path: Path) -> None:
     assert since("20261210-1431") == [NEW_ID]
     bad = runner.invoke(app, ["report", "--since", "yesterday", "--runs-dir", str(runs_dir)])
     assert bad.exit_code == 2
+    assert "--since" in bad.output
+    assert "yesterday" in bad.output
+    assert "is no run id" in bad.output
 
 
 def _wf() -> WorkflowSpec:

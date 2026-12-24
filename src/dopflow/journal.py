@@ -86,6 +86,14 @@ def run_order_key(run_id: str) -> tuple[datetime, str]:
     return (run_id_time(run_id) or _NO_TIME, run_id)
 
 
+def check_run_id(run_id: str, option: str | None = None) -> str:
+    """Return `run_id` when it names a run time, else raise `ValueError`."""
+    if run_id_time(run_id) is None:
+        prefix = f"{option} " if option else ""
+        raise ValueError(f"{prefix}{run_id} is no run id (20261209-1429-9fda or 20261209T142905Z-9fdadbad)")
+    return run_id
+
+
 def attempt_ref(
     run_id: str | None, task_id: str | None, node: str, attempt: int
 ) -> str:
