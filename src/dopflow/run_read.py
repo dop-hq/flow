@@ -28,7 +28,9 @@ from dopflow.journal import (
     NodeFailedEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
+    RouteFallbackEvent,
     RunStartedEvent,
+    WhenEvaluatedEvent,
     attempt_ref,
     node_key,
     runner_label,
@@ -76,7 +78,9 @@ class AttemptRead(BaseModel):
     `node_id` is `<flow>/<step>`; `ref` is the attempt reference `<run>/<task>/<step>#<attempt>`
     (ADR-0001 terms), and `runner` the runner beside it (`claude:sonnet`), None for a node no agent
     ran. Starts that continue an interrupted attempt fold into it: `started_at` is its first start,
-    `ended_at` its end, None while it runs or waits. `cost_usd` is the measured cost, None when no
+    `ended_at` its end, None while it runs or waits. `last_event_at` is the time of the last event that
+    belongs to it: its end, or for an attempt without one the latest start, wait or other event of it,
+    which is where an attempt whose process is gone stopped. `cost_usd` is the measured cost, None when no
     runner reported one; `cost_usd_estimated` dopflow's estimate apart from it. `waiting` says what
     a waiting attempt waits for, `resets_at` the account's reset (epoch seconds) when one is known.
     `edge` is the edge taken after the attempt ended, if any. `has_prompt` and `has_log` say whether
@@ -96,6 +100,7 @@ class AttemptRead(BaseModel):
     status: AttemptStatus = "running"
     started_at: str
     ended_at: str | None = None
+    last_event_at: str | None = None
     duration_ms: int = 0
     runner: str | None = None
     account: str | None = None
@@ -124,8 +129,9 @@ class AttemptRead(BaseModel):
 class RunRead(BaseModel):
     """A run as its journal tells it: its status (as `dop status` reconstructs it), its tasks (the
     unit's tasks in pass order, or the one task), the wave run that started it (`wave_run`, None
-    for a wave run or a run outside a wave), totals and every attempt in start order. `waiting`
-    says what the run's latest waiting node waits for. `experiments` holds each task's arms,
+    for a wave run or a run outside a wave), totals and every attempt in start order. `last_event_at`
+    is the time of the last event in its journal, whichever step it belongs to. `waiting` says what
+    the run's latest waiting node waits for. `experiments` holds each task's arms,
     `{<task>: {<experiment>: <arm>}}`, as `dop report` lists them: the arm policy.yaml assigned and
     the latest value of each `experiment.<name>` output. A unit run of several tasks that planned
     its passes lists its `packages` in pass order and the tasks its split `left_out` (each parked)."""
@@ -139,6 +145,7 @@ class RunRead(BaseModel):
     landed_tasks: list[str] = Field(default_factory=list)
     started_at: str | None = None
     finished_at: str | None = None
+    last_event_at: str | None = None
     cost_usd: float | None = None
     cost_usd_estimated: float | None = None
     tokens: int = 0
@@ -390,6 +397,17 @@ def _add(total: float | None, part: float | None) -> float | None:
     return (total or 0.0) + part
 
 
+def _mark_last_event(ev: JournalEvent, latest: dict[str, AttemptRead]) -> None:
+    """Set `last_event_at` of the open attempt `ev` belongs to, if any. A `when:` decision and a route
+    fallback come before a start, so they belong to no attempt that already runs."""
+    node_id = getattr(ev, "node_id", None)
+    if node_id is None or isinstance(ev, WhenEvaluatedEvent | RouteFallbackEvent):
+        return
+    rec = latest.get(node_key(node_id, getattr(ev, "task_id", None)))
+    if rec is not None and rec.ended_at is None and getattr(ev, "attempt", rec.attempt) == rec.attempt:
+        rec.last_event_at = ev.ts
+
+
 def _attempts(
     run_id: str,
     run_dir: Path,
@@ -401,6 +419,7 @@ def _attempts(
     latest: dict[str, AttemptRead] = {}  # node key -> its latest attempt
     meta: dict[int, tuple[str | None, str | None, str | None]] = {}  # id(attempt) -> (harness, log_path, model)
     for ev in events:
+        _mark_last_event(ev, latest)
         if isinstance(ev, NodeStartedEvent):
             key = node_key(ev.node_id, ev.task_id)
             current = latest.get(key)
@@ -429,6 +448,7 @@ def _attempts(
                 attempt=ev.attempt,
                 ref=attempt_ref(run_id, ev.task_id, ev.step_id, ev.attempt),
                 started_at=ev.ts,
+                last_event_at=ev.ts,
                 runner=runner_label(ev.harness, ev.model),
                 account=ev.account,
                 effort=ev.effort,
@@ -536,6 +556,7 @@ def _run(journal: EventJournal) -> RunRead:
         landed_tasks=list(state.landed_tasks),
         started_at=state.started_at,
         finished_at=state.finished_at,
+        last_event_at=events[-1].ts if events else None,
         cost_usd=cost_usd,
         cost_usd_estimated=cost_usd_estimated,
         tokens=tokens,

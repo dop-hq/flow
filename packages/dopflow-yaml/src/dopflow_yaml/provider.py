@@ -24,7 +24,7 @@ class YamlTaskProvider:
     """File-backed TaskProvider reading/writing a simple `tasks.yaml` list."""
 
     name = "yaml"
-    contract_version = "4.4"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.5"  # dopflow.plugin contract this adapter is built against
     capabilities: ClassVar[set[str]] = {"can_create", "can_sync"}
 
     def __init__(self, path: Path) -> None:

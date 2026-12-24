@@ -96,7 +96,7 @@ class GitWorktreeProvider:
     """`WorkspaceProvider` creating one git worktree per lane under `<repo>/.dopflow/worktrees/`."""
 
     name = "git-worktree"
-    contract_version = "4.4"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.5"  # dopflow.plugin contract this adapter is built against
 
     def __init__(
         self,

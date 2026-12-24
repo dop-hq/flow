@@ -64,6 +64,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `RunRead` and `AttemptRead` gain an optional `last_event_at`: the time of the last event in the run's journal, and of the last event that belongs to the attempt. It tells a companion when a run whose process is gone stopped.
+  `CONTRACT_VERSION` is `4.5` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.4` keep loading.
+  Nothing needs migrating.
+
 - `run_completed` lists the board transitions the run owes (`board_owed`), and `dop run` and `dop resume` write the ones a crash or a failing board left out. A failed `success` or `landed` write leaves the run's outcome alone and prints as `board error:`. `board_transition` gains `applied`, `owed_from` and `superseded`. Runs journaled without `board_owed` owe nothing.
 
 - `dopflow.plugin` exports `read_events` with the event classes a companion reads (`RunStartedEvent`, `NodeStartedEvent`, `NodeWaitingEvent`, `NodeCompletedEvent`, `NodeFailedEvent`, `UnitRunParkedEvent`, `UnitRunEndedEvent`, `RunCompletedEvent`, `RunClosedEvent`), `read_report` with the data of `dop report`, and `run_is_live`.

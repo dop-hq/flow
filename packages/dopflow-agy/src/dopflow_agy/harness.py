@@ -413,7 +413,7 @@ class AgyHarness:
     """`RunnerAdapter` for the Antigravity CLI (solo: no subagents)."""
 
     name = "agy"
-    contract_version = "4.4"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.5"  # dopflow.plugin contract this adapter is built against
     supports_subagents = False
     applies_sandbox = True
     withholds_credentials = True

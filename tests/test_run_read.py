@@ -157,6 +157,44 @@ def test_a_waiting_attempt_says_what_it_waits_for(runs: Path) -> None:
     assert (last.status, last.waiting, last.resets_at) == ("waiting", "quota 99%", 1_800_000_000)
 
 
+def _at(ts: str) -> str:
+    return f"2026-12-01T10:{ts}.000000Z"
+
+
+def test_a_run_that_dies_while_an_attempt_waits_tells_when_its_last_event_was(runs: Path) -> None:
+    _write(runs / UNIT, _event("node_waiting", "09:30", node_id="build/implement", task_id="T-1", reason="quota 99%"))
+    run = read_run(runs, UNIT)
+    first, gate, second = run.attempts
+    assert run.finished_at is None and run.last_event_at == _at("09:30")
+    assert (second.ended_at, second.last_event_at) == (None, _at("09:30"))
+    # an ended attempt keeps its end, whatever follows of its step
+    assert [first.last_event_at, gate.last_event_at] == [first.ended_at, gate.ended_at] == [_at("05:00"), _at("06:00")]
+
+
+def test_a_run_that_dies_after_a_resume_tells_when_its_last_event_was(runs: Path) -> None:
+    second = read_run(runs, UNIT).attempts[-1]  # started 06:01, waited 06:30, continued 09:00
+    assert (second.started_at, second.last_event_at) == (_at("06:01"), _at("09:00"))
+    _write(runs / UNIT, _event("session_bound", "09:02", node_id="build/implement", task_id="T-1", session_id="s"))
+    assert read_run(runs, UNIT).attempts[-1].last_event_at == _at("09:02")
+
+
+def test_an_event_of_another_attempt_does_not_move_an_open_attempts_last_event(runs: Path) -> None:
+    _write(
+        runs / UNIT,
+        _event("route_fallback", "10:00", node_id="build/implement", task_id="T-1", route="task", account="b", reason="busy"),
+        _start("implement", "10:01", attempt=3),
+        _event("snapshot_taken", "10:02", node_id="build/implement", task_id="T-1", module="implement", attempt=2, ref="r"),
+    )
+    run = read_run(runs, UNIT)
+    assert [a.last_event_at for a in run.attempts[-2:]] == [_at("09:00"), _at("10:01")]
+    assert run.last_event_at == _at("10:02")
+
+
+def test_a_wave_run_tells_its_last_event_though_it_belongs_to_no_attempt(runs: Path) -> None:
+    wave = read_wave(runs)
+    assert wave is not None and wave.wave.attempts == [] and wave.wave.last_event_at == _at("00:02")
+
+
 def test_an_attempts_prompt_is_read_as_it_was_sent_and_none_for_an_exec_attempt(runs: Path) -> None:
     assert read_attempt_prompt(runs, UNIT, "build/implement", 1, "T-1") == "Build it."
     assert read_attempt_prompt(runs, UNIT, "build/gate", 1, "T-1") is None
