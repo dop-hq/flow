@@ -153,7 +153,7 @@ modules:
   # agent commit: `commit-message` writes the message, `commit-with-message` commits it (use both, in this order)
   commit-message:
     type: agent
-    requires: "llm(task:mechanical)"
+    requires: "llm(commit)"
     access: read-only
     session: fresh
     prompt: prompts/commit-message.md
@@ -168,7 +168,7 @@ modules:
   # trailer as scripts/commit.sh writes it; the lane's other commits stay
   lane-commit-message:
     type: agent
-    requires: "llm(task:mechanical)"
+    requires: "llm(commit)"
     access: read-only
     session: fresh
     prompt: prompts/lane-commit-message.md
@@ -181,7 +181,7 @@ modules:
   # commit modules for repairs inside `land` (runs for both unit lanes and the wave lane, so no task.*)
   land-commit-message:
     type: agent
-    requires: "llm(task:mechanical)"
+    requires: "llm(commit)"
     access: read-only
     session: fresh
     prompt: prompts/land-commit-message.md

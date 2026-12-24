@@ -19,6 +19,7 @@ accounts:
         standard: gemini-4-neon-high
         reasoning: gemini-4-neon-high
       repair: gemini-4-neon-medium
+      commit: gemini-helium-medium
 
   claude-sub:
     harness: claude
@@ -34,6 +35,7 @@ accounts:
         standard: opus-high
         reasoning: opus-high
       repair: opus-medium
+      commit: haiku-medium
 
   agy-claude:
     harness: agy
@@ -50,6 +52,7 @@ accounts:
         standard: claude-opus-5-5-high
         reasoning: claude-opus-5-5-high
       repair: claude-sonnet-5-5-medium
+      commit: claude-sonnet-5-5-low
 
 # a route is a list of accounts (policy.prefer applies) or {accounts, prefer}; prefer chooses among
 # the free accounts: order, least-busy, least-headroom or most-headroom
@@ -61,6 +64,7 @@ routes:
   "review:standard": { accounts: [claude-sub, agy-claude, agy-gemini], prefer: most-headroom }
   "review:reasoning": { accounts: [claude-sub, agy-claude, agy-gemini], prefer: most-headroom }
   repair: [claude-sub, agy-gemini, agy-claude]
+  commit: [agy-gemini, claude-sub, agy-claude]
 
 experiments:
   exp-agy-solo-vs-claude-seats:
