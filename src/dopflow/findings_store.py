@@ -7,6 +7,9 @@ Loop-backed review nodes supply their residual set through `LoopEndedEvent.open_
 whenever the node starts again on resume). Non-loop review nodes and aborted runs that never
 reached `loop_ended` fall back to the node's latest `*.findings` output across completed and failed
 attempts, excluding entries that a later `*.verdicts` output answered with `verdict: "fixed"`.
+
+A collect also brings the records of the file up to date with their journals: the latest verdict,
+and `resolved` once no run that saw a finding leaves it open. It never writes `triage`.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import os
 import re
 import tempfile
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -116,6 +120,13 @@ class CollectedFinding(BaseModel):
     occurrences: list[FindingOccurrence] = Field(default_factory=list)
     verdict: FindingVerdict | None = None
     triage: TriageState = Field(default_factory=TriageState)
+    resolved: bool = False
+    """No run that saw the finding leaves it open."""
+
+    @property
+    def withdrawn(self) -> bool:
+        """Resolved before a person triaged it, so it is not offered as new."""
+        return self.resolved and self.triage.status == "new" and self.triage.updated_at is None
 
 
 class CollectResult(BaseModel):
@@ -123,6 +134,8 @@ class CollectResult(BaseModel):
 
     added: int
     merged: int
+    updated: int
+    """Records already in the file whose verdict or `resolved` changed."""
     existing: int
     total: int
     runs_scanned: int
@@ -277,13 +290,24 @@ def _optional_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def collect_from_journal(
-    journal: EventJournal,
-    *,
-    severities: set[str] | None,
-    nodes: set[str] | None,
-) -> list[CollectedFinding]:
-    """Collect residual findings from one run journal.
+@dataclass
+class _RunFindings:
+    """What one run journal says about findings."""
+
+    open: list[tuple[str, CollectedFinding]]
+    """`(node_id, finding)` for every finding the run leaves open."""
+    verdicts: dict[str, FindingVerdict]
+    """The latest verdict by `dedup_key`, also for findings the run no longer leaves open."""
+
+
+def _dedup_key_of(finding: dict[str, Any]) -> str:
+    return make_dedup_key(
+        str(finding.get("file") or ""), _optional_int(finding.get("line")), str(finding.get("body") or "")
+    )
+
+
+def _read_run_findings(journal: EventJournal) -> _RunFindings | None:
+    """The findings of one run journal, or None when it holds no event.
 
     Mirrors `journal.reconstruct_state` for loop state: a new `NodeStartedEvent` clears any
     earlier `LoopEndedEvent` for that `(task_id, node_id)`. Findings in `LoopEndedEvent.open_findings`
@@ -293,13 +317,14 @@ def collect_from_journal(
     """
     events = journal.read_events()
     if not events:
-        return []
+        return None
 
     run_id = journal.run_id
     latest_log_path: dict[tuple[str | None, str], str] = {}
     latest_verdict: dict[tuple[str | None, str], tuple[int, FindingVerdict]] = {}
     open_loop_by_node: dict[tuple[str | None, str], tuple[int, str, list[dict[str, Any]]]] = {}
     fallback_by_node: dict[tuple[str | None, str], tuple[int, str, list[dict[str, Any]]]] = {}
+    delivered: list[tuple[str | None, dict[str, Any]]] = []
 
     for seq, ev in enumerate(events):
         if isinstance(ev, NodeStartedEvent):
@@ -331,19 +356,15 @@ def collect_from_journal(
                             ),
                         )
                 elif is_findings_key(out_key):
-                    fallback_by_node[key] = (
-                        seq,
-                        ev.ts,
-                        [item for item in value if isinstance(item, dict)],
-                    )
+                    items = [item for item in value if isinstance(item, dict)]
+                    delivered += [(ev.task_id, item) for item in items]
+                    fallback_by_node[key] = (seq, ev.ts, items)
 
         elif isinstance(ev, LoopEndedEvent):
             key = (ev.task_id, ev.node_id)
-            open_loop_by_node[key] = (
-                seq,
-                ev.ts,
-                [item for item in ev.open_findings if isinstance(item, dict)],
-            )
+            items = [item for item in ev.open_findings if isinstance(item, dict)]
+            delivered += [(ev.task_id, item) for item in items]
+            open_loop_by_node[key] = (seq, ev.ts, items)
 
     candidates: list[tuple[str | None, str, int, str, dict[str, Any], bool]] = []
     for (task_id, node_id), (seq, ts, items) in open_loop_by_node.items():
@@ -355,16 +376,8 @@ def collect_from_journal(
         for finding in items:
             candidates.append((task_id, node_id, seq, ts, finding, False))
 
-    collected: list[CollectedFinding] = []
+    collected: list[tuple[str, CollectedFinding]] = []
     for task_id, node_id, finding_seq, ts, finding, from_loop_ended in candidates:
-        node_name = short_node(node_id)
-        if nodes and node_name not in nodes and node_id not in nodes:
-            continue
-
-        severity = str(finding.get("severity") or "").lower()
-        if severities is not None and severity not in severities:
-            continue
-
         fid_raw = finding.get("id")
         finding_id: str | None = str(fid_raw) if fid_raw is not None else None
         verdict_entry = latest_verdict.get((task_id, finding_id)) if finding_id is not None else None
@@ -382,37 +395,65 @@ def collect_from_journal(
         file_path = normalize_file(str(finding.get("file") or ""))
         line_no = _optional_int(finding.get("line"))
         actionable = finding.get("actionable", True) is not False
-        dedup_key = make_dedup_key(file_path, line_no, body)
+        severity = str(finding.get("severity") or "").lower()
+        dedup_key = _dedup_key_of(finding)
         occ = FindingOccurrence(run_id=run_id, found_at=ts)
 
-        collected.append(
-            CollectedFinding(
-                id=make_finding_id(dedup_key),
-                dedup_key=dedup_key,
-                severity=severity or "unknown",
-                actionable=actionable,
-                file=file_path,
-                line=line_no,
-                body=body,
-                source=FindingSource(
-                    run_id=run_id,
-                    task=task_id,
-                    node=node_name,
-                    finding_id=finding_id,
-                    found_at=ts,
-                ),
-                last_seen=FindingLastSeen(
-                    run_id=run_id,
-                    found_at=ts,
-                    count=1,
-                ),
-                occurrences=[occ],
-                verdict=verdict,
-                triage=TriageState(),
-            )
+        record = CollectedFinding(
+            id=make_finding_id(dedup_key),
+            dedup_key=dedup_key,
+            severity=severity or "unknown",
+            actionable=actionable,
+            file=file_path,
+            line=line_no,
+            body=body,
+            source=FindingSource(
+                run_id=run_id,
+                task=task_id,
+                node=short_node(node_id),
+                finding_id=finding_id,
+                found_at=ts,
+            ),
+            last_seen=FindingLastSeen(run_id=run_id, found_at=ts, count=1),
+            occurrences=[occ],
+            verdict=verdict,
+            triage=TriageState(),
         )
+        collected.append((node_id, record))
 
-    return collected
+    verdicts: dict[str, tuple[int, FindingVerdict]] = {}
+    for task_id, finding in delivered:
+        answer = latest_verdict.get((task_id, str(finding.get("id"))))
+        dedup = _dedup_key_of(finding)
+        if answer is not None and (dedup not in verdicts or answer[0] > verdicts[dedup][0]):
+            verdicts[dedup] = answer
+    return _RunFindings(open=collected, verdicts={k: v for k, (_, v) in verdicts.items()})
+
+
+def _select_open(
+    run: _RunFindings,
+    *,
+    severities: set[str] | None,
+    nodes: set[str] | None,
+) -> list[CollectedFinding]:
+    """The open findings of `run` that pass the severity and node filters."""
+    return [
+        finding
+        for node_id, finding in run.open
+        if (not nodes or finding.source.node in nodes or node_id in nodes)
+        and (severities is None or finding.severity in severities)
+    ]
+
+
+def collect_from_journal(
+    journal: EventJournal,
+    *,
+    severities: set[str] | None,
+    nodes: set[str] | None,
+) -> list[CollectedFinding]:
+    """Collect the findings one run journal leaves open, filtered by severity and node."""
+    run = _read_run_findings(journal)
+    return _select_open(run, severities=severities, nodes=nodes) if run else []
 
 
 def _record_occurrences(record: CollectedFinding) -> dict[tuple[str, str], FindingOccurrence]:
@@ -533,6 +574,51 @@ def merge_collected(
     return records, added, merged
 
 
+def _refresh_records(
+    records: Sequence[CollectedFinding],
+    runs_dir: Path,
+    scanned: dict[str, _RunFindings],
+) -> None:
+    """Set verdict and `resolved` of every record that a scanned run saw, from the runs that saw it.
+
+    A record stays unresolved while one of those runs leaves it open. A run whose journal cannot be
+    read may leave it open, so it does not resolve the record either.
+    """
+    runs: dict[str, _RunFindings | None] = dict(scanned)
+    open_keys: dict[str, set[str]] = {}
+
+    for record in records:
+        sightings = sorted(_record_occurrences(record), key=lambda sighting: sighting[1])
+        sighted = list(dict.fromkeys(run_id for run_id, _ in sightings))
+        if not any(run_id in scanned for run_id in sighted):
+            continue
+        held = unknown = False
+        latest: FindingVerdict | None = None
+        for run_id in sighted:
+            if run_id not in runs:
+                try:
+                    runs[run_id] = _read_run_findings(EventJournal(runs_dir / run_id))
+                except (OSError, ValueError):
+                    runs[run_id] = None
+            run = runs[run_id]
+            if run is None:
+                unknown = True
+                continue
+            if run_id not in open_keys:
+                open_keys[run_id] = {finding.dedup_key for _, finding in run.open}
+            held = held or record.dedup_key in open_keys[run_id]
+            latest = run.verdicts.get(record.dedup_key, latest)
+        # The same answer given again keeps the node and log that first gave it.
+        if latest is not None and (
+            record.verdict is None or (record.verdict.status, record.verdict.reason) != (latest.status, latest.reason)
+        ):
+            record.verdict = latest.model_copy(deep=True)
+        if held:
+            record.resolved = False
+        elif not unknown:
+            record.resolved = True
+
+
 def collect_into_file(
     runs_dir: Path,
     output_path: Path,
@@ -543,7 +629,10 @@ def collect_into_file(
     nodes: set[str] | None = None,
     dry_run: bool = False,
 ) -> CollectResult:
-    """Scan selected journals under `runs_dir`, merge into `output_path`, and write atomically."""
+    """Scan selected journals under `runs_dir`, merge into `output_path`, and write atomically.
+
+    The file is written when a record was added or changed, or does not exist yet.
+    """
     journals = select_run_journals(runs_dir, run_ids=run_ids, since=since)
     existing = load_findings(output_path)
     existing_count = len(existing)
@@ -551,9 +640,13 @@ def collect_into_file(
     incoming: list[CollectedFinding] = []
     warnings: list[str] = []
     scanned = 0
+    read: dict[str, _RunFindings] = {}
     for journal in journals:
         try:
-            incoming.extend(collect_from_journal(journal, severities=severities, nodes=nodes))
+            run = _read_run_findings(journal)
+            if run is not None:
+                read[journal.run_id] = run
+                incoming.extend(_select_open(run, severities=severities, nodes=nodes))
             scanned += 1
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             if run_ids:
@@ -561,12 +654,18 @@ def collect_into_file(
             warnings.append(f"skipped {journal.run_id}: {exc}")
 
     records, added, merged = merge_collected(existing, incoming)
-    if not dry_run and (added > 0 or merged > 0 or not output_path.exists()):
+    _refresh_records(records, runs_dir, read)
+    updated = sum(
+        (before.verdict, before.resolved) != (after.verdict, after.resolved)
+        for before, after in zip(existing, records, strict=False)
+    )
+    if not dry_run and (records != existing or not output_path.exists()):
         write_findings_atomic(output_path, records)
 
     return CollectResult(
         added=added,
         merged=merged,
+        updated=updated,
         existing=existing_count,
         total=len(records),
         runs_scanned=scanned,

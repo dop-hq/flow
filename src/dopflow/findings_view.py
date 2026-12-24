@@ -27,7 +27,9 @@ _CANCELLED = object()
 
 
 def format_status(rec: CollectedFinding) -> str:
-    """Compact triage status cell: task ID when linked, else status name."""
+    """Compact triage status cell: task ID when linked, `resolved` when withdrawn, else status name."""
+    if rec.withdrawn:
+        return "resolved"
     if rec.triage.status == "task" and rec.triage.task:
         return rec.triage.task
     return rec.triage.status
@@ -56,7 +58,7 @@ def matches_filter(
     nodes: set[str] | None = None,
 ) -> bool:
     """Whether `rec` passes status, search, severity, and node filters."""
-    st = rec.triage.status
+    st = "resolved" if rec.withdrawn else rec.triage.status
     if status_filter == "open" and st not in ("new", "skipped"):
         return False
     if status_filter not in ("open", "all") and st != status_filter:
@@ -451,7 +453,7 @@ def _run_tui(
             if idx == cursor:
                 attr = _curses.color_pair(5) if _curses.has_colors() else _curses.A_REVERSE
             elif _curses.has_colors():
-                st = rec.triage.status
+                st = "resolved" if rec.withdrawn else rec.triage.status
                 if st == "new":
                     attr = _curses.color_pair(1)
                 elif st == "skipped":

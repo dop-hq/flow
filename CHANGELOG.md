@@ -29,6 +29,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- `dop findings collect` updates the records it already holds: a verdict given after the first collect is stored, and a finding no run leaves open any more is `resolved` and no longer offered as new.
+  `triage` stays as you set it.
+  Migration: none; the next collect updates the records of the runs it scans.
+
 - Only a continued session keeps the outputs it delivered.
   After a takeover, a restart or a fresh session in place of an unknown session id, the node counts the new session's outputs alone and fails when a required one is missing.
   Migration: none for workflows and journals.

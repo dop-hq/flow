@@ -4072,7 +4072,8 @@ def findings_collect_command(
     mode = " (dry-run)" if result.dry_run else ""
     typer.echo(
         f"findings collect{mode}: scanned {result.runs_scanned} run(s) -> "
-        f"+{result.added} new, {result.merged} merged, {result.existing} existing, "
+        f"+{result.added} new, {result.merged} merged, {result.updated} updated, "
+        f"{result.existing} existing, "
         f"{result.total} total ({result.output})"
     )
 

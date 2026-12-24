@@ -789,8 +789,8 @@ A wave run ID expands to include the unit runs it started.
 - `--since <run-id|timestamp>`: scan only runs started at or after that run ID or ISO-8601 timestamp (cannot be combined with explicit run IDs).
 - `--severity <list>`: comma-separated severities to collect, or `all` (default `low`).
 - `--node <name>`: filter to specific review node names (repeatable; matches either the full node ID or its last segment).
-- `--dry-run`: print what would be added or merged without writing.
-- `--json`: print `{added, merged, existing, total, runs_scanned, output, dry_run, warnings}`.
+- `--dry-run`: print what would be added, merged or updated without writing.
+- `--json`: print `{added, merged, updated, existing, total, runs_scanned, output, dry_run, warnings}`; `updated` counts the records already in the file whose `verdict` or `resolved` changed.
 
 Residual detection follows the journal semantics:
 
@@ -800,9 +800,20 @@ Residual detection follows the journal semantics:
   Re-occurrences record their `(run_id, found_at)` sighting and update `last_seen` (`run_id`, `found_at`, `count`) without altering existing `triage` fields.
 - Each record preserves `actionable`, attaches any matching fixing-agent `verdict` (with its `node` and `log_path` from `node_started`), and starts with `triage.status` set to `new`.
 
+A run you collect from may still be in progress, so every collect brings the records its runs saw up to date, from all runs that saw them:
+
+- `verdict` is the one of the latest of those runs that answers the finding, also when it arrives after the first collect; the same answer given again keeps its first `node` and `log_path`.
+- `resolved` is true when none of those runs leaves the finding open, such as after a fix and a clean review, and false again when one delivers it anew.
+  A run whose journal cannot be read does not resolve a finding.
+- `triage` is never changed.
+  A `resolved` record that nobody triaged is not offered as new: its status shows as `resolved`, and only `--filter all` lists it.
+  A record you triaged keeps its status and filters.
+
+The file is written only when a record is added or changes, or does not exist yet.
+
 ### `dop findings list`, `mark` and `view`
 
-- `dop findings list [path]` prints matching findings as a table or JSON (`--json`), with `--filter` (`open`, `all`, `new`, `skipped`, `task`, `rejected`; default `open`, which shows `new` and `skipped`), `--search`, `--severity`, `--node` and `--limit`.
+- `dop findings list [path]` prints matching findings as a table or JSON (`--json`), with `--filter` (`open`, `all`, `new`, `skipped`, `task`, `rejected`; default `open`, which shows `new` and `skipped` without the `resolved` records nobody triaged), `--search`, `--severity`, `--node` and `--limit`.
 - `dop findings mark <id> --status <new|skipped|task|rejected>` updates one finding's triage state atomically (reloading and merging from disk first so concurrent `collect` writes are kept); `--status task` requires `--task <id>`, and `--reason` records an optional note.
 - `dop findings view [path]` opens an interactive curses table viewer with `--filter`, `--search`, `--dump` (static table) and `--limit`.
   When `--dump` is set, stdin or stdout is not a TTY, or curses is unavailable, it prints a static table and exits.

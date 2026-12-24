@@ -527,3 +527,142 @@ def test_findings_path_precedence_and_helpers(tmp_path: Path, monkeypatch: pytes
     assert format_location(merged[0]) == "a.py:1"
     assert format_verdict(merged[0]) == "-"
     assert len(filter_records(merged, status_filter="open", severities={"low"}, nodes={"review"})) == 2
+
+
+def _review_round(ts: str, *findings: dict[str, Any]) -> NodeCompletedEvent:
+    return NodeCompletedEvent(
+        ts=ts, node_id="unit/review", task_id="TASK-1", outputs={"review.findings": list(findings)}
+    )
+
+
+def _verdict(ts: str, verdict: str, reason: str | None = None) -> NodeCompletedEvent:
+    entry = {"id": "F1", "verdict": verdict, "reason": reason}
+    return NodeCompletedEvent(
+        ts=ts, node_id="unit/implement", task_id="TASK-1", outputs={"implement.verdicts": [entry]}
+    )
+
+
+def _clean_end(ts: str) -> LoopEndedEvent:
+    return LoopEndedEvent(
+        ts=ts,
+        node_id="unit/review",
+        task_id="TASK-1",
+        flow="unit",
+        step_id="review",
+        attempt=2,
+        reason="no_blocking",
+        outcome="pass",
+        open_findings=[],
+    )
+
+
+_NIT = {"id": "F1", "file": "a.py", "line": 1, "severity": "low", "body": "Nit"}
+
+
+def _open_run(tmp_path: Path) -> tuple[Path, Path, EventJournal]:
+    """A run still in progress whose review delivered one finding, collected once."""
+    runs = tmp_path / "runs"
+    out = tmp_path / "findings.jsonl"
+    journal = _write_events(
+        runs,
+        "20261224-1000-a001",
+        [
+            RunStartedEvent(ts="2026-12-24T10:00:00Z", run_id="20261224-1000-a001", workflow="wf", entry="unit"),
+            _review_round("2026-12-24T10:01:00Z", _NIT),
+        ],
+    )
+    assert collect_into_file(runs, out).added == 1
+    return runs, out, journal
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_finding_collected_during_a_run_and_fixed_later_is_not_offered_as_new(
+    tmp_path: Path, answered: bool
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    if answered:
+        journal.append(_verdict("2026-12-24T10:02:00Z", "fixed"))
+    journal.append(_review_round("2026-12-24T10:03:00Z"))
+    journal.append(_clean_end("2026-12-24T10:03:01Z"))
+
+    res = collect_into_file(runs, out)
+    assert (res.added, res.merged, res.updated, res.total) == (0, 0, 1, 1)
+    rec = load_findings(out)[0]
+    assert rec.resolved is True
+    assert rec.triage.status == "new" and rec.triage.updated_at is None
+    assert (rec.verdict.status if rec.verdict else None) == ("fixed" if answered else None)
+    for status in ("open", "new"):
+        assert filter_records([rec], status_filter=status) == []
+    assert filter_records([rec], status_filter="all") == [rec]
+    assert format_status(rec) == "resolved"
+
+
+def test_late_rejection_is_stored(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+
+    res = collect_into_file(runs, out)
+    assert (res.added, res.merged, res.updated) == (0, 0, 1)
+    rec = load_findings(out)[0]
+    assert rec.verdict is not None
+    assert (rec.verdict.status, rec.verdict.reason) == ("rejected", "by design")
+    assert rec.resolved is False
+
+
+@pytest.mark.parametrize("status", ["new", "skipped", "task", "rejected"])
+def test_collect_keeps_the_triage_a_person_entered_on_a_resolved_finding(tmp_path: Path, status: Any) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    _, marked = update_triage_atomic(out, load_findings(out)[0].id, status=status, task="TASK-9", reason="mine")
+    journal.append(_clean_end("2026-12-24T10:03:00Z"))
+
+    collect_into_file(runs, out)
+    rec = load_findings(out)[0]
+    assert rec.triage == marked.triage
+    assert rec.resolved is True
+    assert filter_records([rec], status_filter=status) == [rec]
+    assert format_status(rec) == ("TASK-9" if status == "task" else status)
+
+
+def test_resolved_finding_that_a_review_delivers_again_is_offered_again(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "fixed"))
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is True
+
+    journal.append(_review_round("2026-12-24T10:03:00Z", _NIT))
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is False
+
+
+def test_finding_another_run_leaves_open_or_cannot_show_stays_unresolved(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    other = _write_events(
+        runs,
+        "20261224-1100-b002",
+        [
+            RunStartedEvent(ts="2026-12-24T11:00:00Z", run_id="20261224-1100-b002", workflow="wf", entry="unit"),
+            _review_round("2026-12-24T11:01:00Z", _NIT),
+        ],
+    )
+    collect_into_file(runs, out)
+    journal.append(_clean_end("2026-12-24T10:03:00Z"))
+
+    collect_into_file(runs, out, run_ids=[journal.run_id])
+    assert load_findings(out)[0].resolved is False
+
+    other.events_path.unlink()
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is False
+
+
+def test_collect_that_changes_nothing_does_not_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+    collect_into_file(runs, out)
+
+    def refuse(*args: Any) -> None:
+        raise AssertionError("wrote the findings file")
+
+    monkeypatch.setattr("dopflow.findings_store.write_findings_atomic", refuse)
+    res = collect_into_file(runs, out)
+    assert (res.added, res.merged, res.updated) == (0, 0, 0)
