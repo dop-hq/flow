@@ -1077,6 +1077,9 @@ def test_detached_run_and_resume_forward_concurrency(
     class FakeProc:
         pid = 1
 
+        def poll(self) -> int:
+            return 0
+
     def popen(argv: list[str], **_: Any) -> FakeProc:
         argvs.append(argv)
         return FakeProc()

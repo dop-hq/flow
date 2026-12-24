@@ -173,11 +173,14 @@ Outputs print as summaries, paths relative to the run directory, and lines are c
 ## dop run --detach
 
 `dop run --detach` and `dop resume --detach` start the scheduler, or for a wave workflow the wave run, as `dop run --log` (or `dop resume --log`) in a new session, print its pid and log file, and return.
+They report it as started once it has registered itself in `<runs-dir>/scheduler.json`, and wait for that as long as it takes.
+A scheduler that ends before it registers, for example on a wave run that a failed wave run blocks, is not reported as started: the command prints the last 20 lines of its log and the log file, and exits with the scheduler's exit code.
+That code is `0` when there is nothing to start, as for a wave whose intake admits no task.
 The scheduler has no controlling terminal and its stdin is closed, so it keeps running when the calling shell ends.
 Its stdout and stderr go to `<runs-dir>/scheduler-<utc-time>-<caller-pid>.log`; `--log-full` is passed on.
 `<runs-dir>/scheduler.json` names its pid, so `dop status` and `dop tail` follow it as they follow an attached scheduler; [`dop stop`](#dop-stop) stops it.
 `--detach` refuses `--only`, which runs one task without the scheduler.
-It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task`, or another scheduler alive on the runs directory exits 1 without starting one.
+It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task`, a `--harness` that is not installed, or another scheduler alive on the runs directory exits 1 without starting one.
 Without `--detach`, the scheduler runs in the calling process.
 
 ## dop status

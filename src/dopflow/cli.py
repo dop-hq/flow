@@ -388,6 +388,13 @@ def _load_run_harnesses(pol: PolicySpec | None, harness: str | None) -> None:
         load_harness(name)
 
 
+def _load_start_harnesses(pol: PolicySpec | None, harness: str | None) -> None:
+    """`_load_run_harnesses` for a start, which refuses a `--harness` that is not installed."""
+    if harness:
+        load_harness(harness)  # raises for a name that is not installed
+    _load_run_harnesses(pol, harness)
+
+
 def _route_override(
     pol: PolicySpec | None, prefer: str | None, routes: list[str] | None, allow_harnesses: list[str] | None = None
 ) -> RouteOverride | None:
@@ -1522,8 +1529,8 @@ def run(
             "--detach",
             help=(
                 "Start the scheduler in a new session, without a terminal and with stdin closed, "
-                "print its pid and log file and return; the scheduler keeps running when the "
-                "calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log."
+                "print its pid and log file and return once it has registered; the scheduler keeps running "
+                "when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log."
             ),
         ),
     ] = False,
@@ -1654,7 +1661,7 @@ def run(
         notifiers = _load_policy_notifiers(pol)
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         ws_provider = _workspace_provider(repo, policy)
-        _load_run_harnesses(pol, harness)
+        _load_start_harnesses(pol, harness)
         override = _route_override(pol, prefer, routes, allow_harnesses)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
@@ -1900,7 +1907,7 @@ def _run_wave(
         notifiers = _load_policy_notifiers(pol)
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
-        _load_run_harnesses(pol, harness)
+        _load_start_harnesses(pol, harness)
         override = _route_override(pol, prefer, routes, allow_harnesses)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
@@ -2016,7 +2023,7 @@ def _scheduler_setup(
     WorkflowSpec, PolicySpec | None, TaskProvider, WorkspaceProvider, SandboxProvider | None, list[str] | None
 ]:
     """Load what the scheduler needs: workflow, policy, task board, workspace, sandbox, withheld
-    credentials; the harnesses it can route to (`_load_run_harnesses`); and that `--prefer`,
+    credentials; the harnesses it can route to (`_load_start_harnesses`); and that `--prefer`,
     `--route` and `--allow-harness` fit the policy.
 
     A setup that fails prints `run setup failed` and exits 1.
@@ -2030,7 +2037,7 @@ def _scheduler_setup(
         sandbox = _load_policy_sandbox(pol)
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
-        _load_run_harnesses(pol, harness)
+        _load_start_harnesses(pol, harness)
         _route_override(pol, prefer, routes, allow_harnesses)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
@@ -2158,6 +2165,9 @@ def _start_detached(
 ) -> None:
     """Start `dop <command>` with --log as a scheduler in a new session and print its pid and log file.
 
+    Returns once that scheduler has registered itself in `<runs-dir>/scheduler.json`. One that ends
+    before it does prints the end of its log and exits with its exit code.
+
     The scheduler gets no controlling terminal and a closed stdin; stdout and stderr go to
     `<runs-dir>/scheduler-<time>.log`. It runs in the current directory with the same options;
     `<runs-dir>/scheduler.json` names its pid, so dop status and dop tail follow it.
@@ -2238,8 +2248,38 @@ def _start_detached(
             start_new_session=True,
             close_fds=True,
         )
-    console.print(f"scheduler started detached: pid {proc.pid}", highlight=False, soft_wrap=True)
+    code = _await_registration(proc, runs_dir, before=other)
+    if code is None:
+        console.print(f"scheduler started detached: pid {proc.pid}", highlight=False, soft_wrap=True)
+        console.print(f"log: {log_path}", highlight=False, soft_wrap=True)
+        return
+    tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-_DETACH_LOG_LINES:]
+    for line in tail:
+        err_console.print(line, markup=False, highlight=False, soft_wrap=True)
+    code = code if code >= 0 else 128 - code  # a signal reads as a shell reports it
+    err_console.print(f"scheduler did not start: exit {code}", highlight=False, soft_wrap=True)
     console.print(f"log: {log_path}", highlight=False, soft_wrap=True)
+    raise typer.Exit(code=code)
+
+
+_DETACH_LOG_LINES = 20
+
+
+def _await_registration(
+    proc: subprocess.Popen[bytes], runs_dir: Path, *, before: dict[str, Any] | None
+) -> int | None:
+    """Wait until the detached scheduler has written `scheduler.json` or has ended. None once it has
+    registered, also when it has ended since; else its exit code. `before` is the state found
+    before it started, which a reused pid does not count."""
+    while True:
+        code = proc.poll()
+        # read after the poll, so what an ended child wrote counts
+        state = read_state(runs_dir)
+        if state is not None and state != before and state.get("pid") == proc.pid:
+            return None
+        if code is not None:
+            return code
+        time.sleep(0.05)
 
 
 @app.command()
@@ -2363,8 +2403,8 @@ def resume(
             "--detach",
             help=(
                 "Start the scheduler in a new session, without a terminal and with stdin closed, "
-                "print its pid and log file and return; the scheduler keeps running when the "
-                "calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log."
+                "print its pid and log file and return once it has registered; the scheduler keeps running "
+                "when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log."
             ),
         ),
     ] = False,

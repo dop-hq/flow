@@ -148,7 +148,7 @@ dop run [OPTIONS] [workflow]
 - `--accept-changes`: Accept configuration changes since an interrupted run started when resuming under resume.on_change: stop
 - `--log`: Print each journal event live, one line each: node start with runner, model and session log path; completion with duration, tokens, cost and outputs; failures, denials, edges taken. The runner's own stream stays in the session log file named on the node's start line. Outputs print as summaries, paths relative to the run directory, lines cut to the terminal width.
 - `--log-full`: Like --log, but print declared outputs whole as JSON and never cut a line.
-- `--detach`: Start the scheduler in a new session, without a terminal and with stdin closed, print its pid and log file and return; the scheduler keeps running when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log.
+- `--detach`: Start the scheduler in a new session, without a terminal and with stdin closed, print its pid and log file and return once it has registered; the scheduler keeps running when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log.
 
 ## `dop resume`
 
@@ -176,7 +176,7 @@ dop resume [OPTIONS] [workflow]
 - `--log-full`: Like --log, with outputs whole, as dop run --log-full
 - `--no-land`: Do not run the scheduler.land flow in this run; the lane stays as it is
 - `--accept-changes`: Accept configuration changes since an interrupted run started when resuming under resume.on_change: stop
-- `--detach`: Start the scheduler in a new session, without a terminal and with stdin closed, print its pid and log file and return; the scheduler keeps running when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log.
+- `--detach`: Start the scheduler in a new session, without a terminal and with stdin closed, print its pid and log file and return once it has registered; the scheduler keeps running when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log.
 
 ## `dop stop`
 

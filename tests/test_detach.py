@@ -37,6 +37,12 @@ def _setup(tmp_path: Path, cmd: str) -> tuple[Path, Path, Path]:
     return wf_file, tasks_file, tmp_path / "runs"
 
 
+def _register(runs_dir: Path, pid: int, *, started: int) -> None:
+    """Write `scheduler.json` as a scheduler that started, ran and ended does."""
+    state = {"pid": pid, "started_at": f"{started}", "stopped_at": f"{started}", "units": {}}
+    (runs_dir / "scheduler.json").write_text(json.dumps(state), encoding="utf-8")
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -102,10 +108,14 @@ def test_detach_forwards_the_options_and_returns(tmp_path: Path, monkeypatch: py
     class FakeScheduler:
         pid = 4242
 
+        def poll(self) -> None:
+            return None
+
     def fake_popen(argv: list[str], **kw: Any) -> Any:
         if argv[0] == "git":
             return real_popen(argv, **kw)
         started.append({"argv": argv, **kw})
+        _register(runs_dir, FakeScheduler.pid, started=len(started))
         return FakeScheduler()
 
     monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
@@ -134,10 +144,14 @@ def test_detach_refuses_interactive_on_detached_fail_and_warns_for_skip(
     class FakeScheduler:
         pid = 4243
 
+        def poll(self) -> None:
+            return None
+
     def fake_popen(argv: list[str], **kw: Any) -> Any:
         if argv[0] == "git":
             return real_popen(argv, **kw)
         started.append(argv)
+        _register(runs_dir, FakeScheduler.pid, started=len(started))
         return FakeScheduler()
 
     monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
@@ -197,10 +211,14 @@ def test_detach_checks_the_interactive_steps_of_a_wave_workflow_on_run_and_resum
     class FakeScheduler:
         pid = 4244
 
+        def poll(self) -> None:
+            return None
+
     def fake_popen(argv: list[str], **kw: Any) -> Any:
         if argv[0] == "git":
             return real_popen(argv, **kw)
         started.append(argv)
+        _register(runs_dir, FakeScheduler.pid, started=len(started))
         return FakeScheduler()
 
     monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
@@ -303,3 +321,76 @@ def test_detach_refuses_what_the_scheduler_refuses(tmp_path: Path, monkeypatch: 
     res = CliRunner().invoke(app, ["run", str(wf_file), *base])
     assert res.exit_code == 1 and "units.by" in res.output, res.output
     assert not list(runs_dir.glob("scheduler-*.log"))
+
+
+_POSIX = pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")
+
+
+def _detach_args(wf_file: Path, tasks_file: Path, runs_dir: Path) -> list[str]:
+    # the child inherits the current directory; a policy of its own keeps the host's out
+    policy = tasks_file.parent / "policy.yaml"
+    policy.write_text("accounts: {}\n", encoding="utf-8")
+    args = [str(wf_file), "--tasks", str(tasks_file), "--repo", str(tasks_file.parent)]
+    return [*args, "--runs-dir", str(runs_dir), "--policy", str(policy), "--detach"]
+
+
+@_POSIX
+@pytest.mark.usefixtures("pool_order")
+def test_detach_reports_a_child_that_is_refused_over_an_open_failed_wave(tmp_path: Path) -> None:
+    tasks_file = tmp_path / "tasks.yaml"
+    tasks_file.write_text(yaml.safe_dump({"tasks": [{"id": "T-1", "title": "T-1", "status": "ready"}]}), encoding="utf-8")
+    wf_file = tmp_path / "wave.yaml"
+    wf_file.write_text(
+        yaml.safe_dump(
+            {
+                "name": "detach-wave",
+                "entry": "wave",
+                "tasks": {"provider": "yaml"},
+                "scheduler": {"land": "land"},
+                "modules": {
+                    "work": {"type": "exec", "cmd": "true"},
+                    "check": {"type": "exec", "cmd": "false"},
+                    "merge": {"type": "exec", "cmd": "true"},
+                },
+                "flows": {
+                    "wave": [{"id": "lanes", "type": "pool", "items": "wave.units", "run": "unit"}, {"use": "check"}],
+                    "unit": [{"use": "work"}],
+                    "land": [{"use": "merge"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runs_dir = tmp_path / "runs"
+    args = _detach_args(wf_file, tasks_file, runs_dir)
+    first = CliRunner().invoke(app, ["run", *args[:-1]])
+    assert first.exit_code == 1, first.output
+
+    res = CliRunner().invoke(app, ["run", *args])
+
+    assert res.exit_code == 1, res.output
+    assert "started detached" not in res.output
+    assert "failed and is neither landed nor closed" in res.output
+    assert f"log: {runs_dir.resolve()}" in res.output
+
+
+@_POSIX
+@pytest.mark.parametrize(
+    ("script", "code"), [("echo boom; exit 3", 3), ("echo nothing to do", 0)], ids=["refused", "nothing-to-run"]
+)
+def test_detach_returns_the_exit_code_of_a_child_that_never_registers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, code: int
+) -> None:
+    wf_file, tasks_file, runs_dir = _setup(tmp_path, "true")
+    real_popen = subprocess.Popen
+
+    def child(argv: list[str], **kw: Any) -> Any:
+        return real_popen(argv if argv[0] == "git" else ["sh", "-c", script], **kw)
+
+    monkeypatch.setattr(cli.subprocess, "Popen", child)
+
+    res = CliRunner().invoke(app, ["run", *_detach_args(wf_file, tasks_file, runs_dir)])
+
+    assert res.exit_code == code, res.output
+    assert "started detached" not in res.output
+    assert script.split()[1].rstrip(";") in res.output

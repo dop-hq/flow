@@ -9,7 +9,7 @@ Any other key the format does not declare fails loading, and the error names it 
 
 Commands to see it:
 
-- `dop validate <workflow.yaml> --policy <policy.yaml>` checks the policy file.
+- `dop validate <workflow.yaml> --policy <policy.yaml>` checks the policy file, and warns about each account whose harness is not installed.
 - `dop schema policy` prints the JSON Schema of `policy.yaml`, published at `https://dop-hq.github.io/flow/schemas/v1/policy.schema.json`; reference it the same way as the workflow schema ([workflow.md](workflow.md)).
 - `dop plan <workflow.yaml>` shows per node the account, harness, model and effort it would get, the experiment arm, the extra settings of its account, the accounts' quota state, the enforcement, and each node's lock and its count.
 
@@ -180,6 +180,7 @@ When every account is blocked, the node waits for the soonest reset ([scheduler.
 
 `dop run --harness <name>` overrides routing: the router considers only the accounts whose harness is `<name>`, those in the route list first, then the others in declaration order.
 With no such account, the node runs on that harness with its default model and no account.
+A `dop run` or `dop resume` with a `<name>` that is not installed stops before any task changes its status and lists the installed harnesses.
 An override skips experiments.
 
 ### Conditional branches (`after`) and fallback accounts (`fallback`)

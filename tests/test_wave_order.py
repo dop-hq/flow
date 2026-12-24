@@ -171,6 +171,9 @@ def test_a_detached_wave_run_passes_order_to_the_process_it_starts(
     class FakeProc:
         pid = 1
 
+        def poll(self) -> int:
+            return 0
+
     def popen(argv: list[str], **_: Any) -> FakeProc:
         argvs.append(argv)
         return FakeProc()

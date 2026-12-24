@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from dopflow.conditions import condition_names
-from dopflow.harnesses import adapter_for
+from dopflow.harnesses import adapter_for, available_harnesses
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.paths import runtime_suffixes
+from dopflow.plugins import missing_provider_message
 from dopflow.schema import (
     ENGINE_DEFINED_OUTPUTS,
     EXPERIMENT_PREFIX,
@@ -589,7 +590,7 @@ def _unappliable_efforts(policy: PolicySpec) -> list[str]:
 def validate_policy(wf: WorkflowSpec, policy: PolicySpec) -> ValidationReport:
     """Errors: a kind and tier an agent module can request that no route covers, and a route
     account that declares no model for it (`models[kind][tier]`, ADR-0001 P2). Warnings include an
-    `opt_in` account that no route lists. A node that requests
+    `opt_in` account that no route lists, and an account whose harness is not installed. A node that requests
     `{{task.tier}}` can request every tier the policy's route and model keys name. A model
     entry's effort that its harness cannot apply is an error. A policy
     experiment whose name a declared output `experiment.<name>` also takes is an error."""
@@ -646,7 +647,11 @@ def validate_policy(wf: WorkflowSpec, policy: PolicySpec) -> ValidationReport:
                 f"'experiment.{name}': a task has one arm per experiment; rename one of them"
             )
     routed = {name for route in policy.routes.values() for name in route.all_accounts()}
+    installed = available_harnesses()
     for account_name, account in policy.accounts.items():
+        if account.harness not in installed:
+            problem = missing_provider_message("harness", account.harness, installed)
+            report.warning(f"account '{account_name}': {problem}")
         if account.opt_in and account_name not in routed:
             report.warning(
                 f"account '{account_name}' is opt_in and no route lists it, so --allow-harness "

@@ -510,6 +510,9 @@ def test_a_detached_scheduler_gets_the_options_it_was_started_with(
     class FakeProc:
         pid = 1
 
+        def poll(self) -> int:
+            return 0
+
     def popen(argv: list[str], **_: Any) -> FakeProc:
         argvs.append(argv)
         return FakeProc()
@@ -556,6 +559,9 @@ def test_allow_harness_reaches_dop_plan_and_a_detached_scheduler(tmp_path: Path,
 
     class FakeProc:
         pid = 1
+
+        def poll(self) -> int:
+            return 0
 
     def popen(argv: list[str], **_: Any) -> FakeProc:
         argvs.append(argv)
@@ -610,6 +616,9 @@ def test_dop_resume_forwards_route_override_options(tmp_path: Path, monkeypatch:
 
     class FakeProc:
         pid = 1
+
+        def poll(self) -> int:
+            return 0
 
     def popen(argv: list[str], **_: Any) -> FakeProc:
         argvs.append(argv)
