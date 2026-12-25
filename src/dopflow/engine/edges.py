@@ -200,8 +200,11 @@ class EdgeMixin(EngineHost):
             )
 
         if edge.goto:
-            if edge.session == "resume":
-                run.force_resume_nodes.add(node_key(f"{flow_name}/{edge.goto}", task.id))
+            target = node_key(f"{flow_name}/{edge.goto}", task.id)
+            if edge.session is None:
+                run.edge_sessions.pop(target, None)
+            else:
+                run.edge_sessions[target] = edge.session
             return index_by_id[edge.goto]
 
         assert edge.call is not None

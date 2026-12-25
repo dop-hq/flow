@@ -144,8 +144,7 @@ class AgentMixin(EngineHost):
             after_account=run.after_account(kind, default=impl_model),
         )
 
-        want_resume_session = nkey in run.force_resume_nodes
-        run.force_resume_nodes.discard(nkey)
+        want_resume_session = (run.edge_sessions.pop(nkey, None) or mod.session) == "resume"
 
         # what a restart of this attempt goes back to: a resumed attempt's is journaled
         start = (
@@ -165,12 +164,12 @@ class AgentMixin(EngineHost):
         prev_route = (
             interrupted_rec.route
             if interrupted_rec is not None and interrupted_rec.route is not None
-            else (live_routes.get(nkey) or run.replay.first_route(nkey) if want_resume_session else None)
+            else (live_routes.get(nkey) if want_resume_session else None)
         )
         prev_session = (
             interrupted_rec.session_id
             if interrupted_rec is not None
-            else (live_sessions.get(nkey) or run.replay.last_session(nkey) if want_resume_session else None)
+            else (live_sessions.get(nkey) if want_resume_session else None)
         )
         prev_log = interrupted_rec.log_path if interrupted_rec is not None else None
 
@@ -236,10 +235,10 @@ class AgentMixin(EngineHost):
                 if problem:
                     log.warning("task %s, node %s: label 'impl-model:%s' %s", task.id, nid, impl_model, problem)
             route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
-            resume_session_id = prev_session if (mod.session == "resume" or want_resume_session) else None
+            resume_session_id = prev_session if want_resume_session else None
 
-        # The follow-up goes only to a session that really continues on its own account: a goto with
-        # `session: resume` re-entered the node, or `dop resume` continues an attempt that sent it.
+        # The follow-up goes only to a session that really continues on its own account: the node runs
+        # again with `session: resume`, or `dop resume` continues an attempt that sent it.
         # A takeover, a restart and a fresh start already left `resume_session_id` or `switch_mode` unset.
         prompt_kind: Literal["resume"] | None = None
         continues = switch_mode in ("continue", "park") and resume_session_id is not None
@@ -255,7 +254,7 @@ class AgentMixin(EngineHost):
         withheld = withheld_credentials(mod.type, mod.access, self.withheld)
 
         def journal_started() -> None:
-            live_routes[nkey] = route
+            run.bind_route(nkey, route)
             run.record_account(kind, route.account)
             journal.append(
                 NodeStartedEvent(

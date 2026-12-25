@@ -135,9 +135,12 @@ Module keys:
   Each rerun adds a `# exit N: retry i/max` line to the node's log, and the attempt's end event records the last run's exit code.
   When the command still ends with a listed code after `max` reruns, the node parks the run exactly as `park_on_exit` does, so a code that says the machine and not the work was at fault never reaches an `on_fail` edge.
   A code is not listed in both `retry_on_exit` and `park_on_exit`.
-- `resume_prompt` (`agent` only): a second prompt, a file name or inline text like `prompt`, sent in place of `prompt` when the node's session continues after a `goto` with `session: resume` ([Prompts](#prompts)).
+- `resume_prompt` (`agent` only): a second prompt, a file name or inline text like `prompt`, sent in place of `prompt` when the node runs again and continues its session ([Prompts](#prompts)).
 - `prompt_source`: where the prompt file is read from (default `workflow`, see [Prompts](#prompts)).
-- `session`: `fresh` (default) starts a new session per attempt; `resume` continues the node's previous session.
+- `session`: `fresh` (default) starts a new session per attempt; `resume` continues the node's previous session whenever the node runs again in the run.
+  A `session` on the `goto` edge that sends the flow back to the node wins over the module's for that attempt ([Edges and loops](#edges-and-loops)).
+  A first attempt has no previous session and starts a new one.
+  A session belongs to its harness and account, so a node that moves to another one (`--harness`, a takeover or restart after an account limit) starts a new session.
 - `residual_findings`: what happens to the findings an `on_findings` loop of this review leaves open (below `min_severity`, with `actionable: false`, or still open when it ends with `exhausted: pass`).
   `note` (default) posts them as one board note at the end of the run; `ignore` leaves them in the journal only.
 
@@ -573,7 +576,7 @@ modules:
 The engine sends `resume_prompt` in place of `prompt` only when all of these hold:
 
 - the module has a `resume_prompt`;
-- an `on_fail` or `on_findings` edge with `goto` and `session: resume` sent the flow back to the node;
+- the node runs again with `session: resume`, from the `goto` edge that sent the flow back or else from the module;
 - the node's session id is resumed on the account it started on.
 
 Every other start sends the full `prompt`: a first attempt, a takeover or restart on another account (including one after an account limit), and the fresh session after the runner no longer knows the session id (`resume_failed`).
@@ -742,7 +745,8 @@ When the earlier run's commits are no longer in the lane, the run warns, journal
 Further keys:
 
 - `then: <step>`: with `call`, where the flow continues once the called flow ends ok.
-- `session: resume`: with `goto`, the target step continues its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)).
+- `session`: with `goto`, `resume` makes the target step continue its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)); `fresh` starts a new session.
+  It wins over the target module's `session`, which decides for an edge without one.
 - `when`: an expression; the edge is taken only when it holds, and a resume keeps the decision ([When a condition is decided](#when-a-condition-is-decided)).
 - `park: true`: on an `on_fail` edge with `call`, the run parks on the failing step instead of failing when the called module or flow fails, or when the edge was already taken `max` times ([Parking on a failed step](#parking-on-a-failed-step)).
 

@@ -1,4 +1,4 @@
-"""A module's `resume_prompt` goes to a node whose session continues after a `goto` with
+"""A module's `resume_prompt` goes to a node that runs again and continues its session with
 `session: resume`; every other start sends the full `prompt`."""
 
 from __future__ import annotations

@@ -16,7 +16,7 @@ RUN_STATE_ARGS = {
     "replay",
     "cursors",
     "outputs",
-    "force_resume_nodes",
+    "edge_sessions",
     "edge_counts",
     "live_sessions",
     "live_routes",

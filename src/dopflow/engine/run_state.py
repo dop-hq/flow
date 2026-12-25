@@ -20,6 +20,7 @@ from dopflow.journal import (
     when_key,
 )
 from dopflow.protocols import Task, Workspace
+from dopflow.schema import SessionMode
 
 
 def met_agent_criteria(task: Task, review_criteria: Any, *, package: bool = False) -> MetCriteria:
@@ -151,13 +152,15 @@ class LiveRun:
     """Node keys of the module steps whose latest attempt failed or sent the walk back with findings.
     Such a step runs when the walk comes to it again, whatever its `when:` says."""
     outputs: dict[str, Any] = field(default_factory=dict)
-    force_resume_nodes: set[str] = field(default_factory=set)
-    """Node keys whose next attempt resumes their session (`session: resume` on an edge)."""
+    edge_sessions: dict[str, SessionMode] = field(default_factory=dict)
+    """Per node key, the `session` of the `goto` edge that sent the walk back to it; it wins over the
+    module's `session` for the node's next attempt."""
     edge_counts: dict[str, int] = field(default_factory=dict)
     """Cumulative edges taken per `<node key>:<edge kind>`. Counts start from the task's carried
     rounds (seeded on fresh and resumed passes alike), and a resume re-takes the journaled edges on
     top of them so `max` holds across resumes and across runs."""
     live_sessions: dict[str, str] = field(default_factory=dict)
+    """Per node key, the latest session on the node's route."""
     live_routes: dict[str, StickyRoute] = field(default_factory=dict)
     route_history: list[tuple[str, str | None]] = field(default_factory=list)
     """`(kind, account)` of each agent node that ran or replayed in this run, in execution order."""
@@ -173,6 +176,14 @@ class LiveRun:
     pool_passes: dict[str, int] = field(default_factory=dict)
     """Per pool step (`<flow>/<step id>`), how many times the walk has run it: the wave journal's
     pass of that number, when it has one, is what a resume continues."""
+
+    def bind_route(self, nkey: str, route: StickyRoute) -> None:
+        """Take `route` as the one node `nkey` runs on. A session belongs to its harness and account,
+        so a change of either drops the node's session."""
+        old = self.live_routes.get(nkey)
+        if old is not None and (old.harness, old.account) != (route.harness, route.account):
+            self.live_sessions.pop(nkey, None)
+        self.live_routes[nkey] = route
 
     def record_account(self, kind: str, account: str | None) -> None:
         """Record that an agent node of route `kind` ran on `account` (or None without an account)."""

@@ -36,6 +36,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   `dop reset` refuses an id the board does not know.
   Migration: close an interrupted run journaled under another spelling with `dop close <run-id>`, and run `dop reset` again for a reset recorded under one.
 
+- `session: resume` on a module continues the node's previous session when the node runs again, such as after a `goto` edge without `session`; a `session` on the edge wins over the module.
+  A node that moves to another harness or account no longer resumes a session of the one it left.
+  Migration: a module that sets `session: resume` now resumes on every later attempt and stays on its account; set `session: fresh` on the module or the edge for a new session.
+
 - `dop findings list` and `dop findings view --dump` print every cell and the `[filter=...]` footer literally, where a finding holding `[/login]` stopped the command with `MarkupError` and other bracketed text was dropped.
   `dop` prints emoji codes as written, so `tests/test_a.py:100:` keeps its line number in `dop run`, `dop status` and every other command.
   Migration: none for workflows and journals.

@@ -235,10 +235,8 @@ class NodeMixin(EngineHost):
         # Replay check: if this execution already terminated in the journal, skip it.
         interrupted_rec: ExecutionRecord | None = None
         if rec is not None:
-            if rec.session_id:
-                run.live_sessions[nkey] = rec.session_id
             if rec.route is not None:
-                run.live_routes[nkey] = rec.route
+                run.bind_route(nkey, rec.route)
                 if mod.type == "agent":
                     ctx = self._context(
                         run.task,
@@ -252,7 +250,10 @@ class NodeMixin(EngineHost):
                     )
                     replayed_kind, _ = parse_requires(mod.requires, ctx, default_tier=run.task.tier)
                     run.record_account(replayed_kind, rec.route.account)
+            if rec.session_id:
+                run.live_sessions[nkey] = rec.session_id
             if rec.terminal is not None:
+                run.edge_sessions.pop(nkey, None)  # this attempt has taken the edge's `session`
                 # a journaled attempt whose comment a stopped run did not post yet posts it now
                 self._post_attempt_comment(
                     run, step_id=step_id, module_name=module_name, nid=nid, attempt=attempt, attempt_outputs=rec.outputs

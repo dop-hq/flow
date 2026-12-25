@@ -290,7 +290,7 @@ class ModuleSpec(BaseModel):
     prompt: str | None = None
     resume_prompt: str | None = None
     """An agent module only: a second prompt, a file name or inline text like `prompt`, sent in its
-    place when the node's session continues after a `goto` with `session: resume` (the full `prompt`
+    place when the node runs again and continues its session (`session: resume`; the full `prompt`
     goes to every other start)."""
     # Where the prompt file is read from. "workflow" (default): the workflow directory only, which
     # no node's agents write. "lane": the lane worktree first, so a task may change the prompts it

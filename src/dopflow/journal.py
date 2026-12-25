@@ -2031,18 +2031,6 @@ class ReplayLog(BaseModel):
             first -= 1
         return list(range(first, attempt))
 
-    def last_session(self, key: str) -> str | None:
-        for rec in reversed(self.executions.get(key, [])):
-            if rec.session_id:
-                return rec.session_id
-        return None
-
-    def first_route(self, key: str) -> StickyRoute | None:
-        for rec in self.executions.get(key, []):
-            if rec.route is not None:
-                return rec.route
-        return None
-
 
 def when_key(node_id: str, task_id: str | None, edge: str | None) -> str:
     """The key of one `when:` of a step: its own, or the condition of its edge `edge`."""
