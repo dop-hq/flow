@@ -113,7 +113,7 @@ dop plan [OPTIONS] [workflow]
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
-- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, a named key wins over *. Repeatable
+- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
@@ -134,7 +134,7 @@ dop run [OPTIONS] [workflow]
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
-- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, a named key wins over *. Repeatable
+- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
@@ -163,7 +163,7 @@ dop resume [OPTIONS] [workflow]
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
-- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, a named key wins over *. Repeatable
+- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)

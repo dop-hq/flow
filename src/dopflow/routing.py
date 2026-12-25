@@ -24,6 +24,7 @@ from dopflow.schema import (
     PolicySpec,
     Prefer,
     RouteOverride,
+    RouteOverrideEntry,
 )
 
 log = logging.getLogger(__name__)
@@ -230,9 +231,9 @@ class PolicyRouter:
         The key is the first of `<kind>:<tier>` and `<kind>` that names a route in policy.yaml or
         in the run's override; None when none does and the policy routes no tier of the kind at
         all, and the route is every account in declaration order. The override replaces the
-        accounts: with the entry under the key, else the entry under `*`. Without a `--route`
-        override, an `after` branch matching `req.after_account` supplies the accounts and its
-        `prefer` (falling back to the route's `prefer`, then `policy.prefer`), and the key is
+        accounts: with the entry under the key, else under the key's kind, else under `*`. Without
+        a `--route` override, an `after` branch matching `req.after_account` supplies the accounts
+        and its `prefer` (falling back to the route's `prefer`, then `policy.prefer`), and the key is
         `<key> (after <account>)`. The preference is the first of the override entry's, `--prefer`,
         the `after` branch's, the route's own and `policy.prefer`.
 
@@ -296,13 +297,20 @@ class PolicyRouter:
             name for name, account in accounts if any(_matches_kind(account, kind) for kind in account.models)
         ]
 
+    def _entry_of(self, key: str | None) -> RouteOverrideEntry | None:
+        """The override entry that replaces the route `key` (None: no route): the one under the key,
+        else under its kind (`<kind>` of `<kind>:<tier>`), else under `*`; None without one."""
+        entries = self.route_override.routes if self.route_override is not None else {}
+        if key is None:
+            return entries.get(ALL_ROUTES)
+        return entries.get(key) or entries.get(key.partition(":")[0]) or entries.get(ALL_ROUTES)
+
     def _route_of(self, key: str | None, *, after_account: str | None = None) -> EffectiveRoute:
         """The route `key` (None: no route) as the run takes it: its accounts and preference with
         the override applied, and where each comes from."""
         override = self.route_override
-        entries = override.routes if override is not None else {}
         route = self.spec.routes.get(key) if key is not None else None
-        entry = (entries.get(key) if key is not None else None) or entries.get(ALL_ROUTES)
+        entry = self._entry_of(key)
         resolved_after = self.resolve_after_account(after_account) if entry is None and route is not None else None
         branch = (
             route.after.get(resolved_after)
@@ -370,7 +378,7 @@ class PolicyRouter:
         rows: list[EffectiveRoute] = []
         for key in keys:
             rows.append(self._route_of(key))
-            if key not in entries and ALL_ROUTES not in entries and key in self.spec.routes:
+            if key in self.spec.routes and self._entry_of(key) is None:
                 for prev_account in self.spec.routes[key].after:
                     rows.append(self._route_of(key, after_account=prev_account))
         if ALL_ROUTES in entries:

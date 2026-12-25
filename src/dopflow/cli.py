@@ -234,7 +234,7 @@ from dopflow.stops import request_stop, stop_requested
 from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
 from dopflow.terminal import attached_terminal
 from dopflow.unit_plan import describe as describe_packages
-from dopflow.validation import arm_flows, validate_policy, validate_workflow
+from dopflow.validation import arm_flows, unused_route_keys, validate_policy, validate_workflow
 from dopflow.wave_commands import (
     WaveAddCommand,
     WaveDropCommand,
@@ -409,6 +409,18 @@ def _route_override(
             "--prefer, --route and --allow-harness override policy.yaml, and no policy is in effect (--policy)"
         )
     return RouteOverride.parse(pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses)
+
+
+def _warn_unused_routes(wf: WorkflowSpec, pol: PolicySpec | None, override: RouteOverride | None) -> None:
+    """Print a warning for each `--route` key no node of the workflow asks for."""
+    if pol is None or override is None:
+        return
+    for key in unused_route_keys(wf, pol, override):
+        err_console.print(
+            f"[yellow]warning:[/yellow] --route {escape(key)}: no node of the workflow asks for this route",
+            highlight=False,
+            soft_wrap=True,
+        )
 
 
 def _policy_router(pol: PolicySpec | None, override: RouteOverride | None) -> PolicyRouter | None:
@@ -1027,7 +1039,7 @@ def plan(
             help=(
                 "For this run, the accounts of a route, and with :<prefer> its preference, as "
                 "<key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, "
-                "a named key wins over *. Repeatable"
+                "<kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable"
             ),
         ),
     ] = None,
@@ -1088,6 +1100,7 @@ def plan(
         err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
     _warn_deprecated_policy(pol)
+    _warn_unused_routes(wf, pol, override)
 
     rules = wf.rules()
     router = _policy_router(pol, override)
@@ -1437,7 +1450,7 @@ def run(
             help=(
                 "For this run, the accounts of a route, and with :<prefer> its preference, as "
                 "<key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, "
-                "a named key wins over *. Repeatable"
+                "<kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable"
             ),
         ),
     ] = None,
@@ -1675,6 +1688,7 @@ def run(
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    _warn_unused_routes(wf, pol, override)
 
     router = _policy_router(pol, override)
 
@@ -1921,6 +1935,7 @@ def _run_wave(
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    _warn_unused_routes(wf, pol, override)
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
@@ -2050,10 +2065,11 @@ def _scheduler_setup(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        _route_override(pol, prefer, routes, allow_harnesses)
+        override = _route_override(pol, prefer, routes, allow_harnesses)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    _warn_unused_routes(wf, pol, override)
     if task_provider is None:
         err_console.print("[red]run setup failed:[/red] the scheduler needs a task board (--tasks)")
         raise typer.Exit(code=1)
@@ -2337,7 +2353,7 @@ def resume(
             help=(
                 "For this run, the accounts of a route, and with :<prefer> its preference, as "
                 "<key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, "
-                "a named key wins over *. Repeatable"
+                "<kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable"
             ),
         ),
     ] = None,

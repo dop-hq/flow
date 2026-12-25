@@ -18,6 +18,7 @@ from dopflow.paths import runtime_suffixes
 from dopflow.plugins import missing_provider_message
 from dopflow.prompt_files import prompt_files
 from dopflow.schema import (
+    ALL_ROUTES,
     ENGINE_DEFINED_OUTPUTS,
     EXPERIMENT_PREFIX,
     RESERVED_PREFIXES,
@@ -27,6 +28,7 @@ from dopflow.schema import (
     NoRoute,
     PathsSpec,
     PolicySpec,
+    RouteOverride,
     StepOrder,
     StepSpec,
     WorkflowSpec,
@@ -563,6 +565,23 @@ def module_request(mod: ModuleSpec, policy: PolicySpec) -> tuple[str, list[str |
     if tier != _ANY_TIER:
         return kind, [tier], False
     return kind, [*sorted(policy.tiers())], kind in policy.routes
+
+
+def unused_route_keys(wf: WorkflowSpec, policy: PolicySpec, override: RouteOverride) -> list[str]:
+    """The keys of the override's routes, in the order given, that no node of the workflow asks for:
+    neither `*` nor the `<kind>` or a `<kind>:<tier>` an agent node can request (`module_request`)."""
+    from dopflow.engine.resume_config import workflow_nodes
+
+    splits = {step.split for steps in wf.flows.values() for step in steps if step.split}
+    modules = [*workflow_nodes(wf).values(), *(wf.modules[name] for name in splits if name in wf.modules)]
+    asked = {ALL_ROUTES}
+    for mod in modules:
+        if mod is None or mod.type != "agent":
+            continue
+        kind, tiers, _ = module_request(mod, policy)
+        asked.add(kind)
+        asked.update(f"{kind}:{tier}" for tier in tiers if tier)
+    return [key for key in override.routes if key not in asked]
 
 
 def _unappliable_efforts(policy: PolicySpec) -> list[str]:

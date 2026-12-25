@@ -214,7 +214,7 @@ When the route has `after` branches and `<value>` matches no account and no mode
 A resumed node keeps its sticky route, and on `dop resume` replayed agent nodes restore the prior account history while `impl-model:<value>` is read again from the task so later fresh nodes take the same `after` branch.
 `node_started` journals the route key as `<key> (after <account>)` when a branch matches, and `dop plan` lists each `after` branch and its `fallback` accounts in the `Routes` table and previews them along the planned flow.
 A step that several `switch` cases lead to, or a land flow after a pool, can follow different accounts; when these lead to different routes, `dop plan` shows `depends on the path:` with each of them.
-An explicit `--route` override for the route or `*` replaces the route's accounts and bypasses both `after` and `fallback`; `--prefer` overrides the branch's `prefer`.
+An explicit `--route` override for the route, its kind or `*` replaces the route's accounts and bypasses both `after` and `fallback`; `--prefer` overrides the branch's `prefer`.
 Loading the policy fails when an `after` key, an `after` branch or a `fallback` names an account that does not exist, or when a branch lists no accounts.
 `dop validate` also checks that every account in a branch or a `fallback` declares a model for every `(kind, tier)` the workflow can request there; an account that is only an `after` key needs none.
 
@@ -227,7 +227,11 @@ They leave routing a set of policy parameters: they change the accounts and the 
 - `--route <key>=<accounts>[:<prefer>]` replaces the accounts of the route `<key>`, a comma-separated list in the order to try them, and with `:<prefer>` its preference.
   Give the option once per route.
   The key is an opaque string, as in `routes:`, and the core names none; a key the policy defines no route for makes one.
-  The key `*` stands for every route, including the fallback to every account when no route exists, and a named key wins over `*` for its route.
+  A key `<kind>` replaces the route of every tier of its kind: the route `<kind>` and each `<kind>:<tier>` the policy names.
+  A key `<kind>:<tier>` replaces that tier's route alone, and wins over `<kind>`.
+  The key `*` stands for every route, including the fallback to every account when no route exists, and `<kind>` and `<kind>:<tier>` keys win over `*`.
+  A key that no node of the workflow asks for prints a warning that names it, and the command goes on.
+  A node asks for `<kind>` and `<kind>:<tier>` of its `requires:`; with `{{task.tier}}` the tiers are those the policy's `routes:` and `models:` keys name.
   A `:<prefer>` on `--route` wins over `--prefer` for that route, and a route that sets neither takes `--prefer`, then its own `prefer`, then `policy.prefer`.
 - `--allow-harness <harness>` lets the routes take the `opt_in` accounts on `<harness>`, in the place a route lists them (see [Opt-in accounts](#opt-in-accounts)).
   Give the option once per harness.
@@ -235,7 +239,8 @@ They leave routing a set of policy parameters: they change the accounts and the 
 ```
 dop run --prefer most-headroom                        # every route's prefer, for this run
 dop run --route '*=claude-sub,agy-claude,agy-gemini'  # every route's accounts and their order
-dop run --route review=claude-sub:most-headroom       # one route: accounts, then its prefer
+dop run --route review=claude-sub:most-headroom       # every review tier: accounts, then their prefer
+dop run --route review:reasoning=claude-sub           # one tier of review
 ```
 
 To use one subscription up first after its quota reset, name it first on every route and prefer list order:

@@ -1856,9 +1856,10 @@ class RouteOverrideEntry(BaseModel):
 class RouteOverride(BaseModel):
     """What `dop run --prefer`, `--route` and `--allow-harness` change in policy.yaml for one run:
     `prefer` replaces `policy.prefer` and every route's own `prefer`; `routes` replaces the
-    accounts, and with a `prefer` the preference, of the route under that key, `*` standing for
-    every route. A key naming a route wins over `*`; a `prefer` on a `routes` entry wins over
-    `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses."""
+    accounts, and with a `prefer` the preference, of the route under that key; a `<kind>` key
+    stands for every route of its kind (`<kind>` and each `<kind>:<tier>`) and `*` for every route.
+    A `<kind>:<tier>` key wins over its `<kind>`, and both win over `*`; a `prefer` on a `routes`
+    entry wins over `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses."""
 
     model_config = ConfigDict(extra="forbid")
 
