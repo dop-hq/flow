@@ -329,7 +329,16 @@ A route's accounts in list order, its preference (None takes `policy.prefer`), o
 - `fallback` (list[string])
 - `after` (map[RouteBranch | list[string]])
 
+### StopOverride
+
+Thresholds that replace those of `stop_at` until a point in time. A date includes that whole day; a date, and a time without offset, are local time. A window it does not name keeps the threshold it has otherwise.
+
+- `until` (string | string, required)
+- `five_hour` (number | null)
+- `seven_day` (number | null)
+
 ### StopThresholds
 
 - `five_hour` (number)
 - `seven_day` (number)
+- `overrides` (list[StopOverride])

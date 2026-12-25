@@ -118,16 +118,17 @@ class AccountStatus(BaseModel):
 
 
 def headroom_of(rate: RateWindow | None, account: AccountSpec, now_s: float) -> float | None:
-    """The account's quota headroom: the smallest `stop_at` threshold minus the utilization, over
+    """The account's quota headroom: the smallest `stop_at` threshold at `now_s` minus the utilization, over
     the windows with a known utilization. A window whose reset has passed counts as unused. None
     when no window's utilization is known."""
     if rate is None:
         return None
+    stop_five_hour, stop_seven_day = account.stop_at.at(now_s)
     rooms = [
         threshold - (0.0 if resets_at is not None and resets_at <= now_s else util)
         for util, resets_at, threshold in (
-            (rate.five_hour_util, rate.five_hour_resets_at, account.stop_at.five_hour),
-            (rate.seven_day_util, rate.seven_day_resets_at, account.stop_at.seven_day),
+            (rate.five_hour_util, rate.five_hour_resets_at, stop_five_hour),
+            (rate.seven_day_util, rate.seven_day_resets_at, stop_seven_day),
         )
         if util is not None
     ]
@@ -141,16 +142,17 @@ def evaluate_rate_block(
     *,
     margin_s: int = RESET_MARGIN_SECONDS,
 ) -> _BlockInfo:
-    """Check an account's `RateWindow` against `account.stop_at` thresholds."""
+    """Check an account's `RateWindow` against the `account.stop_at` thresholds at `now_s`."""
     if rate is None:
         return _BlockInfo(blocked=False)
 
     latest_until = 0.0
     why: str | None = None
 
+    stop_five_hour, stop_seven_day = account.stop_at.at(now_s)
     windows = (
-        ("5h", rate.five_hour_util, rate.five_hour_resets_at, account.stop_at.five_hour),
-        ("7d", rate.seven_day_util, rate.seven_day_resets_at, account.stop_at.seven_day),
+        ("5h", rate.five_hour_util, rate.five_hour_resets_at, stop_five_hour),
+        ("7d", rate.seven_day_util, rate.seven_day_resets_at, stop_seven_day),
     )
     for label, util, resets_at, threshold in windows:
         if resets_at is not None and resets_at <= now_s:
@@ -821,7 +823,7 @@ class PolicyRouter:
                 if prefer == "least-headroom":
                     rank = 0.0 if room is None else room
                 else:
-                    rank = -(min(account.stop_at.five_hour, account.stop_at.seven_day) if room is None else room)
+                    rank = -(min(account.stop_at.at(now_s)) if room is None else room)
             eligible.append((rank, idx, name))
 
         if eligible:
@@ -944,6 +946,7 @@ class PolicyRouter:
             st = self._state[name]
             block = self._block_and_rate(name, now_s, allow_opt_in=True, probe=probe)[0]
             rate = self.rate_of(name, probe=probe)
+            stop_five_hour, stop_seven_day = account.stop_at.at(now_s)
             wait_s = max(0, math.ceil(block.until - now_s)) if block.blocked else None
             resets_at = math.ceil(block.until) if block.blocked and block.until > 0 else None
             statuses.append(
@@ -957,8 +960,8 @@ class PolicyRouter:
                     five_hour_resets_at=rate.five_hour_resets_at if rate else None,
                     seven_day_util=rate.seven_day_util if rate else None,
                     seven_day_resets_at=rate.seven_day_resets_at if rate else None,
-                    stop_five_hour=account.stop_at.five_hour,
-                    stop_seven_day=account.stop_at.seven_day,
+                    stop_five_hour=stop_five_hour,
+                    stop_seven_day=stop_seven_day,
                     blocked=block.blocked,
                     reason=block.reason,
                     wait_seconds=wait_s,

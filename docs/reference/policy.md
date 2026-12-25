@@ -23,7 +23,7 @@ Each account takes:
 - `opt_in`: with `true`, an automatic route takes the account only in a run that allows its harness with `--allow-harness` (default `false`; see [Opt-in accounts](#opt-in-accounts)).
 - `models`: a map from route kind to tier to model, `models[<kind>][<tier>]`; a model is a name or `{model, effort}` (see [Model and effort](#model-and-effort)).
 - `max_concurrent`: how many nodes may run on it at once (at least 1; default unlimited).
-- `stop_at: {five_hour, seven_day}`: the quota utilisation at which the router stops picking it (default 0.92 each; a value above 1 reads as a percentage).
+- `stop_at: {five_hour, seven_day}`: the quota utilisation at which the router stops picking it (default 0.92 each; a value above 1 reads as a percentage); `overrides` replaces them for a while (see [Time-limited thresholds](#time-limited-thresholds)).
 - `quota_bucket`: the bucket of agy's usage report the router reads the account's live utilisation from (default none).
 - `billing`: `api` (the default) or `subscription`; on `subscription`, any dollar figure — runner-reported or price-estimated — is journaled as `cost_usd_estimated` (see [Billing and prices](#billing-and-prices)).
 - `prices`: a map from model name to its price in US dollars per million tokens, `{input, output, cache_read}` and optionally `cache_write` and `thinking` (see [Billing and prices](#billing-and-prices)).
@@ -48,6 +48,29 @@ For `agy` that is a quota or rate limit named in the result's `error` or on stde
 An account whose session ended on a limit is blocked until the reported reset plus the margin, or for 15 minutes when no reset is known.
 
 An `opt_in` account is never picked by a route unless the run allows its harness; `dop run --harness <name>` uses it in any case (see [Opt-in accounts](#opt-in-accounts)).
+
+### Time-limited thresholds
+
+`stop_at.overrides` lists thresholds that replace the account's own until a point in time:
+
+```yaml
+accounts:
+  claude-sub:
+    harness: claude
+    stop_at:
+      five_hour: 0.88
+      seven_day: 0.92
+      overrides:
+        - {five_hour: 0.99, until: 2026-12-27}
+```
+
+Each entry names `until` and at least one of `five_hour` and `seven_day`.
+`until` is a date, which includes that whole day, or a time such as `2026-12-27T18:00:00`, from which on the entry no longer applies.
+A date, and a time without offset, are the local time of the machine dop runs on.
+A window an entry does not name keeps the threshold it has otherwise, and of two entries that have not ended the later one in the list wins.
+
+The router reads the time at every choice of an account, so a running scheduler returns to the account's thresholds when an entry ends.
+It reads `policy.yaml` only when it starts: a new or changed entry applies from the next `dop run` or `dop resume`.
 
 ### Billing and prices
 

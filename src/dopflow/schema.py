@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, cast, get_args
 
@@ -1615,23 +1616,77 @@ class WorkflowSpec(BaseModel):
 # ------------------------------------------------------------------ policy.yaml
 
 
+def _fraction(v: Any) -> float:
+    """A quota threshold as a fraction; a value above 1 reads as a percentage."""
+    n = float(v)
+    if n <= 0:
+        raise ValueError("threshold must be > 0")
+    if n > 1:
+        n = n / 100.0
+    if n > 1:
+        raise ValueError("threshold must be <= 100%")
+    return n
+
+
+class StopOverride(BaseModel):
+    """Thresholds that replace those of `stop_at` until a point in time. A date includes that whole
+    day; a date, and a time without offset, are local time. A window it does not name keeps the
+    threshold it has otherwise."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    until: date | datetime
+    five_hour: float | None = None
+    seven_day: float | None = None
+
+    @field_validator("until", mode="before")
+    @classmethod
+    def _keep_the_time_of_day(cls, v: Any) -> Any:
+        # pydantic reads a midnight time as a date, which would add the whole day
+        return datetime.fromisoformat(v) if isinstance(v, str) and len(v) > len("2026-01-01") else v
+
+    @field_validator("five_hour", "seven_day", mode="before")
+    @classmethod
+    def _normalize_fraction(cls, v: Any) -> float | None:
+        return None if v is None else _fraction(v)
+
+    @model_validator(mode="after")
+    def _names_a_window(self) -> StopOverride:
+        if self.five_hour is None and self.seven_day is None:
+            raise ValueError("an override names five_hour, seven_day or both")
+        return self
+
+    def ends_at(self) -> float:
+        """The first moment (epoch seconds) at which the override no longer applies."""
+        if isinstance(self.until, datetime):
+            return self.until.timestamp()
+        return datetime.combine(self.until + timedelta(days=1), datetime.min.time()).timestamp()
+
+
 class StopThresholds(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     five_hour: float = 0.92
     seven_day: float = 0.92
+    overrides: list[StopOverride] = Field(default_factory=list)
 
     @field_validator("five_hour", "seven_day", mode="before")
     @classmethod
-    def _normalize_fraction(cls, v: float) -> float:
-        n = float(v)
-        if n <= 0:
-            raise ValueError("threshold must be > 0")
-        if n > 1:
-            n = n / 100.0
-        if n > 1:
-            raise ValueError("threshold must be <= 100%")
-        return n
+    def _normalize_fraction(cls, v: Any) -> float:
+        return _fraction(v)
+
+    def at(self, now_s: float) -> tuple[float, float]:
+        """The `(five_hour, seven_day)` thresholds that apply at `now_s`: the base ones, replaced by
+        every override that has not ended, a later entry over an earlier one."""
+        five_hour, seven_day = self.five_hour, self.seven_day
+        for override in self.overrides:
+            if now_s >= override.ends_at():
+                continue
+            if override.five_hour is not None:
+                five_hour = override.five_hour
+            if override.seven_day is not None:
+                seven_day = override.seven_day
+        return five_hour, seven_day
 
 
 class ModelPrice(BaseModel):

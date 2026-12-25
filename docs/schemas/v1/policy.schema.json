@@ -567,6 +567,54 @@
       "title": "RouteSpec",
       "type": "object"
     },
+    "StopOverride": {
+      "additionalProperties": false,
+      "description": "Thresholds that replace those of `stop_at` until a point in time. A date includes that whole\nday; a date, and a time without offset, are local time. A window it does not name keeps the\nthreshold it has otherwise.",
+      "properties": {
+        "until": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "format": "date-time",
+              "type": "string"
+            }
+          ],
+          "title": "Until"
+        },
+        "five_hour": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Five Hour"
+        },
+        "seven_day": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seven Day"
+        }
+      },
+      "required": [
+        "until"
+      ],
+      "title": "StopOverride",
+      "type": "object"
+    },
     "StopThresholds": {
       "additionalProperties": false,
       "properties": {
@@ -579,6 +627,13 @@
           "default": 0.92,
           "title": "Seven Day",
           "type": "number"
+        },
+        "overrides": {
+          "items": {
+            "$ref": "#/$defs/StopOverride"
+          },
+          "title": "Overrides",
+          "type": "array"
         }
       },
       "title": "StopThresholds",
