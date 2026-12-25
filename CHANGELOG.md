@@ -29,6 +29,12 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A prompt of 128 KiB or more starts its session: the `claude` and `agy` adapters pass it on stdin.
+  A session or `exec` command that fails on an operating system error, such as `Argument list too long`, ends its node with `node_failed`, so `on_fail` and the failure transition apply, where it stopped the run and left the task in progress.
+  Migration: none for workflows and journals; a resume of a run stopped this way runs the node again.
+- `CONTRACT_VERSION` is `4.6`: `ProcessSpawner` and `default_process_spawner` take an optional `stdin`, and `dopflow.plugin` exports `MAX_ARGUMENT_BYTES` and `fits_one_argument`.
+  Every bundled adapter in `packages/` declares `4.6`.
+  Migration: a custom `ProcessSpawner` handed to the `claude` or `agy` adapter accepts `stdin`; adapters built against `4.x` load unchanged.
 - An inline `prompt` or `resume_prompt` that renders too long for a file name, such as one holding a long task description, is sent as text under Python 3.12 and 3.13 too, where it stopped the run with `File name too long`.
   Migration: none for workflows and journals.
 

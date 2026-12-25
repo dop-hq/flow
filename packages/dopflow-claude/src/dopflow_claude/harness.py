@@ -14,6 +14,8 @@ A failed session counts as an account limit only on a signal of Claude Code's ow
 `rate_limit_event`, or one of its limit messages (`LIMIT_MESSAGE`) starting an error message, the
 result of a failed session or a stderr line. The model's answer is no such signal.
 
+A prompt too large for one argument (`fits_one_argument`) reaches `claude -p` on stdin.
+
 Claude reports an account's rate windows inside a session's stream (`rate_limit_event`). Before a
 session has reported one, `read_usage` asks Claude Code's `/usage` command, which answers without a
 model call (`dopflow_claude.usage`), and caches the answer for `USAGE_CACHE_SECONDS`.
@@ -40,6 +42,7 @@ from dopflow.plugin import (
     TokenUsage,
     default_process_spawner,
     ended_by_cancel,
+    fits_one_argument,
 )
 from dopflow_claude.usage import (
     ClaudeUsageReader,
@@ -560,14 +563,16 @@ def split_effort(model: str) -> tuple[str, str | None]:
 
 
 def claude_args(
-    *, prompt: str, model: str, effort: str | None, settings_path: Path, resume: str | None
+    *, prompt: str | None, model: str, effort: str | None, settings_path: Path, resume: str | None
 ) -> list[str]:
-    """The claude CLI arguments of a session; an effort suffix of `model` wins over `effort`."""
+    """The claude CLI arguments of a session; an effort suffix of `model` wins over `effort`.
+    Without a `prompt`, claude reads it from stdin."""
     model, fixed = split_effort(model)
     effort = fixed or effort
     return [
         *(["--resume", resume] if resume else []),
-        "-p", prompt,
+        "-p",
+        *([] if prompt is None else [prompt]),
         "--model", model,
         *(["--effort", effort] if effort else []),
         "--permission-mode", "dontAsk",
@@ -583,7 +588,7 @@ class ClaudeHarness:
     """`RunnerAdapter` for Claude Code."""
 
     name = "claude"
-    contract_version = "4.5"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.6"  # dopflow.plugin contract this adapter is built against
     supports_subagents = True
     applies_sandbox = True
     withholds_credentials = True
@@ -640,10 +645,12 @@ class ClaudeHarness:
             settings_path, env = self.prepare(req)
         except ValueError as exc:
             return SessionResult(ok=False, end_kind="error", error=str(exc))
+        # a prompt too large for an argument goes to stdin
+        piped = not fits_one_argument(req.prompt)
         argv = [
             self.bin,
             *claude_args(
-                prompt=req.prompt,
+                prompt=None if piped else req.prompt,
                 model=req.model,
                 effort=req.effort,
                 settings_path=settings_path,
@@ -688,6 +695,7 @@ class ClaudeHarness:
                 env=env,
                 on_line=on_line,
                 withhold_credentials=req.withheld_credentials,
+                **({"stdin": req.prompt} if piped else {}),
             )
         finally:
             if log_fh is not None:

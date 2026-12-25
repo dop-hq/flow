@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.5",
+  "contract_version": "4.6",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -596,6 +596,10 @@
         }
       },
       "kind": "model"
+    },
+    "MAX_ARGUMENT_BYTES": {
+      "kind": "constant",
+      "value": "131071"
     },
     "ModuleRead": {
       "fields": {
@@ -1298,7 +1302,7 @@
       "attributes": {},
       "kind": "protocol",
       "methods": {
-        "__call__": "async def (self, argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None) -> ProcessResult"
+        "__call__": "async def (self, argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None, stdin: str | None = None) -> ProcessResult"
       },
       "properties": {}
     },
@@ -2814,11 +2818,15 @@
     },
     "default_process_spawner": {
       "kind": "function",
-      "signature": "async def (argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None) -> ProcessResult"
+      "signature": "async def (argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None, stdin: str | None = None) -> ProcessResult"
     },
     "ended_by_cancel": {
       "kind": "function",
       "signature": "def (returncode: int) -> bool"
+    },
+    "fits_one_argument": {
+      "kind": "function",
+      "signature": "def (text: str) -> bool"
     },
     "read_attempt_log": {
       "kind": "function",

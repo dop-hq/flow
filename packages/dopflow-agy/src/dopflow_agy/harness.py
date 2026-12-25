@@ -3,6 +3,9 @@
 A failed session counts as an account limit only when agy's own report says so (`LIMIT_TEXT` in
 the result's `error` or on stderr); the model's answer is no such signal.
 
+A prompt too large for one argument (`fits_one_argument`) reaches `agy` on stdin, as a
+`--input-format stream-json` user message.
+
 Two verified `agy` quirks are handled here:
 
 a) For longer commands `agy` prefixes `Duration: …` before `Command exited with code N.\\n\\nCommand
@@ -32,6 +35,7 @@ from dopflow.plugin import (
     TokenUsage,
     default_process_spawner,
     ended_by_cancel,
+    fits_one_argument,
     tier_effort,
 )
 from dopflow_agy.usage import AgyUsageReader
@@ -397,10 +401,12 @@ def model_fixes_effort(model: str | None) -> bool:
     return not model or bool(_FIXED_EFFORT.search(model))
 
 
-def agy_args(*, prompt: str, model: str, effort: str | None, resume: str | None) -> list[str]:
+def agy_args(*, prompt: str | None, model: str, effort: str | None, resume: str | None) -> list[str]:
+    """The agy CLI arguments of a session. Without a `prompt`, agy reads it from stdin as an
+    `agy_input` line."""
     eff = effort if effort and not model_fixes_effort(model) else None
     return [
-        "-p", prompt,
+        *(["--input-format", "stream-json"] if prompt is None else ["-p", prompt]),
         "--model", model,
         *(["--effort", eff] if eff else []),
         *(["--conversation", resume] if resume else []),
@@ -409,11 +415,16 @@ def agy_args(*, prompt: str, model: str, effort: str | None, resume: str | None)
     ]
 
 
+def agy_input(prompt: str) -> str:
+    """The stdin line of `--input-format stream-json` that sends `prompt` as one user message."""
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+
+
 class AgyHarness:
     """`RunnerAdapter` for the Antigravity CLI (solo: no subagents)."""
 
     name = "agy"
-    contract_version = "4.5"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.6"  # dopflow.plugin contract this adapter is built against
     supports_subagents = False
     applies_sandbox = True
     withholds_credentials = True
@@ -449,9 +460,16 @@ class AgyHarness:
     async def run(self, req: SessionRequest, *, on_event: EventCallback | None = None) -> SessionResult:
         remove_stale_agy_hook(self.config_dir or gemini_config_dir())
         env = dict(req.env)
+        # a prompt too large for an argument goes to stdin
+        piped = not fits_one_argument(req.prompt)
         argv = [
             self.bin,
-            *agy_args(prompt=req.prompt, model=req.model, effort=req.effort, resume=req.resume_session_id),
+            *agy_args(
+                prompt=None if piped else req.prompt,
+                model=req.model,
+                effort=req.effort,
+                resume=req.resume_session_id,
+            ),
         ]
         live = AgyStreamSummary()
         log_fh = None
@@ -480,6 +498,7 @@ class AgyHarness:
                 env=env,
                 on_line=on_line,
                 withhold_credentials=req.withheld_credentials,
+                **({"stdin": agy_input(req.prompt)} if piped else {}),
             )
         finally:
             if log_fh is not None:

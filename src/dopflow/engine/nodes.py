@@ -603,6 +603,21 @@ class NodeMixin(EngineHost):
                         )
                         await asyncio.sleep(retry.wait_seconds)
                         res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
+            except OSError as exc:
+                # such as a command too large to start: the node ends like any failed command
+                _append_log(log_path, [f"interrupted: {type(exc).__name__}: {exc}"])
+                err = f"could not run the {len(cmd.encode())}-byte command: {exc}"
+                journal.append(
+                    NodeFailedEvent(
+                        node_id=nid,
+                        task_id=task.id,
+                        end_kind="error",
+                        error=err,
+                        duration_ms=int((time.monotonic() - t0) * 1000),
+                        cmd=rendered,
+                    )
+                )
+                return False, {}, err
             except BaseException as exc:
                 # the runner returns the streams only when the command ends, so none reach the log here
                 reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

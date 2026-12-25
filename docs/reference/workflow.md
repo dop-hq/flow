@@ -553,6 +553,9 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 
 A `prompt` or `resume_prompt` value that names an existing file is read from that file.
 Any other value is the prompt text itself, of any length.
+The rendered prompt may be of any size the runner accepts.
+Linux caps one argument of a process at 128 KiB, so the `claude` and `agy` adapters pass a prompt of 131072 bytes or more on stdin: `claude -p` reads it as is, and `agy` reads it as one `--input-format stream-json` user message.
+A runner adapter that cannot pass such a prompt fails the node with an error that names the prompt's size.
 A module's prompt file is read from the workflow directory, which no node's agent writes, so an agent cannot change the instructions of a later node.
 `prompt_source: lane` on a module reads the lane worktree first, for a task that changes the prompts themselves.
 `dop plan` shows the source per module.

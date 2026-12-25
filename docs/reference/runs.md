@@ -295,6 +295,7 @@ An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-
 ## Node processes
 
 Each runner and each `exec` command leads a process group of its own, and the group ends with the node.
+An operating system error of a session or command, such as a runner that cannot be started or an argument list that is too long, ends the node with `node_failed`: its error names the size of the prompt or command, and the node's `on_fail` edge and the failure transition apply as for any failed node.
 dopflow sends it SIGTERM, then SIGKILL, when:
 
 - the runner or command exits and leaves processes running, such as a server started with `&`, whether or not they redirect their output;

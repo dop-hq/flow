@@ -337,6 +337,7 @@ class AgentMixin(EngineHost):
             session_env["TMPDIR"] = str(tmp_dir)
             while True:
                 t0 = time.monotonic()
+                sent = prompt
                 harness = self._get_harness(route.harness)
                 wrap_argv: Callable[[list[str]], list[str]] | None = None
                 if sandbox is not None:
@@ -440,9 +441,24 @@ class AgentMixin(EngineHost):
                                     "prompt": fresh_prompt,
                                 }
                             )
+                            sent = fresh_prompt
                             res = await harness.run(fresh_req, on_event=on_event)
                     # flush any board_write listener callbacks queued via call_soon_threadsafe before node completion
                     await asyncio.sleep(0)
+                except OSError as exc:
+                    # such as a runner that cannot be started: the node ends like any failed session
+                    await asyncio.sleep(0)
+                    err = f"harness '{harness.name}' could not run the session on a {len(sent.encode())}-byte prompt: {exc}"
+                    journal.append(
+                        NodeFailedEvent(
+                            node_id=nid,
+                            task_id=task.id,
+                            end_kind="error",
+                            error=err,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                        )
+                    )
+                    return False, {}, err
                 finally:
                     if self.router is not None and route.account:
                         self.router.release(route.account)
