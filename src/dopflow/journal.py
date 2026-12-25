@@ -681,8 +681,8 @@ class WhenEvaluatedEvent(_BaseEvent):
     when: str
     holds: bool
     forced: bool = False
-    """It holds without being evaluated: the step has not passed, or the journal already holds what
-    the decision led to."""
+    """It holds without being evaluated: the step's latest attempt failed, or the journal already
+    holds what the decision led to."""
 
 
 class RoundsCarriedEvent(_BaseEvent):
@@ -1320,7 +1320,7 @@ def format_event(
             what = f"{ev.node_id} switch {ev.by}={ev.value!r} -> {ev.target}"
         case WhenEvaluatedEvent():
             what = f"{ev.node_id} {f'{ev.edge} ' if ev.edge else ''}when `{ev.when}` "
-            what += ("holds" if ev.holds else "does not hold") + (" (not passed yet)" if ev.forced else "")
+            what += ("holds" if ev.holds else "does not hold") + (" (forced)" if ev.forced else "")
         case RoundsCarriedEvent():
             counts = ", ".join(f"{k}={v}" for k, v in sorted(ev.edge_counts.items()))
             what = f"{ev.task_id} carried edge rounds from {ev.from_run}" + (f": {counts}" if counts else "")

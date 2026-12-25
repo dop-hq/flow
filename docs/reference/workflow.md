@@ -157,7 +157,7 @@ Step keys:
 
 - `id`: the step's name, unique in its flow (default: the module name, else the flow it runs).
 - `description`: what the step does in its flow, for the people who read the workflow ([Descriptions](#descriptions)).
-- `when`: an expression; the step runs only when it holds, and a step that has not passed runs whatever it says ([When a condition is decided](#when-a-condition-is-decided)).
+- `when`: an expression; the step runs only when it holds, and a step whose latest attempt failed or was interrupted runs whatever it says ([When a condition is decided](#when-a-condition-is-decided)).
   A bare name holds when its value is true, a non-empty string or a non-empty list, such as `when: "fix.created"`.
   The grammar is in [Conditions](#conditions).
 - `lock`: as on a module.
@@ -193,22 +193,24 @@ A comparison of a number against a bound is made by an `exec` node that declares
 A step's `when` is decided each time the flow comes to the step, and an edge's `when` each time the step ends in a way the edge applies to.
 The engine journals every decision (`when_evaluated`), and a resumed run reads it back instead of evaluating the condition again, so a resume takes the branches the run took even when the diff, the task or `run.fresh` has changed since.
 
-A module step has not passed while its latest attempt failed, or delivered findings that its `on_findings` edge sent back.
-Such a step runs when the flow comes back to it, without its `when` being evaluated, so a gate or a review is never skipped before it passes:
+A module step runs without its `when` being evaluated while its latest attempt failed or was interrupted, so no gate or review is skipped before it delivered a verdict.
+Once an attempt ends ok, its `when` decides the next pass, also when its findings went back over `on_findings`:
 
 ```mermaid
 stateDiagram-v2
     [*] --> decided: the flow comes to the step
     decided --> skipped: when does not hold
     decided --> attempt: when holds
-    attempt --> passed: ok, nothing sent back
-    attempt --> not_passed: failed, or on_findings taken
-    not_passed --> attempt: the flow comes back, when is not evaluated
-    passed --> decided: the flow comes back
+    attempt --> verdict: ok, with or without findings
+    attempt --> no_verdict: failed or interrupted
+    no_verdict --> attempt: the flow comes back, when is not evaluated
+    verdict --> decided: the flow comes back
     skipped --> decided: the flow comes back
 ```
 
-For example, a review with `when: diff.touches_tests` that sends its findings back runs again after the fix, also when the fix removed the test.
+For example, a review that declares the output `plan.findings` and has `when: not history.plan.findings` runs one round: it sends its findings back and does not run again after the fix.
+A review with `when: diff.touches_tests` is skipped after a fix that removed the test.
+`history.<key>` holds once any attempt delivered that key, also with no findings, so `when: diff.touches_tests or history.tests.findings` runs a review that declares `tests.findings` again.
 A pass the journal holds no decision of runs as well when the journal holds its attempt unfinished, failed or with findings, its `switch_taken`, or a further taking of the edge.
 
 ### Descriptions

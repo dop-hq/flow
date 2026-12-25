@@ -1150,8 +1150,8 @@ class StepEngine(
 
     def _step_runs(self, run: LiveRun, *, flow_name: str, step: StepSpec) -> bool:
         """Whether this pass of the walk runs `step`: it has no `when:`, or its `when:` holds. A step
-        that has not passed runs whatever its `when:` says, and so does a pass the journal holds an
-        unfinished or unpassed execution, or a switch, of."""
+        whose latest attempt failed runs whatever its `when:` says, and so does a pass the journal
+        holds an unfinished execution, one with findings, or a switch, of."""
         if step.when is None:
             return True
         nid = f"{flow_name}/{step.step_id}"
@@ -1319,6 +1319,8 @@ class StepEngine(
                 idx = next_idx
                 continue
 
+            run.unpassed.discard(nkey)
+
             # Check `on_findings`
             findings_key = _findings_key(self.workflow.modules.get(step.use or ""))
             findings = node_outputs.get(findings_key)
@@ -1337,7 +1339,6 @@ class StepEngine(
                     nkey=nkey,
                     attempt=run.cursors.get(nkey, 1),
                 ):
-                    run.unpassed.add(nkey)
                     next_idx = await self._take_edge(
                         run,
                         edge_kind="on_findings",
@@ -1355,8 +1356,6 @@ class StepEngine(
                         pending_then_target = (edge.goto, edge.then)
                     idx = next_idx
                     continue
-
-            run.unpassed.discard(nkey)
 
             # Honor `goto … then: <step_or_module>` once the goto target finishes
             if pending_then_target is not None and pending_then_target[0] == step.step_id:

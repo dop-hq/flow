@@ -148,8 +148,8 @@ class LiveRun:
     when_cursors: dict[str, int] = field(default_factory=dict)
     """Per `when_key`, which journaled `when_evaluated` event the walk is at."""
     unpassed: set[str] = field(default_factory=set)
-    """Node keys of the module steps whose latest attempt failed or sent the walk back with findings.
-    Such a step runs when the walk comes to it again, whatever its `when:` says."""
+    """Node keys of the module steps whose latest attempt failed. Such a step runs when the walk comes
+    to it again, whatever its `when:` says."""
     outputs: dict[str, Any] = field(default_factory=dict)
     force_resume_nodes: set[str] = field(default_factory=set)
     """Node keys whose next attempt resumes their session (`session: resume` on an edge)."""

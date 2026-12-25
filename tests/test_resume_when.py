@@ -1,5 +1,6 @@
-"""A `when:` result is journaled per step pass and read back on replay, and a step that has not
-passed runs whatever its `when:` says, so no resume skips an unpassed gate or review."""
+"""A `when:` result is journaled per step pass and read back on replay. A step whose latest attempt
+failed or was interrupted runs whatever its `when:` says, so no resume skips it; after a verdict,
+with or without findings, the `when:` decides the next pass."""
 
 from __future__ import annotations
 
@@ -170,13 +171,16 @@ REVIEWED = {
 }
 
 
-def _review_flow() -> WorkflowSpec:
+ONE_ROUND = "not history.review.findings"
+
+
+def _review_flow(when: str = "diff.touches_tests") -> WorkflowSpec:
     return _workflow(
         REVIEWED,
         {
             "build": [
                 {"use": "implement"},
-                {"use": "review", "when": "diff.touches_tests", "on_findings": {"goto": "implement", "max": 1}},
+                {"use": "review", "when": when, "on_findings": {"goto": "implement", "max": 1}},
                 {"use": "push"},
             ]
         },
@@ -205,37 +209,85 @@ class _Sessions:
 
 
 @pytest.mark.parametrize("journaled", [True, False], ids=["journaled", "no-decisions-in-journal"])
-def test_a_review_with_findings_runs_again_after_a_resume_although_its_when_no_longer_holds(
-    tmp_path: Path, journaled: bool
-) -> None:
+def test_a_one_round_review_stays_at_one_round_after_a_resume(tmp_path: Path, journaled: bool) -> None:
     diff = list(TEST_FILE)
     sessions = _Sessions(diff)
     harness = FakeRunnerAdapter("claude", handler=sessions)
     with pytest.raises(Died):
-        _run(_review_flow(), tmp_path, execs=Script(), harness=harness, diff=diff)
+        _run(_review_flow(ONE_ROUND), tmp_path, execs=Script(), harness=harness, diff=diff)
     if not journaled:
         _forget_decisions(tmp_path)
 
     execs = Script()
-    outcome = _run(_review_flow(), tmp_path, execs=execs, harness=harness, diff=diff)
+    outcome = _run(_review_flow(ONE_ROUND), tmp_path, execs=execs, harness=harness, diff=diff)
 
-    # the interrupted `implement` continues, and the review runs again and still finds something
-    assert not outcome.ok and "max=1" in (outcome.error or ""), outcome.error
-    assert (sessions.implements, sessions.reviews) == (3, 2)
-    assert execs.calls == []
+    assert outcome.ok, outcome.error
+    assert (sessions.implements, sessions.reviews) == (3, 1)  # the interrupted `implement` continues
+    assert execs.calls == ["push"]
 
 
-def test_a_review_with_findings_runs_again_in_a_run_nothing_interrupted(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("when", "reviews"),
+    [(ONE_ROUND, 1), ("diff.touches_tests", 1), ("diff.touches_tests or history.review.findings", 2)],
+    ids=["one-round", "condition-gone", "asks-for-the-second-round"],
+)
+def test_the_when_of_a_review_decides_the_pass_after_its_findings(
+    tmp_path: Path, when: str, reviews: int
+) -> None:
     diff = list(TEST_FILE)
     sessions = _Sessions(diff, clean_from=2, die=False)
     harness = FakeRunnerAdapter("claude", handler=sessions)
 
+    outcome = _run(_review_flow(when), tmp_path, execs=Script(), harness=harness, diff=diff)
+
+    assert outcome.ok, outcome.error
+    assert (sessions.implements, sessions.reviews) == (2, reviews)
+
+
+def test_a_step_that_failed_and_then_delivered_findings_is_decided_by_its_when(tmp_path: Path) -> None:
+    modules = {
+        "check": {"type": "exec", "cmd": "check", "outputs": ["check.findings"]},
+        **_exec("repair", "work"),
+    }
+    step = {
+        "use": "check",
+        "when": "not history.check.findings",
+        "on_fail": {"call": "repair", "max": 1},
+        "on_findings": {"goto": "work", "max": 2},
+    }
+    wf = _workflow(modules, {"build": [{"use": "work"}, step]})
+    finding = [{"body": "weak", "severity": "high"}]
+    execs = Script(check=[FAIL, ExecResult(0, stdout=_out(check__findings=finding))])
+
+    outcome = _run(wf, tmp_path, execs=execs)
+
+    assert outcome.ok, outcome.error
+    assert execs.calls == ["work", "check", "repair", "check", "work"]
+
+
+def test_an_interrupted_review_runs_again_although_its_when_no_longer_holds(tmp_path: Path) -> None:
+    def dies(req: SessionRequest) -> bool:
+        return req.prompt.startswith("Review")
+
+    diff = list(TEST_FILE)
+    sessions = _Sessions(diff, clean_from=0)
+    died: list[str] = []
+
+    async def handler(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        if dies(req) and not died:
+            died.append(req.prompt)
+            raise Died
+        return await sessions(req, on_event)
+
+    harness = FakeRunnerAdapter("claude", handler=handler)
+    with pytest.raises(Died):
+        _run(_review_flow(), tmp_path, execs=Script(), harness=harness, diff=diff)
+
+    diff[:] = CODE_FILE
     outcome = _run(_review_flow(), tmp_path, execs=Script(), harness=harness, diff=diff)
 
     assert outcome.ok, outcome.error
-    assert (sessions.implements, sessions.reviews) == (2, 2)
-    forced = [e.forced for e in _events(tmp_path) if isinstance(e, WhenEvaluatedEvent)]
-    assert forced == [False, True]
+    assert sessions.reviews == 1
 
 
 def test_a_step_whose_when_never_held_stays_skipped(tmp_path: Path) -> None:

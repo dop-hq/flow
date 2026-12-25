@@ -83,7 +83,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - `examples/build.yaml` commits new files (`git add -A`), and its pools run the flow `task-steps` with its reviews.
   Migration: a copy of the example takes `git add -A && git commit -m …` in its commit modules; a `policy.yaml` experiment arm with `flow: unit-controller-flow` names `task-steps` instead.
 
-- Every decision of a step's or an edge's `when:` is journaled as `when_evaluated`, and a resumed run reads it back. A module step that has not passed (failed, or its findings sent back) runs when the flow comes back to it, whatever its `when:` says.
+- Every decision of a step's or an edge's `when:` is journaled as `when_evaluated`, and a resumed run reads it back. A module step whose latest attempt failed or was interrupted runs when the flow comes back to it, whatever its `when:` says; after a verdict, with or without findings, its `when:` decides.
   An older dopflow cannot read a journal that holds `when_evaluated`.
   Nothing needs migrating.
 
