@@ -16,6 +16,7 @@ from dopflow.harnesses import adapter_for, available_harnesses
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.paths import runtime_suffixes
 from dopflow.plugins import missing_provider_message
+from dopflow.prompt_files import prompt_files
 from dopflow.schema import (
     ENGINE_DEFINED_OUTPUTS,
     EXPERIMENT_PREFIX,
@@ -149,10 +150,8 @@ def prompt_text(mod: ModuleSpec, workflow_dir: Path) -> str | None:
     workflow directory, else the `prompt` value itself. None for a module without a prompt."""
     if not mod.prompt:
         return None
-    cand = workflow_dir / mod.prompt
-    if cand.is_file():
-        return cand.read_text(encoding="utf-8")
-    return mod.prompt
+    file = next(prompt_files(mod.prompt, (workflow_dir,)), None)
+    return mod.prompt if file is None else file.read_text(encoding="utf-8")
 
 
 def _reads(names: set[str], key: str) -> bool:
@@ -372,7 +371,7 @@ def validate_workflow(
                 continue
             missing = (
                 f"; its prompt file '{target_mod.prompt}' does not exist next to the workflow"
-                if not (workflow_dir / (target_mod.prompt or "")).is_file()
+                if not any(prompt_files(target_mod.prompt or "", (workflow_dir,)))
                 else ""
             )
             hint = f"{{{{{key}}}}} or {{{{history.{key}}}}}"

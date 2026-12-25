@@ -40,6 +40,7 @@ from dopflow.journal import (
 from dopflow.live_usage import load_journaled_policy, read_live_session_stats, split_session_cost
 from dopflow.ownership import run_owned
 from dopflow.plugins import available_task_providers
+from dopflow.prompt_files import prompt_files
 from dopflow.protocols import LogStep, RouteRequest
 from dopflow.report import build_report
 from dopflow.rules import IntakeConfig, UnitConfig
@@ -1057,10 +1058,10 @@ def _modules_read(
             requires=mod.requires,
             cmd=mod.cmd,
             prompt=mod.prompt,
-            prompt_file=bool(mod.prompt) and (workflow_dir / (mod.prompt or "")).is_file(),
+            prompt_file=bool(mod.prompt) and any(prompt_files(mod.prompt or "", (workflow_dir,))),
             prompt_text=text,
             resume_prompt=mod.resume_prompt,
-            resume_prompt_file=bool(mod.resume_prompt) and (workflow_dir / (mod.resume_prompt or "")).is_file(),
+            resume_prompt_file=bool(mod.resume_prompt) and any(prompt_files(mod.resume_prompt or "", (workflow_dir,))),
             resume_prompt_text=resume,
             prompt_source=mod.prompt_source,
             session=mod.session,

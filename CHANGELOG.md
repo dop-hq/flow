@@ -29,6 +29,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- An inline `prompt` or `resume_prompt` that renders too long for a file name, such as one holding a long task description, is sent as text under Python 3.12 and 3.13 too, where it stopped the run with `File name too long`.
+  Migration: none for workflows and journals.
+
 - `dop findings collect` updates the records it already holds: a verdict given after the first collect is stored, and a finding no run leaves open any more is `resolved` and no longer offered as new.
   `triage` stays as you set it.
   Migration: none; the next collect updates the records of the runs it scans.

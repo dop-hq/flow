@@ -16,6 +16,7 @@ from dopflow.engine.errors import _FlowFailure
 from dopflow.engine.host import EngineHost
 from dopflow.journal import EventJournal, attempt_ref
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
+from dopflow.prompt_files import prompt_files
 from dopflow.protocols import ChecklistItem, Task, Workspace
 from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec
 from dopflow.unit_plan import details_of
@@ -591,10 +592,7 @@ class ContextMixin(EngineHost):
                 continue
             rendered_ref = render_template(ref, ctx)
             texts += [ref, rendered_ref]
-            for base in self._prompt_bases(mod, cwd):
-                cand = base / rendered_ref
-                if cand.is_file():
-                    texts.append(cand.read_text(encoding="utf-8"))
+            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, self._prompt_bases(mod, cwd))]
         return texts
 
     def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:
@@ -616,8 +614,5 @@ class ContextMixin(EngineHost):
         ref = mod.resume_prompt if resume else mod.prompt
         assert ref is not None
         rendered_ref = render_template(ref, ctx)
-        for base in self._prompt_bases(mod, cwd):
-            cand = base / rendered_ref
-            if cand.is_file():
-                return render_template(cand.read_text(encoding="utf-8"), ctx)
-        return rendered_ref
+        file = next(prompt_files(rendered_ref, self._prompt_bases(mod, cwd)), None)
+        return rendered_ref if file is None else render_template(file.read_text(encoding="utf-8"), ctx)

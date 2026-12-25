@@ -17,6 +17,7 @@ from dopflow.journal import (
     node_key,
     reconstruct_state,
 )
+from dopflow.prompt_files import prompt_files
 from dopflow.protocols import Task
 from dopflow.schema import ModuleSpec, WorkflowSpec
 
@@ -34,9 +35,8 @@ def _prompt_bytes(
     )
     for base in bases:
         try:
-            cand = base / ref
-            if cand.is_file():
-                return cand.read_bytes()
+            for file in prompt_files(ref, (base,)):
+                return file.read_bytes()
         except OSError:
             continue
     return None
