@@ -9,17 +9,20 @@ reached `loop_ended` fall back to the node's latest `*.findings` output across c
 attempts, excluding entries that a later `*.verdicts` output answered with `verdict: "fixed"`.
 
 A collect also brings the records of the file up to date with their journals: the latest verdict,
-and `resolved` once no run that saw a finding leaves it open. It never writes `triage`.
+and `resolved` once no run that saw a finding leaves it open. It never changes `triage`, and it
+takes turns with a triage update to write the file.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -519,6 +522,26 @@ def write_findings_atomic(path: Path, records: Sequence[CollectedFinding]) -> No
         raise
 
 
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Make the writers of the findings file `path` take turns, across processes and threads.
+
+    The lock is on the directory: each write replaces the file, the directory stays, and no lock
+    file is left beside it.
+    """
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # released when the descriptor closes
+        yield
+    finally:
+        os.close(fd)
+
+
+def _collected_fields(records: Sequence[CollectedFinding]) -> list[dict[str, object]]:
+    """What `collect` writes of each record: everything but the triage a person entered."""
+    return [rec.model_dump(exclude={"triage"}) for rec in records]
+
+
 def merge_collected(
     existing: Sequence[CollectedFinding],
     incoming: Iterable[CollectedFinding],
@@ -631,36 +654,50 @@ def collect_into_file(
 ) -> CollectResult:
     """Scan selected journals under `runs_dir`, merge into `output_path`, and write atomically.
 
-    The file is written when a record was added or changed, or does not exist yet.
+    The file is written when a record was added or changed, or does not exist yet. `triage` is
+    written as the file holds it at that moment, so it can be updated while the journals are
+    scanned. A scan during which another collect changes the file is repeated.
     """
-    journals = select_run_journals(runs_dir, run_ids=run_ids, since=since)
-    existing = load_findings(output_path)
-    existing_count = len(existing)
+    while True:
+        journals = select_run_journals(runs_dir, run_ids=run_ids, since=since)
+        existing = load_findings(output_path)
+        existing_count = len(existing)
 
-    incoming: list[CollectedFinding] = []
-    warnings: list[str] = []
-    scanned = 0
-    read: dict[str, _RunFindings] = {}
-    for journal in journals:
-        try:
-            run = _read_run_findings(journal)
-            if run is not None:
-                read[journal.run_id] = run
-                incoming.extend(_select_open(run, severities=severities, nodes=nodes))
-            scanned += 1
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            if run_ids:
-                raise
-            warnings.append(f"skipped {journal.run_id}: {exc}")
+        incoming: list[CollectedFinding] = []
+        warnings: list[str] = []
+        scanned = 0
+        read: dict[str, _RunFindings] = {}
+        for journal in journals:
+            try:
+                run = _read_run_findings(journal)
+                if run is not None:
+                    read[journal.run_id] = run
+                    incoming.extend(_select_open(run, severities=severities, nodes=nodes))
+                scanned += 1
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                if run_ids:
+                    raise
+                warnings.append(f"skipped {journal.run_id}: {exc}")
 
-    records, added, merged = merge_collected(existing, incoming)
-    _refresh_records(records, runs_dir, read)
-    updated = sum(
-        (before.verdict, before.resolved) != (after.verdict, after.resolved)
-        for before, after in zip(existing, records, strict=False)
-    )
-    if not dry_run and (records != existing or not output_path.exists()):
-        write_findings_atomic(output_path, records)
+        records, added, merged = merge_collected(existing, incoming)
+        _refresh_records(records, runs_dir, read)
+        updated = sum(
+            (before.verdict, before.resolved) != (after.verdict, after.resolved)
+            for before, after in zip(existing, records, strict=False)
+        )
+        if dry_run or (records == existing and output_path.exists()):
+            break
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with _locked(output_path):
+            current = load_findings(output_path)
+            if _collected_fields(current) != _collected_fields(existing):
+                continue
+            triage = {rec.dedup_key: rec.triage for rec in current}
+            for rec in records:
+                rec.triage = triage.get(rec.dedup_key, rec.triage)
+            write_findings_atomic(output_path, records)
+        break
 
     return CollectResult(
         added=added,
@@ -690,7 +727,8 @@ def update_triage_atomic(
 ) -> tuple[list[CollectedFinding], CollectedFinding]:
     """Reload `path`, patch one finding's triage state, and write atomically.
 
-    Reloading before writing preserves findings added concurrently by `dop findings collect`.
+    Reload and write happen under the lock `collect_into_file` writes under, so neither loses what
+    the other wrote.
 
     Args:
         path: Path to the findings JSONL file.
@@ -712,19 +750,20 @@ def update_triage_atomic(
     if not path.is_file():
         raise FileNotFoundError(f"findings file not found: {path}")
 
-    records = load_findings(path)
-    target = next(
-        (rec for rec in records if rec.dedup_key == identifier or rec.id == identifier),
-        None,
-    )
-    if target is None:
-        raise KeyError(f"finding not found: {identifier}")
+    with _locked(path):
+        records = load_findings(path)
+        target = next(
+            (rec for rec in records if rec.dedup_key == identifier or rec.id == identifier),
+            None,
+        )
+        if target is None:
+            raise KeyError(f"finding not found: {identifier}")
 
-    target.triage = TriageState(
-        status=status,
-        task=task.strip() if task and task.strip() else None,
-        reason=reason.strip() if reason and reason.strip() else None,
-        updated_at=utc_now_iso(),
-    )
-    write_findings_atomic(path, records)
-    return records, target
+        target.triage = TriageState(
+            status=status,
+            task=task.strip() if task and task.strip() else None,
+            reason=reason.strip() if reason and reason.strip() else None,
+            updated_at=utc_now_iso(),
+        )
+        write_findings_atomic(path, records)
+        return records, target

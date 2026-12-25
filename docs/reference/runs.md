@@ -817,10 +817,17 @@ A run you collect from may still be in progress, so every collect brings the rec
 
 The file is written only when a record is added or changes, or does not exist yet.
 
+`collect` can run while you triage with `mark` or `view`:
+
+- Writers of one findings file take turns through a lock on its directory, so no lock file appears beside it.
+- `collect` holds the lock only to read the file again and replace it, not while it scans journals.
+- `triage` comes from the file as it is at that moment, so an update saved during the scan stays.
+- When another `collect` changes the file during the scan, `collect` scans again, so an older scan does not replace a newer result.
+
 ### `dop findings list`, `mark` and `view`
 
 - `dop findings list [path]` prints matching findings as a table or JSON (`--json`), with `--filter` (`open`, `all`, `new`, `skipped`, `task`, `rejected`; default `open`, which shows `new` and `skipped` without the `resolved` records nobody triaged), `--search`, `--severity`, `--node` and `--limit`.
-- `dop findings mark <id> --status <new|skipped|task|rejected>` updates one finding's triage state atomically (reloading and merging from disk first so concurrent `collect` writes are kept); `--status task` requires `--task <id>`, and `--reason` records an optional note.
+- `dop findings mark <id> --status <new|skipped|task|rejected>` updates one finding's triage state atomically (reading the file again under the same lock `collect` writes under, so concurrent `collect` writes are kept); `--status task` requires `--task <id>`, and `--reason` records an optional note.
 - `dop findings view [path]` opens an interactive curses table viewer with `--filter`, `--search`, `--dump` (static table) and `--limit`.
   When `--dump` is set, stdin or stdout is not a TTY, or curses is unavailable, it prints a static table and exits.
   Inside the viewer, `j`/`k` and arrows move, `h`/`l` scroll horizontally, `Enter` opens the detail view, `/` searches, `f` cycles filters, `s`/`t`/`r`/`n` save triage updates atomically (also in the detail view), `R` reloads from disk, `?` opens the keybinding help and `q` quits.

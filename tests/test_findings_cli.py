@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 import dopflow.cli as cli_mod
+import dopflow.findings_store as store
 from dopflow.cli import app
 from dopflow.findings_store import (
     CollectedFinding,
@@ -398,6 +401,103 @@ def test_update_triage_atomic_reloads_and_preserves_concurrent_collect(tmp_path:
     assert updated.triage.status == "task"
     assert updated.triage.task == "TASK-99"
     assert {r.body for r in load_findings(out)} == {"First", "Second"}
+
+
+def _during_scan(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:
+    """Run `action` once, right after `collect` first reads a run journal."""
+    real = store._read_run_findings
+    pending = [action]
+
+    def read(journal: EventJournal) -> Any:
+        run = real(journal)
+        if pending:
+            pending.pop()()
+        return run
+
+    monkeypatch.setattr(store, "_read_run_findings", read)
+
+
+@pytest.mark.parametrize("change", ["updated", "merged", "added"])
+def test_triage_saved_while_collect_scans_survives_the_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    if change == "updated":
+        journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+    else:
+        finding = _NIT if change == "merged" else {**_NIT, "line": 2, "body": "Other"}
+        _write_events(runs, "20261224-1100-b002", [_review_round("2026-12-24T11:01:00Z", finding)])
+    first_id = load_findings(out)[0].id
+    _during_scan(monkeypatch, lambda: update_triage_atomic(out, first_id, status="task", task="T-9"))
+
+    res = collect_into_file(runs, out)
+
+    assert getattr(res, change) == 1
+    records = load_findings(out)
+    assert (records[0].triage.status, records[0].triage.task) == ("task", "T-9")
+    assert len(records) == (2 if change == "added" else 1)
+    assert (records[0].verdict is not None) == (change == "updated")
+    assert records[0].last_seen.count == (2 if change == "merged" else 1)
+    assert list(tmp_path.glob("*findings*")) == [out]  # no lock or temp file stays behind
+
+
+def test_collect_scans_again_when_another_collect_writes_during_its_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+
+    def finish_the_run_and_collect() -> None:
+        journal.append(_clean_end("2026-12-24T10:03:00Z"))
+        _write_events(
+            runs, "20261224-1100-b002", [_review_round("2026-12-24T11:01:00Z", {**_NIT, "body": "Other"})]
+        )
+        collect_into_file(runs, out)
+
+    _during_scan(monkeypatch, finish_the_run_and_collect)
+
+    collect_into_file(runs, out)
+
+    assert [(r.body, r.resolved) for r in load_findings(out)] == [("Nit", True), ("Other", False)]
+
+
+@pytest.mark.parametrize("first", ["collect", "mark"])
+def test_collect_and_triage_writes_take_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+    first_id = load_findings(out)[0].id
+    writers: dict[str, Callable[[], object]] = {
+        "collect": lambda: collect_into_file(runs, out),
+        "mark": lambda: update_triage_atomic(out, first_id, status="skipped"),
+    }
+    second = "mark" if first == "collect" else "collect"
+    real_write = store.write_findings_atomic
+    writing, release = threading.Event(), threading.Event()
+
+    def write(path: Path, records: Any) -> None:
+        if threading.current_thread().name == first:
+            writing.set()
+            assert release.wait(10)
+        real_write(path, records)
+
+    monkeypatch.setattr(store, "write_findings_atomic", write)
+    holder = threading.Thread(target=writers[first], name=first, daemon=True)
+    waiter = threading.Thread(target=writers[second], name=second, daemon=True)
+    holder.start()
+    assert writing.wait(10)
+    waiter.start()
+    waiter.join(0.5)
+    blocked = waiter.is_alive()
+    release.set()
+    holder.join(10)
+    waiter.join(10)
+
+    assert blocked, f"{second} did not wait for {first}"
+    rec = load_findings(out)[0]
+    assert rec.triage.status == "skipped"
+    assert rec.verdict is not None and rec.verdict.status == "rejected"
 
 
 def test_cli_collect_list_mark_and_view_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
