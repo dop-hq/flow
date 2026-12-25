@@ -3358,8 +3358,8 @@ def tail(
     Journal events print as `dop run --log` prints them. Each agent node's session log is followed
     from the node's start, one line per step (tool call, first line of assistant text) as the
     node's runner adapter decodes it; a runner without a decoder shows its raw log lines. Lines are
-    cut to the terminal width on a terminal. Exits after `run_completed`, at once for a run that
-    already completed, after printing it whole. A run without `run_completed` is followed until
+    cut to the terminal width on a terminal. Exits after `run_completed` (of a resumed run the last
+    one), at once for a run that already completed, after printing it whole. A run without `run_completed` is followed until
     Ctrl-C, so a `dop resume` of it shows; after two minutes without a new line, stderr says the run
     may be interrupted. Reads only files under the runs directory.
 

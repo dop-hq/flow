@@ -21,6 +21,7 @@ from dopflow.journal import (
     NodeWaitingEvent,
     RunClosedEvent,
     RunCompletedEvent,
+    RunStartedEvent,
     UnitRunStartedEvent,
     node_key,
     parse_event,
@@ -116,9 +117,13 @@ class _Follower:
         """What arrived since the last poll, and whether anything did."""
         out: list[JournalEvent | SessionLine] = []
         changed = False
-        for line in self.journal.read():
+        events = [parse_event(json.loads(line)) for line in self.journal.read()]
+        # an end a later `run_started` follows was resumed past: only the latest one ends the run
+        bounds = (RunStartedEvent, RunCompletedEvent, RunClosedEvent)
+        latest = next((ev for ev in reversed(events) if isinstance(ev, bounds)), None)
+        end = None if isinstance(latest, RunStartedEvent) else latest
+        for ev in events:
             changed = True
-            ev = parse_event(json.loads(line))
             node_id = getattr(ev, "node_id", None)
             key = node_key(node_id, getattr(ev, "task_id", None)) if node_id is not None else None
             ending = isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent | NodeStartedEvent)
@@ -127,9 +132,11 @@ class _Follower:
             if isinstance(ev, RunCompletedEvent | RunClosedEvent):
                 for session in self.sessions.values():
                     out.extend(session.drain())
-                out.append(ev)
-                self.done = True
-                return out, True
+                self.sessions.clear()
+                if ev is end:
+                    out.append(ev)
+                    self.done = True
+                    return out, True
             out.append(ev)
             # only a node that ran on a harness has a session; an exec node's log is no session
             if isinstance(ev, NodeStartedEvent) and ev.harness and ev.log_path and key is not None:
@@ -153,7 +160,8 @@ def follow_run(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[JournalEvent | SessionLine | Quiet]:
-    """Journal events and session lines of the run in `run_dir`, in arrival order, until `run_completed`.
+    """Journal events and session lines of the run in `run_dir`, in arrival order, until `run_completed`
+    or `run_closed`; of a resumed run the last one, past those of its earlier segments.
 
     The session log of a node that ran on a harness (`node_started.harness` set) is followed from
     its `node_started` on; other nodes' logs (an exec node's output) are not followed; the lines it holds when the node
@@ -196,7 +204,7 @@ def follow_wave(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[JournalEvent | SessionLine | UnitItem | Quiet]:
-    """The wave run in `run_dir` and its unit runs, in arrival order, until the wave run's
+    """The wave run in `run_dir` and its unit runs, in arrival order, until the wave run's last
     `run_completed` or `run_closed`. A unit run is followed from the wave journal's
     `unit_run_started` on, from its start; each of its items comes as a `UnitItem` naming its unit.
     The unit runs' items that arrived by the wave's end come before it."""

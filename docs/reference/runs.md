@@ -224,7 +224,7 @@ Its keys:
 
 While a scheduler runs, `units` are its units with its unit status (`running`, `ok`, `failed`, `parked`, `interrupted`).
 A wave's unit also reads `waiting` while its pool waits for its account's reset, and `interrupted` while the pool holds it beyond the wait.
-Without a live scheduler the object describes the latest run with `live: false`: one unit, the run's task, with the run's status (`completed`, `failed`, `parked`, `interrupted`, `running`, `closed`), `stopped_at` its end, `stop_reason` its close reason, task park or waiting reason, and empty `waiting` and `accounts`.
+Without a live scheduler the object describes the latest run with `live: false`: one unit, the run's task, with the run's status (`completed`, `failed`, `parked`, `interrupted`, `running`, `closed`), `stopped_at` the end of its latest segment (`null` while it runs or after an interruption), `stop_reason` its close reason, task park or waiting reason, and empty `waiting` and `accounts`.
 For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
 With no runs it prints the same keys with `null` values and empty lists, and exits 0.
 
@@ -432,13 +432,14 @@ For a harness without it, `dop tail` shows raw lines.
 Only a node that ran on a harness has a session; an exec node's log is not followed.
 
 It exits after `run_completed` or `run_closed`; for a run that already completed or closed, it exits at once after printing it whole.
+A resumed run goes past the `run_completed` of an earlier segment (a `run_started` follows it) and ends at the last one.
 A run without `run_completed` or `run_closed` is followed until Ctrl-C, so a `dop resume` of it shows.
 After two minutes without a new line, stderr says the run may be interrupted.
 A session started again into the same log (a failed resume) prints only its new lines.
 
 `dop tail` on a wave run follows the wave's events and the events and session lines of its unit runs, from each unit run's start, in arrival order.
 A line of a unit run starts with `[<unit>]`; the wave's own lines have no such prefix.
-It exits with the wave run's `run_completed` or `run_closed`, after the lines the unit runs wrote before.
+It exits with the wave run's last `run_completed` or `run_closed`, after the lines the unit runs wrote before.
 
 ## dop session
 
@@ -500,6 +501,9 @@ A session cut off before any attempt of it ended (no result, so no cost reported
 A session log would not know more: the cut-off attempt wrote no result event there either.
 A run recorded before 2026-12-09 13:14 UTC journaled the cumulative cost of a resumed session in each attempt, so the report counts such a session's earlier attempts again.
 A run's outcome is `completed`, `failed`, `parked` or `interrupted`, and the total row counts failed and parked runs apart.
+A segment of a run goes from a start (the first or a resume) to its `run_completed`, or else to the last event before the next start or `run_closed`.
+A run's `duration_ms` sums its segments, so the time between an interruption and a resume or `dop close` does not count.
+Its `wall_clock_ms` goes from the first start to the `run_completed` of the latest segment, or else to the last event before any `run_closed`.
 Each task has an outcome of its own, from its own events:
 
 - `completed`: its pass ended ok (`pass_ended`) or the run landed it (`run_completed.landed_tasks`), whatever stopped the run afterwards.

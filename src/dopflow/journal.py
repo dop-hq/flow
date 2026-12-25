@@ -1745,6 +1745,9 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.status = "running"
             state.error = None
             state.closed_reason = None
+            # an end an earlier segment reached is not this segment's end
+            state.park = None
+            state.finished_at = None
             # each start warns about the engine it ran with; what a run did stays across starts
             state.warning_events = [
                 w
@@ -2594,31 +2597,42 @@ def _ts_ms(ts: str) -> int:
 def run_segments_ms(events: list[JournalEvent]) -> list[int]:
     """Duration of each segment of a run: a segment runs from a `run_started` (the first or a
     resume) to the segment's `run_completed`, or else to the last event journaled before the next
-    `run_started` or the journal's end (an interruption leaves no event of its own)."""
+    `run_started`, a `run_closed` or the journal's end (an interruption leaves no event of its own,
+    and closing a run is no work of it)."""
     segments: list[int] = []
     start: str | None = None
     end: str | None = None
-    closed = False
+    ended = False
     for ev in events:
         if isinstance(ev, RunStartedEvent):
             if start is not None and end is not None:
                 segments.append(max(0, _ts_ms(end) - _ts_ms(start)))
-            start, end, closed = ev.ts, ev.ts, False
-        elif start is not None and not closed:
-            end = ev.ts
-            closed = isinstance(ev, RunCompletedEvent)
+            start, end, ended = ev.ts, ev.ts, False
+        elif start is not None and not ended:
+            if isinstance(ev, RunClosedEvent):
+                ended = True
+            else:
+                end = ev.ts
+                ended = isinstance(ev, RunCompletedEvent)
     if start is not None and end is not None:
         segments.append(max(0, _ts_ms(end) - _ts_ms(start)))
     return segments
 
 
 def run_wall_clock_ms(events: list[JournalEvent]) -> int:
-    """Wall-clock from the run's first `run_started` to its last `run_completed` (or last event)."""
+    """Wall-clock from the run's first `run_started` to the `run_completed` of its latest segment,
+    or else, while that segment runs or after it was interrupted, to the last event before its
+    `run_closed`, if it has one."""
     starts = [ev.ts for ev in events if isinstance(ev, RunStartedEvent)]
     if not starts:
         return 0
-    ends = [ev.ts for ev in events if isinstance(ev, RunCompletedEvent)] or [events[-1].ts]
-    return max(0, _ts_ms(ends[-1]) - _ts_ms(starts[0]))
+    latest = next(ev for ev in reversed(events) if isinstance(ev, RunStartedEvent | RunCompletedEvent))
+    if isinstance(latest, RunCompletedEvent):
+        end = latest.ts
+    else:
+        close = next((i for i, ev in enumerate(events) if isinstance(ev, RunClosedEvent)), len(events))
+        end = events[close - 1].ts
+    return max(0, _ts_ms(end) - _ts_ms(starts[0]))
 
 
 def _first_event_ts(events_path: Path) -> str:
