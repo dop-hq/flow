@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import dopflow.cli as cli_mod
@@ -23,7 +24,13 @@ from dopflow.findings_store import (
     merge_collected,
     update_triage_atomic,
 )
-from dopflow.findings_view import filter_records, format_location, format_status, format_verdict
+from dopflow.findings_view import (
+    filter_records,
+    format_location,
+    format_status,
+    format_verdict,
+    render_table,
+)
 from dopflow.journal import (
     EventJournal,
     LoopEndedEvent,
@@ -33,6 +40,7 @@ from dopflow.journal import (
     RunStartedEvent,
     UnitRunStartedEvent,
 )
+from dopflow.plain_console import PlainTextConsole
 
 runner = CliRunner()
 
@@ -766,3 +774,52 @@ def test_collect_that_changes_nothing_does_not_write(tmp_path: Path, monkeypatch
     monkeypatch.setattr("dopflow.findings_store.write_findings_atomic", refuse)
     res = collect_into_file(runs, out)
     assert (res.added, res.merged, res.updated) == (0, 0, 0)
+
+
+def _literal_finding(**overrides: Any) -> CollectedFinding:
+    fields: dict[str, Any] = {
+        "id": "f_1",
+        "dedup_key": "k1",
+        "file": "app/[id]/page.tsx",
+        "body": "fix [/login] route",
+        "severity": "low",
+        "source": {"run_id": "r", "node": "unit/review", "found_at": "2026-12-25T00:00:00Z"},
+        "last_seen": {"run_id": "r", "found_at": "2026-12-25T00:00:00Z"},
+    }
+    return CollectedFinding.model_validate({**fields, **overrides})
+
+
+@pytest.mark.parametrize("command", [["list"], ["view", "--dump"]])
+def test_cli_tables_print_external_text_literally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    monkeypatch.setattr(cli_mod, "console", PlainTextConsole(width=400, color_system=None))
+    path = tmp_path / "findings.jsonl"
+    path.write_text(_literal_finding().model_dump_json() + "\n", encoding="utf-8")
+    res = runner.invoke(app, ["findings", command[0], str(path), *command[1:]])
+    assert res.exit_code == 0, res.output
+    for text in ("fix [/login] route", "app/[id]/page.tsx", "[filter=open]"):
+        assert text in res.output
+
+
+@pytest.mark.parametrize("own_console", [True, False])
+def test_render_table_prints_every_external_cell_verbatim(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, own_console: bool
+) -> None:
+    def text(name: str) -> str:
+        return rf"{name}\[x] [/y] :100:"
+
+    rec = _literal_finding(
+        file=text("file"),
+        body=text("body"),
+        severity=text("sev"),
+        source={"run_id": "r", "node": text("node"), "task": text("source"), "found_at": "now"},
+        verdict={"status": text("verdict"), "node": "n"},
+        triage={"status": "task", "task": text("linked")},
+    )
+    monkeypatch.setenv("COLUMNS", "400")
+    render_table([rec], status_filter="all", console=None if own_console else Console(width=400))
+    out = capsys.readouterr().out
+    for name in ("file", "body", "sev", "node", "source", "verdict", "linked"):
+        assert text(name) in out, name
+    assert "[filter=all]" in out

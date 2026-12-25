@@ -826,6 +826,7 @@ The file is written only when a record is added or changes, or does not exist ye
 
 ### `dop findings list`, `mark` and `view`
 
+- The tables of `dop findings list` and `view --dump` print the text of a finding as written: square brackets and emoji codes such as `:100:` stay.
 - `dop findings list [path]` prints matching findings as a table or JSON (`--json`), with `--filter` (`open`, `all`, `new`, `skipped`, `task`, `rejected`; default `open`, which shows `new` and `skipped` without the `resolved` records nobody triaged), `--search`, `--severity`, `--node` and `--limit`.
 - `dop findings mark <id> --status <new|skipped|task|rejected>` updates one finding's triage state atomically (reading the file again under the same lock `collect` writes under, so concurrent `collect` writes are kept); `--status task` requires `--task <id>`, and `--reason` records an optional note.
 - `dop findings view [path]` opens an interactive curses table viewer with `--filter`, `--search`, `--dump` (static table) and `--limit`.

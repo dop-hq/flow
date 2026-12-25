@@ -29,6 +29,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- `dop findings list` and `dop findings view --dump` print every cell and the `[filter=...]` footer literally, where a finding holding `[/login]` stopped the command with `MarkupError` and other bracketed text was dropped.
+  `dop` prints emoji codes as written, so `tests/test_a.py:100:` keeps its line number in `dop run`, `dop status` and every other command.
+  Migration: none for workflows and journals.
+
 - A prompt of 128 KiB or more starts its session: the `claude` and `agy` adapters pass it on stdin.
   A session or `exec` command that fails on an operating system error, such as `Argument list too long`, ends its node with `node_failed`, so `on_fail` and the failure transition apply, where it stopped the run and left the task in progress.
   Migration: none for workflows and journals; a resume of a run stopped this way runs the node again.

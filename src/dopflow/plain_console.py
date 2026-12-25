@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import Any
 
 from rich.console import Console, ConsoleOptions, RenderableType
 from rich.segment import Segment
@@ -18,12 +19,17 @@ _CONTROL = re.compile(
 
 
 class PlainTextConsole(Console):
-    """A console that prints text without the control characters in it.
+    """A console that prints text without the control characters in it, and emoji codes as written.
 
     Session output, errors, reasons and titles come from runners and boards, and an escape sequence
     in them would steer the operator's terminal. Links go too: rich writes a link's target into an
     escape sequence, and no dop output uses one. Other styles and rich's cursor control stay.
+    Emoji replacement is off: it turns the line number in `test_a.py:100:` into a picture, and
+    escaping markup does not stop it.
     """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(emoji=False, **kwargs)
 
     def render(self, renderable: RenderableType, options: ConsoleOptions | None = None) -> Iterable[Segment]:
         for text, style, control in super().render(renderable, options):

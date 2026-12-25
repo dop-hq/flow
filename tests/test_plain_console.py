@@ -575,3 +575,16 @@ def test_plan_preserves_backslash_before_bracket_in_title(
     )
     assert res.exit_code == 0, f"stdout={out.getvalue()!r} stderr={err.getvalue()!r} exc={res.exception!r}"
     assert f"T-1 — {title}" in out.getvalue()
+
+
+def test_emoji_codes_print_verbatim() -> None:
+    line = "tests/test_a.py:100: AssertionError"
+    out = io.StringIO()
+    console = _console(out)
+    console.print(line)
+    console.print(line, markup=False, highlight=False)
+    table = Table(title=line, caption=line)
+    table.add_column(line)
+    table.add_row(line)
+    console.print(table)
+    assert out.getvalue().count(line) == 6

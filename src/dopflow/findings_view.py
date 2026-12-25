@@ -9,6 +9,7 @@ from typing import Any
 from rich import box
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from dopflow.findings_store import (
     STATUS_FILTERS,
@@ -17,6 +18,7 @@ from dopflow.findings_store import (
     load_findings,
     update_triage_atomic,
 )
+from dopflow.plain_console import PlainTextConsole
 
 try:
     import curses as _curses
@@ -153,7 +155,7 @@ def render_table(
         nodes=nodes,
     )
     rows = filtered[:limit] if limit > 0 else filtered
-    out = console or Console()
+    out = console or PlainTextConsole()
     table = Table(show_header=True, header_style="bold", box=box.SIMPLE, pad_edge=False)
     table.add_column("ID", no_wrap=True)
     table.add_column("STATUS", no_wrap=True)
@@ -166,7 +168,7 @@ def render_table(
     table.add_column("BODY", overflow="fold", min_width=24)
     for rec in rows:
         sev_label = rec.severity if rec.actionable else f"{rec.severity} (info)"
-        table.add_row(
+        cells = (
             rec.id,
             format_status(rec),
             sev_label,
@@ -177,10 +179,13 @@ def render_table(
             str(rec.last_seen.count),
             rec.body.replace("\n", " "),
         )
+        # Text cells are literal: runners and boards write them, and Rich parses a str as markup
+        table.add_row(*(Text(cell) for cell in cells))
     out.print(table)
     out.print(
         f"Shown {len(rows)} of {len(filtered)} matching ({len(records)} total) "
-        f"[filter={status_filter}]"
+        f"[filter={status_filter}]",
+        markup=False,
     )
 
 
