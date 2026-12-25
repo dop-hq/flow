@@ -84,10 +84,15 @@ class Rules(StatusRule, Protocol):
         running: Sequence[Task],
         *,
         provider: TaskProvider | None = None,
+        would_start: Collection[str] | None = None,
     ) -> str | None:
         """None when the admitted `task` may start now, else the reason it waits. `board` holds the
         provider's active tasks, `running` the tasks of the units running now, and `provider` lets
-        start rules resolve dependencies absent from `board` via `TaskProvider.get_task`."""
+        start rules resolve dependencies absent from `board` via `TaskProvider.get_task`.
+
+        `would_start` words the reason for a preview of a simulated start: it holds the ids of the
+        tasks of `running` that the simulation starts, and no reason calls a task running. None
+        words it for a scheduler that runs the tasks."""
         ...
 
 
@@ -155,6 +160,7 @@ class BuiltinRules:
         running: Sequence[Task],
         *,
         provider: TaskProvider | None = None,
+        would_start: Collection[str] | None = None,
     ) -> str | None:
         by_id = {t.id: t for t in board}
         for dep in task.dependencies:
@@ -176,6 +182,8 @@ class BuiltinRules:
                         "as archived" if other.meta.get("archived") else "via provider",
                     )
             if other.status != "done":
+                if would_start is not None and dep in would_start:
+                    return f"dependency {dep} would start first, not done"
                 return f"dependency {dep} is {other.status}, not done"
         if self.conflict_rule == "hard-paths":
             for other in running:
@@ -184,7 +192,13 @@ class BuiltinRules:
                 for mine in task.paths:
                     for theirs in other.paths:
                         if paths_overlap(mine, theirs):
-                            return f"path {mine} overlaps {theirs} of running task {other.id}"
+                            if would_start is None:
+                                holder = f"running task {other.id}"
+                            elif other.id in would_start:
+                                holder = f"task {other.id}, which would start first"
+                            else:
+                                holder = f"in-progress task {other.id}"
+                            return f"path {mine} overlaps {theirs} of {holder}"
         return None
 
 
@@ -283,14 +297,17 @@ def waiting_tasks(
     *,
     moved: Collection[str] = (),
     provider: TaskProvider | None = None,
+    would_start: Collection[str] | None = None,
 ) -> tuple[list[Task], list[tuple[Task, str]]]:
     """Admitted tasks that may start now, and each other admitted task with the reason it waits. A
     task in `moved` (`dop move`) is asked to start without running tasks, so only what the board
-    says (its dependencies) holds it back, not the paths of the running ones."""
+    says (its dependencies) holds it back, not the paths of the running ones. `would_start` words the
+    reasons for a preview (`Rules.start`)."""
     ready: list[Task] = []
     waiting: list[tuple[Task, str]] = []
     for task in admitted:
-        reason = rules.start(task, board, () if task.id in moved else running, provider=provider)
+        held_by = () if task.id in moved else running
+        reason = rules.start(task, board, held_by, provider=provider, would_start=would_start)
         if reason is None:
             ready.append(task)
         else:
@@ -308,13 +325,15 @@ def start_order(
     taken: int = 0,
     moved: Collection[str] = (),
     provider: TaskProvider | None = None,
+    preview: bool = False,
 ) -> tuple[list[Task], list[tuple[Task, str]]]:
     """The admitted tasks a scheduler with `lanes` lanes, `taken` of them busy, starts first, and
     each other admitted task with the reason it waits. Follows the scheduler's pick: the first task
     of the first unit `waiting_tasks` lets start, again until the lanes are full or no task may
     start; each started task then counts as running for the start rule and reads `in_progress` on
     the board, as after its start transition. A task in `moved` waits for no running task's paths
-    and comes first, so the next free lane starts it once its dependencies are met."""
+    and comes first, so the next free lane starts it once its dependencies are met. With `preview`
+    the reasons read as those of a simulated start, for `dop plan`, which starts nothing."""
     started: list[Task] = []
     pending = sorted(admitted, key=lambda t: t.id not in moved)
     sim_board = list(board)
@@ -327,8 +346,16 @@ def start_order(
         started.append(first)
         pending.remove(first)
         sim_board = [t.model_copy(update={"status": "in_progress"}) if t.id == first.id else t for t in sim_board]
-    startable, waiting = waiting_tasks(pending, sim_board, [*running, *started], rules, moved=moved, provider=provider)
-    full = f"every lane is taken ({lanes} of {lanes})"
+    startable, waiting = waiting_tasks(
+        pending,
+        sim_board,
+        [*running, *started],
+        rules,
+        moved=moved,
+        provider=provider,
+        would_start={t.id for t in started} if preview else None,
+    )
+    full = "waits: no free slot" if preview else f"every lane is taken ({lanes} of {lanes})"
     lane_waits = [(t, full) for t in startable]
     order = {t.id: i for i, t in enumerate(pending)}
     return started, sorted([*waiting, *lane_waits], key=lambda tw: order[tw[0].id])

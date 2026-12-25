@@ -1082,6 +1082,7 @@ def plan(
     ] = "HEAD",
 ) -> None:
     """Strictly read-only preview of accounts, quotas, experiment arm, planned nodes and worktree."""
+    console.print("Preview: a simulated start, nothing runs from this command.", highlight=False, soft_wrap=True)
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     try:
         wf = load_workflow(workflow)
@@ -1142,6 +1143,7 @@ def plan(
                     rules,
                     moved=moved_tasks(runs_dir, board),
                     provider=task_provider,
+                    would_start=(),
                 )
         else:
             selected = Task(id=only, title=only)
@@ -1159,6 +1161,7 @@ def plan(
             taken=len(on_lanes),
             moved=moved_tasks(runs_dir, board),
             provider=task_provider,
+            preview=True,
         )
         selected = starting[0] if starting else None
 
@@ -1260,7 +1263,7 @@ def plan(
         exp_str = f" · experiment={report.experiment} arm={report.arm}" if report.experiment else ""
         console.print(
             Text.assemble(
-                ("Task: ", "bold"),
+                ("Planned task: ", "bold"),
                 f"{report.task.id} — {report.task.title} "
                 f"(tier={report.task.tier or 'none'}, status={report.task.status}){exp_str}",
             )
@@ -1272,11 +1275,11 @@ def plan(
         for task, reason in skipped:
             console.print(f"  {task.id}: {reason}", markup=False, highlight=False, soft_wrap=True)
     if starting:
-        console.print("[bold]Admitted, starting first:[/bold]")
+        console.print("[bold]Admitted, would start first:[/bold]")
         for task in starting:
             console.print(f"  {task.id}", markup=False, highlight=False)
     if waiting:
-        console.print("[bold]Admitted, waiting to start:[/bold]")
+        console.print("[bold]Admitted, would wait:[/bold]")
         for task, reason in waiting:
             console.print(f"  {task.id}: {reason}", markup=False, highlight=False, soft_wrap=True)
     if report.resume_run_id:

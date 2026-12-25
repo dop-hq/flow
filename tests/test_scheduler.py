@@ -784,10 +784,16 @@ def test_state_lists_every_admitted_task_that_waits_while_every_lane_is_taken(tm
     assert status.exit_code == 0, status.output
     assert plan.exit_code == 0, plan.output
     assert "waiting 4" in status.output
+    previewed = [
+        ("T-2", "waits: no free slot"),
+        ("T-3", "path src/a.py overlaps src/a.py of in-progress task T-1"),
+        ("T-4", "dependency T-1 is in_progress, not done"),
+        ("T-5", "waits: no free slot"),
+    ]
     plan_lines = plan.output.splitlines()
-    start = plan_lines.index("Admitted, waiting to start:") + 1
-    assert [line.strip() for line in plan_lines[start : start + 4]] == [f"{t}: {r}" for t, r in expected]
-    assert "Admitted, starting first:" not in plan.output
+    start = plan_lines.index("Admitted, would wait:") + 1
+    assert [line.strip() for line in plan_lines[start : start + 4]] == [f"{t}: {r}" for t, r in previewed]
+    assert "Admitted, would start first:" not in plan.output
     for task_id, reason in expected:
         assert any(task_id in line and reason in line for line in status.output.splitlines())
 
@@ -827,10 +833,10 @@ def test_plan_leaves_out_the_tasks_a_live_scheduler_already_ran(tmp_path: Path) 
     plan = seen["plan"]
     assert plan.exit_code == 0, plan.output
     lines = plan.output.splitlines()
-    start = lines.index("Admitted, waiting to start:") + 1
-    assert [line.strip() for line in lines[start:] if line.startswith("  T-")][:1] == ["T-3: every lane is taken (1 of 1)"]
-    assert "T-1" not in plan.output.split("Admitted, waiting to start:")[1].split("\n\n")[0]
-    assert "Admitted, starting first:" not in plan.output
+    start = lines.index("Admitted, would wait:") + 1
+    assert [line.strip() for line in lines[start:] if line.startswith("  T-")][:1] == ["T-3: waits: no free slot"]
+    assert "T-1" not in plan.output.split("Admitted, would wait:")[1].split("\n\n")[0]
+    assert "Admitted, would start first:" not in plan.output
 
 
 # ------------------------------------------------------------------ dop move

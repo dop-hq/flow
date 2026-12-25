@@ -230,9 +230,15 @@ class CelRules:
         return self.builtin.units(tasks)
 
     def start(
-        self, task: Task, board: Sequence[Task], running: Sequence[Task], *, provider: object | None = None
+        self,
+        task: Task,
+        board: Sequence[Task],
+        running: Sequence[Task],
+        *,
+        provider: object | None = None,
+        would_start: Collection[str] | None = None,
     ) -> str | None:
-        return self.builtin.start(task, board, running, provider=provider)  # type: ignore[arg-type]
+        return self.builtin.start(task, board, running, provider=provider, would_start=would_start)  # type: ignore[arg-type]
 
 
 class CelTransitions:

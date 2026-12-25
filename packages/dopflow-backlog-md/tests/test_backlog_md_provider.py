@@ -381,7 +381,7 @@ def test_workflow_configures_blocked_label_under_tasks(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert "TASK-1: status blocked, intake takes ready" in res.output
-    assert "Task: TASK-2" in res.output
+    assert "Planned task: TASK-2" in res.output
 
 
 def test_backlog_md_provider_records_and_reads_task_runs(tmp_path: Path) -> None:

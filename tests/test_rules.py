@@ -78,7 +78,7 @@ def test_plan_and_fresh_run_skip_tasks_with_excluded_label(tmp_path: Path) -> No
         env={"COLUMNS": "200"},
     )
     assert plan.exit_code == 0, plan.output
-    assert "Task: TASK-2" in plan.output
+    assert "Planned task: TASK-2" in plan.output
     assert "TASK-1: has excluded label host" in plan.output
 
     run = CliRunner().invoke(
@@ -128,7 +128,7 @@ def test_plan_selects_an_admitted_task_and_says_why_others_are_skipped(tmp_path:
         env={"COLUMNS": "200"},
     )
     assert res.exit_code == 0, res.output
-    assert "Task: TASK-3" in res.output
+    assert "Planned task: TASK-3" in res.output
     assert "TASK-1: status todo, intake takes ready" in res.output
     assert "TASK-2: status in_progress, intake takes ready" in res.output
 
@@ -212,7 +212,13 @@ class _AdmitAll:
         return [Unit(id="all", tasks=[t.id for t in tasks])]
 
     def start(
-        self, task: Task, board: Sequence[Task], running: Sequence[Task], *, provider: object | None = None
+        self,
+        task: Task,
+        board: Sequence[Task],
+        running: Sequence[Task],
+        *,
+        provider: object | None = None,
+        would_start: object | None = None,
     ) -> str | None:
         return None
 

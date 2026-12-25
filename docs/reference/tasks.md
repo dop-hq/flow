@@ -122,13 +122,16 @@ A task without paths never waits for paths, and conflicts beyond declared paths 
 `conflict_rule: none` ignores paths.
 Any other value fails `dop validate`, and so does `conflict_rule` on a step.
 
-`dop plan` simulates the scheduler's start order with the effective lane count ([scheduler.md](scheduler.md)):
+`dop plan` simulates the scheduler's start order with the effective lane count ([scheduler.md](scheduler.md)).
+Its output says at its head that it is a preview and that the command runs nothing.
+In the simulation:
 
 - it treats the board's `in_progress` tasks as running;
 - it picks admitted tasks as the scheduler does until the lanes are full, counting each picked task as running;
-- it lists the tasks that start first;
-- it lists each other admitted task with what it will wait on: a dependency, a path overlapping a named task's path, or a full set of lanes;
-- it selects the first task that starts.
+- it lists the tasks that would start first;
+- it lists each other admitted task with what it would wait on: a dependency, a path overlapping a named task's path, or a slot (`waits: no free slot`);
+- a path clash names a task that would start first as `task <ID>, which would start first`, and any other holder as `in-progress task <ID>`;
+- it selects the first task that would start.
 
 ## Units
 
