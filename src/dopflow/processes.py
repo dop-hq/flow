@@ -12,7 +12,7 @@ import contextlib
 import os
 import signal
 import subprocess
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -103,10 +103,14 @@ async def read_until_exit(proc: asyncio.subprocess.Process, *readers: Coroutine[
         _close_pipes(proc)
 
 
-async def read_into(stream: asyncio.StreamReader, buffer: bytearray) -> None:
-    """Append everything `stream` delivers to `buffer`."""
+async def read_into(
+    stream: asyncio.StreamReader, buffer: bytearray, *, heard: Callable[[], None] | None = None
+) -> None:
+    """Append everything `stream` delivers to `buffer`; `heard` is called for each chunk."""
     while chunk := await stream.read(65536):
         buffer += chunk
+        if heard is not None:
+            heard()
 
 
 def process_identity(pid: int) -> str | None:

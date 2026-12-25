@@ -43,6 +43,7 @@ from dopflow.engine.run_files import (
     _task_as_read,
 )
 from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, met_agent_criteria
+from dopflow.engine.silence import DEFAULT_SILENT_STEP_AFTER_MIN, SilenceClock, SystemClock
 from dopflow.engine.wave import UnitEnd, WaveMixin, _WaveStateFile
 from dopflow.harnesses import build_harness, resolve_harness
 from dopflow.journal import (
@@ -176,6 +177,8 @@ class StepEngine(
         locks: dict[str, int] | None = None,
         notifiers: list[Notifier] | None = None,
         accept_changes: bool = False,
+        silent_step_after_min: int | None = None,
+        silence_clock: SilenceClock | None = None,
     ) -> None:
         self.workflow = workflow
         # the files the workflow and policy were loaded from; each start of a run hashes and copies
@@ -210,6 +213,13 @@ class StepEngine(
         self.harness_factory: HarnessFactory = harness_factory or build_harness
         self.exec_runner: ExecRunner = exec_runner or default_exec_runner
         self.sleep_fn: SleepFn = sleep_fn or asyncio.sleep
+        # policy.yaml `policy.silent_step_after_min`: a step silent for longer is reported; 0: never
+        if silent_step_after_min is None:
+            silent_step_after_min = (
+                router.spec.policy.silent_step_after_min if router is not None else DEFAULT_SILENT_STEP_AFTER_MIN
+            )
+        self.silent_step_after_min = silent_step_after_min
+        self.silence_clock: SilenceClock = silence_clock or SystemClock()
         self.workflow_dir = workflow_dir or Path.cwd()
         self.base_ref = base_ref
         self.harness_override = harness_override

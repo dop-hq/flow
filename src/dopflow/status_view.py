@@ -44,6 +44,7 @@ from dopflow.journal import (
     waiting_text,
 )
 from dopflow.live_usage import load_journaled_policy, read_live_session_stats, split_session_cost
+from dopflow.ownership import run_owned
 from dopflow.protocols import TokenUsage
 from dopflow.stops import stop_requested
 from dopflow.tail import QUIET_SECONDS, LineDecoder, session_log_path
@@ -358,6 +359,24 @@ def _last_session_line(
             return text[: _TAIL_LINE_CHARS - 1] + "…"
         return text
     return None
+
+
+def silent_step_warnings(run_dir: Path, state: RunState) -> list[str]:
+    """The reported silences of the run in `run_dir` that last: the step still runs, under a process
+    that owns the run, and its log was not written since."""
+    reports = [rec.silent for rec in state.nodes.values() if rec.silent is not None]
+    if not reports or not run_owned(run_dir.parent, run_dir.name):
+        return []
+    lasting: list[str] = []
+    for report in reports:
+        last_write = datetime.fromisoformat(report.last_write).timestamp()
+        try:
+            mtime = session_log_path(run_dir, report.log_path).stat().st_mtime
+        except OSError:  # never written
+            mtime = last_write
+        if mtime <= last_write + 0.001:  # the float of the journaled time is exact to the microsecond
+            lasting.append(report.warning)
+    return lasting
 
 
 def _runner_text(rec: NodeRecord) -> str | None:
@@ -738,6 +757,9 @@ def render_status(
         for ev in run_state.warning_events if run_state is not None else ():
             if isinstance(ev, LandedDirtyEvent):
                 header.append(f"\nwarning: {ev.warning}", style="bold yellow")
+    for shown_id, shown in {**run_states, wave_run_id: wave_state}.items():
+        for warning in silent_step_warnings(runs_dir / shown_id, shown) if shown is not None else ():
+            header.append(f"\nwarning: {warning}", style="bold yellow")
     if alive and soft_stop_state(runs_dir, state):
         header.append(
             "\nstopping: running units finish and land, no further unit starts · dop stop --undo starts units again",

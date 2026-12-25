@@ -1991,6 +1991,8 @@ class PolicyOptions(BaseModel):
     wait_for_reset_up_to_min: int = Field(default=20, ge=0)
     # how often one node attempt continues after its session ended on an account limit
     limit_retries: int = Field(default=3, ge=1)
+    # a running agent or exec step that writes nothing to its log for longer is reported; 0: never
+    silent_step_after_min: int = Field(default=20, ge=0)
 
 
 DEFAULT_CREDENTIAL_VARIABLES: tuple[str, ...] = (

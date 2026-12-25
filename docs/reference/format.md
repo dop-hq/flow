@@ -311,6 +311,7 @@ A model's price in US dollars per million tokens. Thinking tokens are part of th
 - `spread_across_subscriptions` (boolean | null)
 - `wait_for_reset_up_to_min` (integer)
 - `limit_retries` (integer)
+- `silent_step_after_min` (integer)
 
 ### RouteBranch
 

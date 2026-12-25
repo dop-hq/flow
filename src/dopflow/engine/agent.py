@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import time
@@ -308,6 +309,11 @@ class AgentMixin(EngineHost):
         if output_dir is not None:
             session_env[OUTPUT_DIR_ENV] = str(output_dir)
 
+        def watched() -> contextlib.AbstractAsyncContextManager[None]:
+            return self._watching_silence(
+                journal, nid=nid, step_id=step_id, task_id=task.id, attempt=attempt, log_path=log_path
+            )
+
         def on_event(ev: dict[str, Any]) -> None:
             etype = ev.get("type")
             if etype == "session" and ev.get("session_id"):
@@ -413,7 +419,8 @@ class AgentMixin(EngineHost):
                             hooks=hooks,
                             wrap_argv=wrap_argv,
                         )
-                        res: SessionResult = await harness.run(req, on_event=on_event)
+                        async with watched():
+                            res: SessionResult = await harness.run(req, on_event=on_event)
 
                         # unknown-session resume failure -> retry once fresh on same sticky harness
                         if not res.ok and res.resume_failed and resume_session_id is not None:
@@ -441,7 +448,8 @@ class AgentMixin(EngineHost):
                                 }
                             )
                             sent = fresh_prompt
-                            res = await harness.run(fresh_req, on_event=on_event)
+                            async with watched():
+                                res = await harness.run(fresh_req, on_event=on_event)
                     # flush any board_write listener callbacks queued via call_soon_threadsafe before node completion
                     await asyncio.sleep(0)
                 except OSError as exc:

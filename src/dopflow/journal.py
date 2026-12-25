@@ -30,6 +30,11 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def epoch_utc(epoch: float) -> str:
+    """An epoch time as `utc_now_iso` writes one, to the microsecond."""
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
 def epoch_iso(epoch_s: int) -> str:
     """An epoch time in seconds as an ISO-8601 UTC timestamp."""
     return datetime.fromtimestamp(epoch_s, tz=UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -490,6 +495,29 @@ class NodeStartedEvent(_BaseEvent):
     # the snapshot of the workspace a writing agent node's attempt started on, which a restart of the
     # attempt goes back to; None for any other node and a provider that restores no snapshot
     start_state: str | None = None
+
+
+class StepSilentEvent(_BaseEvent):
+    """A running agent or exec step has written nothing to its log for longer than
+    `policy.silent_step_after_min`; journaled once per silence. The step goes on."""
+
+    event: Literal["step_silent"] = "step_silent"
+    node_id: str
+    step_id: str
+    task_id: str | None = None
+    attempt: int
+    last_write: str
+    """When the log was last written, or when the step started running if it has written nothing."""
+    log_path: str
+    after_min: int
+
+    @property
+    def warning(self) -> str:
+        ref = attempt_ref(None, self.task_id, self.step_id, self.attempt)
+        return (
+            f"{ref} has written nothing since {self.last_write} (limit {self.after_min}m) "
+            f"· log {self.log_path}"
+        )
 
 
 class SessionBoundEvent(_BaseEvent):
@@ -1083,6 +1111,7 @@ WarningEvent = (
 JournalEvent = Annotated[
     RunStartedEvent
     | NodeStartedEvent
+    | StepSilentEvent
     | SessionBoundEvent
     | ToolDeniedEvent
     | NodeWaitingEvent
@@ -1285,6 +1314,8 @@ def format_event(
                 what += f" · {state}"
             if ev.log_path:
                 what += f" · log {_run_relative(ev.log_path, runs_dir)}"
+        case StepSilentEvent():
+            what = f"{ev.node_id} {ev.warning}"
         case SessionBoundEvent():
             what = f"{ev.node_id} session {ev.session_id}"
         case ToolDeniedEvent():
@@ -1519,6 +1550,8 @@ class NodeRecord(BaseModel):
     error: str | None = None
     end_kind: str | None = None
     edge_taken: bool = False
+    # the latest silence reported for this execution, until the node waits or ends
+    silent: StepSilentEvent | None = None
 
 
 def waiting_text(rec: NodeRecord) -> str:
@@ -1834,6 +1867,10 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             if pend is not None and pend.then == ev.step_id:
                 del state.pending_then[scope]
 
+        elif isinstance(ev, StepSilentEvent):
+            if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
+                rec.silent = ev
+
         elif isinstance(ev, SessionBoundEvent):
             key = node_key(ev.node_id, ev.task_id)
             state.sessions_by_node[key] = ev.session_id
@@ -1849,6 +1886,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
                 rec.status = "waiting"
+                rec.silent = None
                 rec.waiting_reason = ev.reason
                 rec.resets_at = ev.resets_at
                 rec.tokens += ev.tokens
@@ -1872,6 +1910,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                     state.total_denials += ev.denials - rec.denials
                     rec.denials = ev.denials
                 rec.outputs = dict(ev.outputs)
+                rec.silent = None
                 if isinstance(ev, NodeCompletedEvent):
                     rec.status = "completed"
                     rec.error = None

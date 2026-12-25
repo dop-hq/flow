@@ -20,6 +20,7 @@ from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _outputs_or_error
 from dopflow.engine.run_files import _node_tmp_dir, _safe_filename
 from dopflow.engine.run_state import LiveRun
+from dopflow.engine.silence import heard_output, watching
 from dopflow.findings import settle_or_error
 from dopflow.journal import (
     CommitSize,
@@ -31,6 +32,8 @@ from dopflow.journal import (
     NodeStartedEvent,
     NodeWaitingEvent,
     SnapshotTakenEvent,
+    StepSilentEvent,
+    epoch_utc,
     node_key,
 )
 from dopflow.lane_env import lane_environment
@@ -106,7 +109,9 @@ async def default_exec_runner(
         await proc.wait()
     else:
         assert proc.stdout is not None and proc.stderr is not None
-        await read_until_exit(proc, read_into(proc.stdout, out), read_into(proc.stderr, err))
+        await read_until_exit(
+            proc, read_into(proc.stdout, out, heard=heard_output), read_into(proc.stderr, err, heard=heard_output)
+        )
     return ExecResult(
         returncode=proc.returncode or 0,
         stdout=out.decode("utf-8", errors="replace"),
@@ -460,6 +465,27 @@ class NodeMixin(EngineHost):
             lane_ws=lane_ws,
         )
 
+    def _watching_silence(
+        self, journal: EventJournal, *, nid: str, step_id: str, task_id: str, attempt: int, log_path: Path
+    ) -> contextlib.AbstractAsyncContextManager[None]:
+        """Journal `step_silent` for each silence of `log_path` while the block runs."""
+
+        def report(last_write: float) -> None:
+            journal.append(
+                StepSilentEvent(
+                    node_id=nid,
+                    step_id=step_id,
+                    task_id=task_id,
+                    attempt=attempt,
+                    last_write=epoch_utc(last_write),
+                    log_path=str(log_path),
+                    after_min=self.silent_step_after_min,
+                ),
+                catch_listener_errors=True,
+            )
+
+        return watching(log_path, after_s=self.silent_step_after_min * 60, clock=self.silence_clock, report=report)
+
     async def _run_exec(
         self,
         run: LiveRun,
@@ -591,9 +617,19 @@ class NodeMixin(EngineHost):
                 runner_kwargs["interactive"] = True
                 _append_log(log_path, ["# on the terminal: streams not captured"])
             handed = self.terminal.handed_over() if on_terminal else contextlib.nullcontext()
+
+            def watched() -> contextlib.AbstractAsyncContextManager[None]:
+                # a command on the terminal writes nothing to its log, so it is not watched
+                if on_terminal:
+                    return contextlib.nullcontext()
+                return self._watching_silence(
+                    journal, nid=nid, step_id=step_id, task_id=task.id, attempt=attempt, log_path=log_path
+                )
+
             try:
                 async with handed:
-                    res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
+                    async with watched():
+                        res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
                     retry = mod.retry_on_exit
                     retries = 0
                     while retry is not None and res.returncode in retry.codes and retries < retry.max:
@@ -602,8 +638,9 @@ class NodeMixin(EngineHost):
                             log_path,
                             [f"# exit {res.returncode}: retry {retries}/{retry.max} in {retry.wait_seconds:g}s"],
                         )
-                        await asyncio.sleep(retry.wait_seconds)
-                        res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
+                        await asyncio.sleep(retry.wait_seconds)  # a wait dopflow chose is no silence
+                        async with watched():
+                            res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
             except OSError as exc:
                 # such as a command too large to start: the node ends like any failed command
                 _append_log(log_path, [f"interrupted: {type(exc).__name__}: {exc}"])

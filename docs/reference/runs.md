@@ -162,12 +162,36 @@ It journals `rounds_carried` (`task_id`, `from_run`, `edge_counts`, `commit`) wh
 When the earlier run's commit is no longer reachable in the lane (`WorkspaceProvider.contains`), or its journal is missing under `--runs-dir`, the run prints a warning, journals `work_discarded` (`task_id`, `discarded_run`, `commit`, `reason`, `prior_edge_counts`) and counts from 1 again.
 When `dop reset <task>` reset the task's rounds, the next run consumes it and journals `rounds_reset` (`task_id`, `from_run`, `reason`, `actor`).
 
+## Silent steps
+
+A running agent or `exec` step that writes nothing to its log for longer than `policy.silent_step_after_min` ([policy.md](policy.md#policy-options), default 20 minutes) journals `step_silent`: `node_id`, `step_id`, `task_id`, `attempt`, `last_write`, `log_path` and `after_min`.
+`last_write` is the time of the last write to the log, or the start of the session or command when it has written nothing.
+It is a report only: the step is neither stopped nor retried, and its outcome is that of a step without the report.
+One silence is reported once; a step that writes again and falls silent again is reported again.
+
+```mermaid
+stateDiagram-v2
+    Writing --> Silent: nothing written for longer than the limit
+    Silent --> Writing: the log is written
+    note right of Silent: step_silent, once
+    Writing --> [*]: the step ends
+    Silent --> [*]: the step ends
+```
+
+An agent session's log grows with each line its runner writes.
+An `exec` command's output reaches its log when the command ends; until then each piece of output moves the log's modification time, so a command that prints is not silent.
+A command that buffers its output or redirects it elsewhere is silent for dopflow.
+An interactive `exec` command on the terminal writes nothing to its log and is not watched.
+Waiting for an account's reset and the pause of `retry_on_exit` count as no silence.
+No notifier receives the report.
+
 ## dop run --log
 
 `dop run --log` prints each journal event live, one line each.
 A node start shows runner, model and session log path; a completion shows duration, tokens, cost and outputs; failures, denials and edges taken get a line too.
+A [silent step](#silent-steps) gets a `step_silent` line with task, step, attempt, the time of the last write and the whole path of the log.
 The runner's own stream stays in the session log file named on the node's start line.
-Outputs print as summaries, paths relative to the run directory, and lines are cut to the terminal width.
+Outputs print as summaries, paths relative to the run directory, and lines are cut to the terminal width, except a `step_silent` line.
 `--log-full` prints declared outputs whole as JSON and never cuts a line.
 
 ## dop run --detach
@@ -194,6 +218,7 @@ The quota probes of the ten-second write run off the scheduler's event loop, and
 It redraws every two seconds on a terminal and prints once otherwise.
 On a terminal, a footer lists the active toggles and scroll controls: arrows, PgUp/PgDn, Home/End or `j`/`k` scroll a tall frame, `d` toggles completed wave units, `u` toggles unfinished runs outside the scheduler, `t` toggles the last decoded session line per lane, `e` toggles recent events, `s` requests a soft stop as [`dop stop`](#dop-stop) does and pressed again undoes it, and `q` or Ctrl-C leaves the view and prints the last frame once.
 A window whose reset time is unknown or has passed shows none.
+While a [silent step](#silent-steps) stays silent, `dop status` shows its report as a warning, in the scheduler view and for the latest run; the warning goes when the log is written again, the step ends, or no process owns the run.
 It also shows a node that waits for an account's reset ([scheduler.md](scheduler.md)), and every run parked on quota or through an `exec` module's `park_on_exit` with its reason.
 The header counts done units with the failed and the parked ones apart.
 `dop status` also shows the running wave, or else the wave of the latest run (that run, or the wave run that started it): the wave run, whether it runs, and a chain of the wave's pools and its own steps in journal order, such as `build-lanes ✓ 11/13 → verify-after-lanes● 12m`.

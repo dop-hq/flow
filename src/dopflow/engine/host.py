@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     import asyncio
     import threading
     from collections.abc import Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from dopflow.actor import Actor
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from dopflow.engine.nodes import ExecRunner, MovedHeads, WorkspaceState
     from dopflow.engine.routing import HarnessSwitchMode, NodeStart, SleepFn
     from dopflow.engine.run_state import BoardReplay, LiveRun, UnitLink, WaveInfo
+    from dopflow.engine.silence import SilenceClock
     from dopflow.journal import (
         ConfigChange,
         EventJournal,
@@ -73,6 +75,8 @@ class EngineHost:
         withheld: list[str] | None
         read_only: str | None
         terminal: Terminal
+        silent_step_after_min: int
+        silence_clock: SilenceClock
         _harnesses: dict[str, RunnerAdapter]
         accept_changes: bool
         lock_counts: dict[str, int]
@@ -85,6 +89,9 @@ class EngineHost:
         _package_by_run: dict[str, list[Task]]
         _unit_flows_by_run: dict[str, dict[str, str]]
 
+        def _watching_silence(
+            self, journal: EventJournal, *, nid: str, step_id: str, task_id: str, attempt: int, log_path: Path
+        ) -> AbstractAsyncContextManager[None]: ...
         def default_harness(self) -> str: ...
         def actor(self) -> Actor | None: ...
         def _commit_board(self, reason: str, *, scope: CommitScope = "run") -> None: ...

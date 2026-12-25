@@ -131,6 +131,7 @@ from dopflow.journal import (
     RouteFallbackEvent,
     RunCloseError,
     RunStartedEvent,
+    StepSilentEvent,
     WorkDiscardedEvent,
     WorkflowChangedEvent,
     attempt_ref,
@@ -229,7 +230,7 @@ from dopflow.session_view import (
 )
 from dopflow.skill_audit import SkillAuditError, evaluate_metrics, record_check, render, skill_audit
 from dopflow.status_scroll import ScrollView, read_key
-from dopflow.status_view import StatusOptions, live_footer, soft_stop_state
+from dopflow.status_view import StatusOptions, live_footer, silent_step_warnings, soft_stop_state
 from dopflow.stops import request_stop, stop_requested
 from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
 from dopflow.terminal import attached_terminal
@@ -1711,6 +1712,7 @@ def run(
         withheld=withheld,
         read_only=pol.enforcement.read_only if pol is not None else None,
         locks=pol.locks if pol is not None else None,
+        silent_step_after_min=pol.policy.silent_step_after_min if pol is not None else None,
         workflow_path=workflow,
         policy_path=_policy_path(policy),
         on_resume_plan=lambda items: _print_resume_plan(items, console),
@@ -1793,7 +1795,9 @@ def _log_printer(
 
     def emit(ev: JournalEvent) -> None:
         if log:
-            _print_log(_format_log_line(ev, runs_dir=runs_dir, full=full, prefix_task=prefix_task), cut=not full)
+            # a silence report stays whole: it ends in the log path to open
+            cut = not full and not isinstance(ev, StepSilentEvent)
+            _print_log(_format_log_line(ev, runs_dir=runs_dir, full=full, prefix_task=prefix_task), cut=cut)
         elif isinstance(ev, DeprecatedTermEvent):
             err_console.print(
                 f"[yellow]warning:[/yellow] {escape(ev.old)} is deprecated, use {escape(ev.new)} ({escape(ev.where)})",
@@ -1958,6 +1962,7 @@ def _run_wave(
         withheld=withheld,
         read_only=pol.enforcement.read_only if pol is not None else None,
         locks=pol.locks if pol is not None else None,
+        silent_step_after_min=pol.policy.silent_step_after_min if pol is not None else None,
         workflow_path=workflow,
         policy_path=_policy_path(policy),
         on_resume_plan=lambda items: _print_resume_plan(items, console),
@@ -2120,6 +2125,7 @@ def _schedule(
         withheld=withheld,
         read_only=pol.enforcement.read_only if pol is not None else None,
         locks=pol.locks if pol is not None else None,
+        silent_step_after_min=pol.policy.silent_step_after_min if pol is not None else None,
         workflow_path=workflow,
         policy_path=_policy_path(policy),
         on_resume_plan=lambda items: _print_resume_plan(items, console),
@@ -3297,6 +3303,11 @@ def status(
     if wave_journal is not None:
         console.print(render_wave(build_wave_view(runs_dir, wave_journal)))
     state = journal.reconstruct()
+    silent_in_wave = (
+        silent_step_warnings(wave_journal.run_dir, wave_journal.reconstruct())
+        if wave_journal is not None and wave_journal.run_id != state.run_id
+        else []
+    )
     color = {
         "completed": "green",
         "failed": "red",
@@ -3335,6 +3346,9 @@ def status(
             console.print(f"[dim]{escape(ev.summary)}[/dim]", highlight=False, soft_wrap=True)
         else:
             console.print(f"[yellow]Warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
+
+    for warning in [*silent_step_warnings(journal.run_dir, state), *silent_in_wave]:
+        console.print(f"[yellow]Warning:[/yellow] {escape(warning)}", highlight=False, soft_wrap=True)
 
     for warning in _other_landed_dirty(runs_dir, sched, wave_journal, shown=state.run_id):
         console.print(f"[yellow]Warning:[/yellow] {escape(warning)}", highlight=False, soft_wrap=True)
