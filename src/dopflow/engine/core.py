@@ -319,6 +319,7 @@ class StepEngine(
             events,
             self.workflow,
             workflow_dir=self.workflow_dir,
+            runs_dir=self.runs_dir,
             workflow_sha256=wf_sha,
             policy_sha256=pol_sha,
             dopflow_version=__version__,

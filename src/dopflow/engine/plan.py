@@ -548,6 +548,7 @@ def build_plan(
                 events,
                 workflow,
                 workflow_dir=workflow_dir or Path.cwd(),
+                runs_dir=runs_dir,
                 workflow_sha256=wf_sha,
                 policy_sha256=pol_sha,
                 dopflow_version=__version__,

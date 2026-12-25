@@ -250,6 +250,7 @@ A resume compares the configuration at this start with the interrupted run's fir
 - `policy`: the parsed policy file's sha256;
 - `dopflow_version` and `dopflow_commit`: the running dopflow version and checkout commit;
 - `node:<key>`: each journaled node's `fingerprint` compared against the current module definition and prompt file, and any journaled node key the current workflow no longer has.
+  The split node `<pool flow>/split` of a unit run is compared against the `split` module of the pool that started the run.
 
 `resume.on_change` in `workflow.yaml` decides what a difference does ([workflow.md](workflow.md#top-level-keys)).
 With `warn` (the default), the resume journals one `resume_config_changed` event (`run_id`, `changes` of `{item, old, new}`), shows each change in the resume plan (`dop plan`, `dop run`, `dop resume`), warns on stderr and goes on.
