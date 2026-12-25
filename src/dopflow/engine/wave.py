@@ -543,6 +543,8 @@ class WaveMixin(EngineHost):
                 f"wave run {waiting.run_id} waits to be continued, which dop run does without --only; "
                 f"--only starts a new wave, so close it first with dop close {waiting.run_id}"
             )
+        if only_task is not None:
+            only_task = self._read_task(only_task).id  # the board's spelling, which the units hold
         if self.router is None:
             self.default_harness()  # stops before the first node when no harness resolves
         actor = self.actor()

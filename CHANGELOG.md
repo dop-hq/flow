@@ -8,6 +8,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Breaking
 
+- `dop reset` reads the workflow's task board to resolve the id, so it needs the workflow file.
+  Migration: run it where `workflow.yaml` is, or pass `--workflow`.
+
 - The processes a runner or an `exec` command starts end with its node, also those that redirect their output.
   Migration: a command that leaves a service running for a later node starts it in a session of its own with its output redirected, such as `setsid my-server >server.log 2>&1 &`.
 
@@ -28,6 +31,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.
 
 ### Fixed
+
+- `dop run --only` and `dop reset` take any spelling of a task id the board knows, such as `task-7` for `TASK-7`, and name the task as the board spells it, so `dop resume`, `dop run --only` and a pending reset find the run.
+  `dop reset` refuses an id the board does not know.
+  Migration: close an interrupted run journaled under another spelling with `dop close <run-id>`, and run `dop reset` again for a reset recorded under one.
 
 - `dop findings list` and `dop findings view --dump` print every cell and the `[filter=...]` footer literally, where a finding holding `[/login]` stopped the command with `MarkupError` and other bracketed text was dropped.
   `dop` prints emoji codes as written, so `tests/test_a.py:100:` keeps its line number in `dop run`, `dop status` and every other command.

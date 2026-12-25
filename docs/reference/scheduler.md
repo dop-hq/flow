@@ -4,6 +4,7 @@
 
 - A workflow whose entry flow reaches a `pool` step is a wave workflow, and `dop run` runs it as one wave run ([Waves](#waves)).
 - A workflow without a pool runs in scheduler mode: without `--only` the scheduler works through the board, one lane and one run per unit, and `dop run --only <task-id>` runs one task.
+`<task-id>` is any spelling the task board knows, such as `task-7` for `TASK-7` on a Backlog.md board: the lane, the journal and the board name the task as the board spells it, and an id the board does not know stops the run before a run directory or lane exists.
 
 The `scheduler` key of `workflow.yaml` holds `land`, `land_branch`, `release_landed` and `concurrency`.
 

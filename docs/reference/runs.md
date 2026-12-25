@@ -391,6 +391,8 @@ A task the intake skips, a task that runs already and a task the board does not 
 
 `dop reset <task>` starts a task's edge round counts from 1 again on its next run, for example after the task text changed.
 It appends a `rounds_reset` event (with an optional `--reason`) to `<runs-dir>/resets.jsonl`.
+It reads the task board of the workflow (`--workflow`, default `workflow.yaml`; `--tasks` and `--repo` as for `dop move`) and records the id as the board spells it; an id the board does not know exits with code 1.
+With a workflow without a board, it records the id as you typed it.
 The next `dop run` of `<task>` consumes the reset by appending `reset_used` to `<runs-dir>/resets.jsonl`, journals `rounds_reset` in its own `events.jsonl` and starts every edge's round count from 1 instead of carrying over the earlier run's counts.
 A package of several tasks holds its round counts under its lead task, and a reset of any of its tasks starts them again; the run journals `rounds_reset` for the lead and spends the resets of the other tasks too.
 

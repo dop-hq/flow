@@ -363,6 +363,10 @@ class StepEngine(
     ) -> RunOutcome:
         """Run `only_task` through the entry flow and the land flow, or resume its interrupted run.
 
+        `only_task` is any spelling of the id the board knows: the lane, the journal and every board
+        write name it as the board spells it, and an id the board does not know raises `KeyError`
+        before a run or a lane exists.
+
         With `unit`, the run is a unit run of a wave: a fresh run, or with `run_id` the unit run its
         pool continues after an account's reset, through the pool's flow instead of the entry flow,
         on a lane cut from the wave lane's head, reading the wave's outputs, landing on the wave
@@ -371,6 +375,8 @@ class StepEngine(
 
         The call owns the task's lane and the run until it returns; when another process owns either,
         it raises `OwnedElsewhere` and journals nothing."""
+        if unit is None:  # a unit run's id is the one its pool formed from the board's tasks
+            only_task = self._read_task(only_task).id
         reason = f"dopflow run of {only_task}"
         with contextlib.ExitStack() as owned:
             lane_owner = owned.enter_context(lane_lock(self.runs_dir, f"lane-{only_task}"))

@@ -219,13 +219,16 @@ dop move [OPTIONS] {task_id}
 
 ## `dop reset`
 
-Start a task's edge round counts from 1 again on its next run. Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`; the next `dop run` of `task_id` consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round count at 0 (the first edge taken counts as 1).
+Start a task's edge round counts from 1 again on its next run. Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's board spells it; an id the board does not know is refused. The next `dop run` of the task consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round count at 0 (the first edge taken counts as 1).
 
 ```text
 dop reset [OPTIONS] {task_id}
 ```
 
 - `task_id`: Task id whose edge round counts to start from 1 again
+- `--workflow, -w`: Path to workflow.yaml
+- `--tasks`: Path to tasks.yaml or Backlog.md root
+- `--repo`: Repository root
 - `--reason, -r`: Optional reason for resetting the task's rounds
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 

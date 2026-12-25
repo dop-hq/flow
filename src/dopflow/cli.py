@@ -2738,6 +2738,13 @@ def move(
 @app.command()
 def reset(
     task_id: Annotated[str, typer.Argument(help="Task id whose edge round counts to start from 1 again")],
+    workflow: Annotated[
+        Path, typer.Option("--workflow", "-w", help="Path to workflow.yaml")
+    ] = Path("workflow.yaml"),
+    tasks: Annotated[
+        Path | None, typer.Option("--tasks", help="Path to tasks.yaml or Backlog.md root")
+    ] = None,
+    repo: Annotated[Path, typer.Option("--repo", help="Repository root")] = Path("."),
     reason: Annotated[
         str | None, typer.Option("--reason", "-r", help="Optional reason for resetting the task's rounds")
     ] = None,
@@ -2747,11 +2754,20 @@ def reset(
 ) -> None:
     """Start a task's edge round counts from 1 again on its next run.
 
-    Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`; the next `dop run` of `task_id`
+    Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's
+    board spells it; an id the board does not know is refused. The next `dop run` of the task
     consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round
     count at 0 (the first edge taken counts as 1).
     """
-    runs_dir = _default_runs_dir(runs_dir)
+    runs_dir = _default_runs_dir(runs_dir, repo=repo)
+    try:
+        wf = load_workflow(workflow)
+        task_provider = build_task_provider(wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve())
+        if task_provider is not None:
+            task_id = task_provider.get_task(task_id).id
+    except Exception as exc:
+        err_console.print(f"[red]reset failed:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
     append_reset(runs_dir, TaskResetEvent(task_id=task_id, reason=reason))
     reason_str = f" · {escape(reason)}" if reason else ""
     console.print(
