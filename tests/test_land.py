@@ -822,7 +822,7 @@ def test_dopflow_yaml_gates_the_base_checkout_after_the_merge_without_writing_a_
     cmd = base_gate.cmd or ""
     assert cmd.startswith("cd {{base.dir}} && ")
     assert "PYTHONDONTWRITEBYTECODE=1" in cmd
-    assert "uv run --frozen" in cmd and "-p no:cacheprovider" in cmd and "ruff check --no-cache src tests" in cmd
+    assert "uv run --frozen" in cmd and "-p no:cacheprovider" in cmd and "ruff check --no-cache conftest.py src tests" in cmd
     step = next(s for s in wf.flows["land"] if s.use == "base-gate")
     assert step.on_fail is not None
     assert (step.on_fail.call, step.on_fail.then, step.on_fail.max) == ("repair-base", "base-clean", 2)

@@ -28,7 +28,7 @@ Add `-n0` to run one test in one process, such as to read its output or to use a
 A test therefore holds under load and beside any other test:
 
 - It never waits a fixed time for a state. It waits for the journal event that shows the state, or for another observable fact, with an upper bound that fails: `until`, `journaled` and `cancel_when` in `tests/waits.py`. A fake that must act after something else waits the same way, and a test that needs sessions to overlap holds them until they do (`together` of the fake harnesses).
-- It reads only the repo's tracked files and never the host's config, usage or environment: a lane holds tracked files only, and the base checkout may hold the operator's untracked files and live state. List shipped files with `tracked("examples/*.yaml")` from `tests/tracked_files.py` instead of a glob or your own `git ls-files`, and rely on the autouse fixtures `_no_user_policy` in `tests/conftest.py` and `_no_live_usage` in the root `conftest.py`, and on `_no_user_policy` with `_no_live_claude_usage` or `_no_live_agy_usage` in each adapter's `tests/conftest.py`; extend them for new host state.
+- It reads only the repo's tracked files and never the host's config, usage or environment: a lane holds tracked files only, and the base checkout may hold the operator's untracked files and live state. List shipped files with `tracked("examples/*.yaml")` from `tests/tracked_files.py` instead of a glob or your own `git ls-files`, and rely on the autouse fixtures `_no_user_policy` in `tests/conftest.py` and `_no_live_usage` in the root `conftest.py`, and on `_no_user_policy` with `_no_live_claude_usage` or `_no_live_agy_usage` in each adapter's `tests/conftest.py`; extend them for new host state. The root `conftest.py` also drops every `DOP_*` variable the caller of the suite has set, such as a dopflow run that starts it, so a test sets the ones it needs.
 - It starts no real harness CLI. The root `conftest.py` puts stubs of `claude` and `agy` ahead on `PATH` and fails the test that starts one; a test whose `dop` subprocess asks an adapter for its quota takes the `offline_harness_clis` fixture.
 
 A test of units that run at once in a pool compares sets or sorted lists, never the order they end in: a pool collects ended unit runs as they finish, and the `pool_order` fixture in `tests/conftest.py` runs such a test with concurrent units ending both forward and reversed.
@@ -37,7 +37,7 @@ A pool test whose pool never runs two units at once cannot differ between the tw
 Run the test suite, the linter, the type checker and the strict docs build before opening a pull request; the lane gate in `dopflow.yaml` runs the same checks:
 
 ```bash
-uv run pytest -q && uv run ruff check src tests packages && uv run mypy && uv run --group docs zensical build --strict
+uv run pytest -q && uv run ruff check conftest.py src tests packages examples && uv run mypy && uv run --group docs zensical build --strict
 ```
 
 The type checker is mypy in strict mode over `src/` (configured under `[tool.mypy]` in `pyproject.toml`): plugin authors build against dopflow's types. mypy is the reference checker for Python typing and installs as a plain Python package in the dev group, so the gate stays one `uv run` with no Node runtime (which pyright needs).

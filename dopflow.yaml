@@ -111,7 +111,7 @@ modules:
     # and not only after `scripts/commit.sh` has committed them (`land/gate` then fails alone)
     cmd: >-
       sh scripts/intent-to-add.sh || exit 1;
-      gate='uv run --quiet pytest -q && uv run --quiet ruff check src tests packages
+      gate='uv run --quiet pytest -q && uv run --quiet ruff check conftest.py src tests packages examples
       && uv run --quiet mypy && uv run --quiet --group docs zensical build --strict';
       if command -v dop-burst >/dev/null 2>&1; then
         exec dop-burst --when-busy -- sh -c "$gate";
@@ -306,7 +306,7 @@ modules:
     cmd: >-
       cd {{base.dir}} && export PYTHONDONTWRITEBYTECODE=1
       && uv run --frozen --quiet pytest -q -p no:cacheprovider
-      && uv run --frozen --quiet ruff check --no-cache src tests packages
+      && uv run --frozen --quiet ruff check --no-cache conftest.py src tests packages examples
       && uv run --frozen --quiet mypy --cache-dir=/dev/null
       && t=$(mktemp -d) && cp -r zensical.toml README.md CONTRIBUTING.md docs src "$t"
       && (cd "$t" && uv run --frozen --quiet --project {{base.dir}} --group docs zensical build --strict);

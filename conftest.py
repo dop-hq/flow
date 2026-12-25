@@ -1,5 +1,5 @@
-"""Holds for every suite of the workspace: no test starts a real harness CLI, and a worker of a parallel
-run gets the environment of the run."""
+"""Holds for every suite of the workspace: no test starts a real harness CLI or reads a `DOP_*` variable
+of its caller, and a worker of a parallel run gets the environment of the run."""
 
 from __future__ import annotations
 
@@ -24,7 +24,12 @@ OFFLINE = "#!/bin/sh\nexit 1\n"
 
 
 def pytest_configure() -> None:
-    """Take the terminal size out of the environment that children get, unless `os.environ` holds it.
+    """Prepare the environment of the run.
+
+    Drop the engine's variables (`DOP_*`) that the caller of the suite has set, such as a run that
+    starts it: a test sets the ones it needs.
+
+    Take the terminal size out of the environment that children get, unless `os.environ` holds it.
 
     pytest imports readline before any test loads, and GNU readline writes `COLUMNS` and `LINES`
     there, 80x24 without a terminal, behind `os.environ`. A worker would inherit them, and a console
@@ -32,6 +37,8 @@ def pytest_configure() -> None:
     for name in ("COLUMNS", "LINES"):
         if name not in os.environ:
             os.unsetenv(name)
+    for name in [name for name in os.environ if name.startswith("DOP_")]:
+        del os.environ[name]
 
 
 def _bin_of(bin_dir: Path, script: str) -> Path:

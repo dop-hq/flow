@@ -369,6 +369,7 @@ def test_plan_planned_nodes_escapes_arms_paths_reasons_and_conditions(
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_run_with_bracketed_label_unit_id_and_unit_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

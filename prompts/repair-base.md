@@ -14,7 +14,7 @@ The lane branch is the base commit now, so the failure is in this worktree's cod
 
 1. Read the failure above and find its cause. You may read the base checkout to compare; do not write it.
 2. Fix the cause in this worktree, so the gate passes in a lane and in the base checkout alike: a test builds what it reads in a temporary directory, or reads relative to its own file, not the working directory. When you fix a failure, check the failing test's file for the same cause and fix every instance in one repair. Do not delete or skip a test to make it pass.
-3. Finish when `uv run pytest -q && uv run ruff check src tests packages && uv run mypy` passes here.
+3. Finish when `uv run pytest -q && uv run ruff check conftest.py src tests packages examples && uv run mypy` passes here.
 4. Leave your work uncommitted; dopflow reviews and commits it, merges the lane again and gates the base checkout again. Do not run `git push`, `git merge`, `git rebase` or `git reset`. Do not edit the board.
 5. End with a short summary: what failed in the base checkout, why, and how you fixed it.
 
