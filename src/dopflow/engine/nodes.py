@@ -296,7 +296,8 @@ class NodeMixin(EngineHost):
                 return True, dict(rec.outputs), None
             if rec.terminal == "failed":
                 return False, dict(rec.outputs), rec.error
-            interrupted_rec = rec
+            # an attempt interrupted before any session of it started runs like one never started
+            interrupted_rec = rec if rec.route is not None else None
 
         lock_name = lock or mod.lock
         if lock_name:

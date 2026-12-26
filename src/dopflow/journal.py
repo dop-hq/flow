@@ -477,7 +477,7 @@ class NodeStartedEvent(_BaseEvent):
     # `resume`: the follow-up `resume_prompt` went to the continued session; None: the full `prompt`
     # (a journal from before the follow-up reads as full)
     prompt_kind: Literal["resume"] | None = None
-    # `continue` and `park` keep the node's session; anything else starts a new one, see `starts_new_session`
+    # `continue` and `park` keep the node's session, as does a start without a `harness`, see `starts_new_session`
     switch_mode: Literal["continue", "park", "takeover", "restart"] | None = None
     takeover_from: str | None = None
     # the enforcement the node runs under, from the same `confining()` and `withheld_credentials()`
@@ -521,9 +521,10 @@ class StepSilentEvent(_BaseEvent):
         )
 
 
-def starts_new_session(switch_mode: str | None) -> bool:
-    """Whether a `node_started` with `switch_mode` ends the use of the node's earlier session."""
-    return switch_mode not in ("continue", "park")
+def starts_new_session(harness: str | None, switch_mode: str | None) -> bool:
+    """Whether a `node_started` with `harness` and `switch_mode` ends the use of the node's earlier
+    session. One without a `harness` started no session."""
+    return harness is not None and switch_mode not in ("continue", "park")
 
 
 class SessionBoundEvent(_BaseEvent):
@@ -1845,7 +1846,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                     state.sticky_by_node[key] = new_sticky
                 else:
                     state.sticky_by_node.setdefault(key, new_sticky)
-            if starts_new_session(ev.switch_mode):
+            if starts_new_session(ev.harness, ev.switch_mode):
                 state.sessions_by_node.pop(key, None)
             sticky = state.sticky_by_node.get(key)
             prev_rec = state.nodes.get(key)
@@ -2230,14 +2231,15 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     execs[-1].reopen()
             if execs and execs[-1].terminal is None:
                 # a restart of an interrupted execution continues it (or takes it over)
-                if starts_new_session(ev.switch_mode):
+                if starts_new_session(ev.harness, ev.switch_mode):
                     execs[-1].new_session = True
                     execs[-1].session_id = None
                 if execs[-1].route is None or (ev.switch_mode in {"takeover", "restart"} and route is not None):
                     execs[-1].route = route
                 if ev.log_path:
                     execs[-1].log_path = ev.log_path
-                execs[-1].prompt_kind = ev.prompt_kind
+                if ev.harness:
+                    execs[-1].prompt_kind = ev.prompt_kind
                 continue
             execs.append(
                 ExecutionRecord(
@@ -2245,7 +2247,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     task_id=ev.task_id,
                     module=ev.module,
                     route=route,
-                    new_session=starts_new_session(ev.switch_mode),
+                    new_session=starts_new_session(ev.harness, ev.switch_mode),
                     log_path=ev.log_path,
                     prompt_kind=ev.prompt_kind,
                 )

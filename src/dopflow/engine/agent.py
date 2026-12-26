@@ -263,7 +263,7 @@ class AgentMixin(EngineHost):
 
         def journal_started() -> None:
             run.bind_route(nkey, route)
-            if starts_new_session(switch_mode):
+            if starts_new_session(route.harness, switch_mode):
                 live_sessions.pop(nkey, None)
             run.record_account(kind, route.account)
             journal.append(
