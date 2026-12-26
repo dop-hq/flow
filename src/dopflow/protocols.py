@@ -662,7 +662,8 @@ class Notifier(Protocol):
     receives each event once, in the order they happen, on the engine's thread: it blocks every
     running lane until it returns, so it returns quickly (a notifier that sends over a network
     hands the message to its own thread or queue); a notifier that raises is journaled as
-    `notifier_failed` and never fails the run or the round.
+    `notifier_failed` and never fails the run or the round. While `notify` runs, the environment
+    variable `DOP_RUNS_DIR` holds the absolute runs directory the run writes its journals to.
     """
 
     name: str

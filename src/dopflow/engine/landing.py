@@ -32,7 +32,7 @@ from dopflow.journal import (
     runner_label,
     wave_lane_heads,
 )
-from dopflow.notifiers import git_hunks, notify_all, reanchor_findings
+from dopflow.notifiers import exported_runs_dir, git_hunks, notify_all, reanchor_findings
 from dopflow.protocols import (
     NotifierEvent,
     RoundEnded,
@@ -97,7 +97,8 @@ class LandingMixin(EngineHost):
         def failed(notifier: str, kind: str, error: str) -> None:
             journal.append(NotifierFailedEvent(notifier=notifier, notified=kind, error=error))
 
-        notify_all(self.notifiers, event, on_failure=failed)
+        with exported_runs_dir(self.runs_dir):
+            notify_all(self.notifiers, event, on_failure=failed)
 
     def _guarded_notify(self, journal: EventJournal, build: Callable[[], list[NotifierEvent]]) -> None:
         """Build the events with `build` and notify each; a failure to build is journaled like a

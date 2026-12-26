@@ -52,6 +52,7 @@ A body that already holds the section as it would write it is not edited.
 
 It never updates per node.
 The state of the round is kept in `<runs dir>/<run id>/pr-live.json`, so a resume continues where the earlier process stopped.
+`<runs dir>` is the folder `dop` writes the run's journals to, which the engine hands the notifier as `DOP_RUNS_DIR` ([Notifiers](policy.md#notifiers)).
 
 ## What the section says
 

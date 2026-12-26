@@ -497,6 +497,7 @@ An unfinished run that started in a linked worktree keeps its lane under that wo
 `notifiers: [<name>, …]` names notifiers registered under the entry_points group `dopflow.notifiers`; each is built without arguments and receives the events below in the order they happen.
 The core sends them and reports nowhere itself: a notifier turns them into messages.
 A round is a wave run.
+While a notifier receives an event, the environment variable `DOP_RUNS_DIR` holds the absolute runs directory the run writes its journals to, whether `paths.runs`, `--policy` or `--runs-dir` set it.
 
 - `RoundStarted` when the wave run starts, with its units.
 - `VerifyResults` when a run ends, with the criteria its review checked and the findings left open.

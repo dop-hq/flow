@@ -39,6 +39,11 @@ class LivePrUnavailable(RuntimeError):
 
 
 def _runs_dir() -> Path:
+    """The runs directory the notifying engine exports as `$DOP_RUNS_DIR`; without an engine, the one
+    the policy of `$DOP_POLICY` sets."""
+    exported = os.environ.get("DOP_RUNS_DIR", "")
+    if exported:
+        return Path(exported)
     policy = os.environ.get("DOP_POLICY", "").strip()
     return resolve_runs_dir(Path.cwd(), Path(policy).expanduser() if policy else None)
 
