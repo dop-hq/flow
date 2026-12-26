@@ -40,11 +40,12 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: none for workflows and journals.
 
 - The agents of the example workflows and of the `dop init` starter read the failed step and its output (`{{failure.node}}`, `{{failure.error}}`).
-  In the pull request recipe a failed `pr view` or `git fetch` parks the unit instead of starting an agent, and a merge conflict names its files.
+  In the pull request recipe a `pr view` that cannot be started, fails or answers without readable JSON, or a failed `git fetch`, parks the unit instead of starting an agent, and a merge conflict names its files.
   Migration: a project made with `dop init` adds the "Failure to fix" section of the starter's `prompts/implement.md` to its own prompt.
 
 - The `pr_land.py` recipe's `collect` queues one pull request per board task and reports any further one as `not queued`.
   It matches a task ID only in the pull request title or in a trailer line of the body, such as `Task: TASK-1` or `Dopflow: TASK-1 | <run id> | …`, and a mention never sets a task that is done or in review to `ready`.
+  Of several named tasks an unfinished one without a `pr:` label comes first, then `Task:` trailers, then the title in text order; a pull request is `not queued` when no task it names can take it.
   Migration: name the task in the title or in a trailer; remove the old `pr:<nr>` label from a task to queue a replacement pull request.
 
 - `dop run --detach` and `dop resume --detach` start a wave workflow with `units.by: parent` or `label`, as they do without `--detach`.

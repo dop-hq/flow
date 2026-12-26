@@ -206,13 +206,21 @@ _OPEN_PR = json.dumps(
         ("echo 'error connecting to api.github.com' >&2; exit 1", "error connecting to api.github.com"),
         # gh answers, and `git fetch` finds no way to the remote: the lane has none
         (f"echo {shlex.quote(_OPEN_PR)}", "git fetch PR #1 failed"),
+        (None, "could not be started"),
+        ("echo 'A new release of gh is available'", "without readable JSON"),
+        ("exit 0", "without readable JSON"),
+        ("echo '[]'", "without readable JSON"),
+        ("printf '\\377'", "without readable JSON"),
     ],
-    ids=["gh", "git"],
+    ids=["gh", "git", "no-gh", "text", "empty", "no-object", "binary"],
 )
-def test_a_fetch_that_cannot_reach_the_forge_parks_and_starts_no_agent(tmp_path: Path, gh: str, error: str) -> None:
-    forge = tmp_path / "gh"
-    forge.write_text(f"#!/bin/sh\n{gh}\n", encoding="utf-8")
-    forge.chmod(0o755)
+def test_a_fetch_that_cannot_reach_the_forge_parks_and_starts_no_agent(
+    tmp_path: Path, gh: str | None, error: str
+) -> None:
+    forge = tmp_path / "gh"  # `None`: no forge CLI is installed there
+    if gh is not None:
+        forge.write_text(f"#!/bin/sh\n{gh}\n", encoding="utf-8")
+        forge.chmod(0o755)
     sessions = _Sessions()
 
     outcome = _run(tmp_path, _recipe(forge=str(forge)), RECIPE.parent, sessions, default_exec_runner, "pr:1")

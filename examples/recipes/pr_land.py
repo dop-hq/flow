@@ -5,13 +5,15 @@ Four subcommands work together without adding any forge or pull-request concept 
 
 - `collect`: queries open ready pull requests targeting `--base`, matches them against existing
   board tasks (via `pr:<nr>` label, or a task ID in the PR title or in a trailer line of its body;
-  a mention never reopens a task that is done or in review), lets the operator toggle which ones to
+  a mention never reopens a task that is done or in review; of several named tasks one without a
+  `pr:` label comes first), lets the operator toggle which ones to
   include in a checkbox list, and marks/creates `ready` board tasks with label `pr:<nr>`. A task
   takes one pull request: any further one is reported as not queued.
 - `classify`: reads `{{task.labels}}` (JSON list or comma-separated) and emits
   `{"classify.mode": "land-pr" | "build", "pr.number": "<nr>" | ""}` for a `type: switch` step.
 - `fetch`: checks that PR `#<nr>` is open, not a draft and targets `--base` (exiting 75 on mismatch,
-  and when the forge CLI or `git fetch` fails, for `park_on_exit: 75`), fetches `pull/<nr>/head`,
+  and when the forge CLI cannot be started, fails or answers without readable JSON, or `git fetch`
+  fails, for `park_on_exit: 75`), fetches `pull/<nr>/head`,
   checks that the fetched commit is the head the check saw, and merges it onto the unit lane
   (`--squash`: stages it uncommitted instead, and a conflict exits 75), emitting `pr.number`, `pr.head_sha`, `pr.base_ref`, `pr.url` and `pr.title`.
 - `close`: checks that the remote PR still stands at the pinned `--head-sha` (exiting 75 if new
@@ -70,10 +72,12 @@ class PullRequest:
 
 @dataclass(frozen=True)
 class Candidate:
-    """One pull request paired with its matching board task, if any."""
+    """One pull request paired with its matching board task, if any. `others` holds the further
+    tasks the pull request names, one of which takes it when `task` cannot."""
 
     pr: PullRequest
     task: Task | None
+    others: tuple[Task, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -179,12 +183,12 @@ def pr_number_from_labels(labels: Sequence[str]) -> int | None:
     return None
 
 
-def _trailer_ids(body: str) -> list[str]:
-    """The casefolded task IDs the body's trailer lines start with, those of `Task:` lines first and
-    otherwise in text order. A trailer line is an unindented `Key: value` whose value is one ID or a
-    comma-separated list, optionally followed by `.`, ` (...` or `| ...`, so a sentence after a colon
-    is none. An ID may carry backticks or `#`, and the first field of a `Dopflow:` trailer separates
-    IDs by spaces too."""
+def _trailer_ids(body: str) -> tuple[list[str], list[str]]:
+    """The casefolded task IDs the body's trailer lines start with, without a leading `#`: those of
+    `Task:` lines and those of other trailers, each in text order. A trailer line is an unindented
+    `Key: value` whose value is one ID or a comma-separated list, optionally followed by `.`, ` (...`
+    or `| ...`, so a sentence after a colon is none. An ID may carry backticks or `#`, and the first
+    field of a `Dopflow:` trailer separates IDs by spaces too."""
     task_ids: list[str] = []
     other_ids: list[str] = []
     for line in body.splitlines():
@@ -199,37 +203,71 @@ def _trailer_ids(body: str) -> list[str]:
         if all(len(words) == 1 for words in items):
             found = task_ids if key == "task" else other_ids
             found.extend(words[0].strip("`").removeprefix("#").casefold() for words in items)
-    return task_ids + other_ids
+    return task_ids, other_ids
 
 
 def _mentioned_tasks(pr: PullRequest, tasks: Sequence[Task]) -> list[Task]:
-    """The tasks the pull request names, those in the title before those in a trailer line."""
-    in_title = [
-        task
-        for task in tasks
+    """The tasks the pull request names: those of a `Task:` trailer, then those of the title in the
+    order of its text, then those of other trailers."""
+    in_title: list[tuple[int, Task]] = []
+    for task in tasks:
         # `TASK-1` is not named by `TASK-10` or by its subtask `TASK-1.2`
-        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task.id)}(?![A-Za-z0-9_-]|\.[0-9])", pr.title, re.IGNORECASE)
+        found = re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task.id)}(?![A-Za-z0-9_-]|\.[0-9])", pr.title, re.IGNORECASE)
+        if found:
+            in_title.append((found.start(), task))
+    by_id = {task.id.casefold().removeprefix("#"): task for task in tasks}
+    task_ids, other_ids = _trailer_ids(pr.body)
+    named = [
+        *(by_id[task_id] for task_id in task_ids if task_id in by_id),
+        *(task for _, task in sorted(in_title, key=lambda hit: hit[0])),
+        *(by_id[task_id] for task_id in other_ids if task_id in by_id),
     ]
-    by_id = {task.id.casefold(): task for task in tasks}
-    return in_title + [by_id[task_id] for task_id in _trailer_ids(pr.body) if task_id in by_id]
+    return list({task.id: task for task in named}.values())
+
+
+def match_tasks_for_pr(pr: PullRequest, tasks: Sequence[Task]) -> list[Task]:
+    """The board tasks that may stand for a pull request, the best one first. A task with the label
+    `pr:<nr>` is the only one, in any status. Otherwise they are the tasks its title or a trailer
+    line of its body names: first those neither done nor in review that carry no `pr:` label, then
+    those of them that carry one, then finished ones that carry one. `apply_selection` refuses the
+    pull request for a task that carries another one's label. A finished task without a `pr:` label
+    never matches."""
+    for task in tasks:
+        if pr_number_from_labels(task.labels) == pr.number:
+            return [task]
+    for task in tasks:
+        if any(pr_number_from_labels([label]) == pr.number for label in task.labels):
+            return [task]
+
+    def rank(task: Task) -> int:
+        if task.status in _FINISHED_STATUSES:
+            return 2
+        return 0 if pr_number_from_labels(task.labels) is None else 1
+
+    named = [
+        task
+        for task in _mentioned_tasks(pr, tasks)
+        if task.status not in _FINISHED_STATUSES or pr_number_from_labels(task.labels) is not None
+    ]
+    return sorted(named, key=rank)
 
 
 def match_task_for_pr(pr: PullRequest, tasks: Sequence[Task]) -> Task | None:
-    """Match a pull request to an existing board task. A task with the label `pr:<nr>` wins, in any
-    status. Otherwise the pull request's title or a trailer line of its body names the task: one that
-    is neither done nor in review, or else a finished one that carries a `pr:` label, for which
-    `apply_selection` refuses the pull request. A finished task without that label never matches."""
-    for task in tasks:
-        if pr_number_from_labels(task.labels) == pr.number:
-            return task
-    for task in tasks:
-        if any(pr_number_from_labels([label]) == pr.number for label in task.labels):
-            return task
-    mentioned = _mentioned_tasks(pr, tasks)
-    for task in mentioned:
-        if task.status not in _FINISHED_STATUSES:
-            return task
-    return next((task for task in mentioned if pr_number_from_labels(task.labels) is not None), None)
+    """The best of `match_tasks_for_pr`, or None."""
+    return next(iter(match_tasks_for_pr(pr, tasks)), None)
+
+
+def candidate_for(pr: PullRequest, tasks: Sequence[Task]) -> Candidate:
+    """Pair a pull request with the board tasks that may stand for it."""
+    matches = match_tasks_for_pr(pr, tasks)
+    return Candidate(pr=pr, task=matches[0] if matches else None, others=tuple(matches[1:]))
+
+
+def _takes(task: Task, number: int) -> bool:
+    """Whether the task takes pull request `number`: it carries its label, or it is unfinished and
+    carries none."""
+    queued = pr_number_from_labels(task.labels)
+    return queued == number or (queued is None and task.status not in _FINISHED_STATUSES)
 
 
 def extract_criteria(body: str) -> list[str]:
@@ -442,10 +480,10 @@ def apply_selection(
     task without a tier gets `tier`, which routes the agents that fix the pull request's findings.
 
     `classify` lands the pull request of a task's first `pr:<nr>` label, so a task that carries
-    another one is left unchanged and the pull request is refused. Of several selected pull requests
-    for one task the lowest number is queued. The board is read again first, since it may have
-    changed while the operator chose, and a task that is done or in review without the label of this
-    pull request is left unchanged too."""
+    another one is left unchanged, as is a task that is done or in review without the label of this
+    pull request. The pull request then goes to the next task it names that takes it, and is refused
+    when none does. Of several selected pull requests for one task the lowest number is queued for
+    it. The board is read again first, since it may have changed while the operator chose."""
     refused: list[tuple[PullRequest, str]] = []
     updated: list[tuple[PullRequest, Task]] = []
     created: list[tuple[PullRequest, Task]] = []
@@ -455,7 +493,9 @@ def apply_selection(
         pr = candidate.pr
         pr_label = f"pr:{pr.number}"
         if candidate.task is not None:
-            task = provider.get_task(candidate.task.id)  # with the labels queued just before
+            # with the labels queued just before
+            named = [provider.get_task(t.id) for t in (candidate.task, *candidate.others)]
+            task = next((t for t in named if _takes(t, pr.number)), named[0])
             queued = pr_number_from_labels(task.labels)
             if queued is not None and queued != pr.number:
                 reason = f"{task.id} already carries pr:{queued}; remove that label to queue #{pr.number}"
@@ -512,7 +552,8 @@ def fetch_pr(
 ) -> tuple[int, dict[str, str] | None, str]:
     """Validate and merge PR `#pr_number` onto the current lane.
 
-    Returns `(exit_code, outputs_or_none, message)`. A failed `pr view` or `git fetch` and the
+    Returns `(exit_code, outputs_or_none, message)`. A `pr view` that cannot be started, fails or
+    answers without readable JSON, a failed `git fetch` and the
     pre-check failures (draft, closed, base branch mismatch, a fork, an author outside
     `trusted_authors` when they are given, a head that moved between the check and the fetch) return
     exit code 75 (`park_on_exit`): no change to the code repairs them. Without `squash` a merge
@@ -522,12 +563,21 @@ def fetch_pr(
     the pull request needs a rebase onto the base.
     """
     fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,title,url,body,author,isCrossRepository"
-    view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
-    view_proc = runner(view_argv, cwd)
+    unreadable = f"{forge_cmd} pr view #{pr_number} answered without readable JSON"
+    try:
+        view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
+        view_proc = runner(view_argv, cwd)
+    except UnicodeDecodeError as exc:
+        return PARK_EXIT, None, f"{unreadable}: {exc}"
+    except (OSError, ValueError) as exc:  # not installed, not executable or an unbalanced quote
+        return PARK_EXIT, None, f"{forge_cmd} pr view #{pr_number} could not be started: {exc}"
     if view_proc.returncode != 0:
         detail = (view_proc.stderr or view_proc.stdout).strip()
         return PARK_EXIT, None, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
-    pr = _parse_pr(json.loads(view_proc.stdout))
+    try:
+        pr = _parse_pr(json.loads(view_proc.stdout))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return PARK_EXIT, None, f"{unreadable}: {view_proc.stdout.strip()[:200]!r}"
     if pr.state != "OPEN":
         return PARK_EXIT, None, f"PR #{pr.number} is {pr.state}, not OPEN"
     if pr.is_draft:
@@ -729,7 +779,7 @@ def _cmd_collect(args: argparse.Namespace, runner: CommandRunner) -> int:
         return 0
 
     tasks = [t for t in provider.list_tasks() if set(args.match_label) <= set(t.labels)]
-    candidates = [Candidate(pr=pr, task=match_task_for_pr(pr, tasks)) for pr in prs]
+    candidates = [candidate_for(pr, tasks) for pr in prs]
 
     chosen: list[Candidate] | None
     if args.all:

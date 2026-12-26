@@ -715,3 +715,60 @@ def test_the_task_trailer_then_text_order_decides_between_trailers(body: str) ->
     mod = _module()
     tasks = [Task(id="TASK-1", title="One"), Task(id="TASK-3", title="Three")]
     assert mod.match_task_for_pr(_pr(mod, 7, "Fix parser", body), tasks) is tasks[1]
+
+
+def _task(task_id: str, *labels: str, status: str = "todo") -> dict[str, Any]:
+    return {"id": task_id, "title": task_id, "status": status, "labels": list(labels)}
+
+
+@pytest.mark.parametrize("queued", [[], ["pr:41"]], ids=["queued-now", "queued-before"])
+@pytest.mark.parametrize(
+    "title",
+    [
+        "TASK-3: printer, on top of TASK-1",
+        "Printer on top of TASK-1 (TASK-3)",
+    ],
+)
+def test_collect_queues_a_pull_request_of_a_stack_for_its_own_task(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], queued: list[str], title: str
+) -> None:
+    board = [_task("TASK-1", *queued), _task("TASK-3")]
+    tasks = _collect(tmp_path, board, [(50, title), (41, "TASK-1: parser")])
+
+    assert list(tasks) == ["TASK-1", "TASK-3"]
+    assert tasks["TASK-1"]["labels"][0] == "pr:41"
+    assert (tasks["TASK-3"]["status"], tasks["TASK-3"]["labels"]) == ("ready", ["pr:50", "tier:standard"])
+    assert "not queued" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "labels", "expected"),
+    [
+        # the order of the title's text decides, not the board's
+        ("TASK-3: printer, on top of TASK-1", "", [], "TASK-3"),
+        ("TASK-1: parser, before TASK-3", "", [], "TASK-1"),
+        # a `Task:` trailer names the pull request's own task before the title does
+        ("Printer on top of TASK-1", "Task: TASK-3", [], "TASK-3"),
+        ("TASK-3: printer", "Depends-on: TASK-1", [], "TASK-3"),
+        # a task without a `pr:` label comes before one with another pull request's
+        ("Printer", "Task: TASK-1\nRefs: TASK-3", ["pr:41"], "TASK-3"),
+        ("TASK-1: again", "", ["pr:41"], "TASK-1"),
+    ],
+)
+def test_the_own_task_of_a_pull_request_that_names_several(
+    title: str, body: str, labels: list[str], expected: str
+) -> None:
+    mod = _module()
+    tasks = [Task(id="TASK-1", title="One", labels=labels), Task(id="TASK-3", title="Three")]
+    match = mod.match_task_for_pr(_pr(mod, 50, title, body), tasks)
+    assert match is not None and match.id == expected
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [("Fix", "Task: #13"), ("Fix", "Task: `#13`"), ("Fix", "Closes: #13"), ("Fix (#13)", ""), ("Fix", "Task: 13")],
+)
+def test_a_mention_matches_a_task_whose_id_starts_with_a_hash(tmp_path: Path, title: str, body: str) -> None:
+    mod = _module()
+    task = Task(id="#13", title="Thirteen", status="todo")
+    assert mod.match_task_for_pr(_pr(mod, 7, title, body), [task]) is task
