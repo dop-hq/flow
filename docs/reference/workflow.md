@@ -133,6 +133,7 @@ Module keys:
   In a wave, the pool sets a parked unit run aside and goes on with its other units, and the wave run parks once nothing else can run ([scheduler.md](scheduler.md#waves)).
 - `retry_on_exit: {codes: [<code 1..255>, …], max: 3, wait_seconds: 60}` (`exec` only): when the command exits with one of the `codes`, it runs again after `wait_seconds`, in the same attempt, at most `max` times (1..20).
   Each rerun adds a `# exit N: retry i/max` line to the node's log, and the attempt's end event records the last run's exit code.
+  The command runs again also when that line cannot be written, such as on a full disk.
   When the command still ends with a listed code after `max` reruns, the node parks the run exactly as `park_on_exit` does, so a code that says the machine and not the work was at fault never reaches an `on_fail` edge.
   A code is not listed in both `retry_on_exit` and `park_on_exit`.
 - `resume_prompt` (`agent` only): a second prompt, a file name or inline text like `prompt`, sent in place of `prompt` when the node runs again and continues its session ([Prompts](#prompts)).
@@ -558,6 +559,7 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 A `prompt` or `resume_prompt` value that names an existing file is read from that file.
 Any other value is the prompt text itself, of any length.
 A relative path starts at the workflow directory, and with `prompt_source: lane` at the lane worktree first.
+A lane that a node removed or left unreadable is skipped, so the path starts at the workflow directory alone.
 A value without a placeholder is the author's, so it names a file anywhere, also by an absolute path or one with `..`.
 A value with a placeholder may hold task text, so it names only a file that lies, with `..` and links resolved, in one of these places:
 

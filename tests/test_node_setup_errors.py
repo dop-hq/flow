@@ -324,6 +324,17 @@ def test_an_unreadable_lane_ends_the_run_with_the_failure_transition(
     _run_in_a_lane(tmp_path, repo, modules, [step])
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory of mode 000")
+@pytest.mark.parametrize("cmd", ['chmod 000 "$PWD"', 'chmod 000 "$(dirname "$PWD")"'], ids=["lane", "parent"])
+def test_an_unreadable_lane_is_no_prompt_source(tmp_path: Path, repo: Path, cmd: str) -> None:
+    fix = {**_agent(), "prompt_source": "lane"}
+    _run_in_a_lane(tmp_path, repo, {"impl": _exec(cmd), "fix": fix}, [{"use": "impl", "on_fail": {"call": "fix", "max": 1}}])
+    (journal,) = (tmp_path / "runs").iterdir()
+    events = EventJournal(journal).read_events()
+    assert next(e.node_id for e in events if isinstance(e, NodeFailedEvent)) == "build/impl"
+    assert [e.edge for e in events if isinstance(e, EdgeTakenEvent)] == ["on_fail"]
+
+
 def test_prompt_that_cannot_be_written_fails_the_node_and_frees_the_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

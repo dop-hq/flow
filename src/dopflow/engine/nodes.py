@@ -660,10 +660,11 @@ class NodeMixin(EngineHost):
                         retries = 0
                         while retry is not None and res.returncode in retry.codes and retries < retry.max:
                             retries += 1
-                            _append_log(
-                                log_path,
-                                [f"# exit {res.returncode}: retry {retries}/{retry.max} in {retry.wait_seconds:g}s"],
-                            )
+                            with contextlib.suppress(OSError):  # the retry runs without its log line
+                                _append_log(
+                                    log_path,
+                                    [f"# exit {res.returncode}: retry {retries}/{retry.max} in {retry.wait_seconds:g}s"],
+                                )
                             await asyncio.sleep(retry.wait_seconds)  # a wait dopflow chose is no silence
                             async with watched():
                                 res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)

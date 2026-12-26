@@ -52,7 +52,7 @@ def exported_runs_dir(runs_dir: Path) -> Iterator[None]:
         yield
     finally:
         if before is None:
-            del os.environ[RUNS_DIR_ENV]
+            os.environ.pop(RUNS_DIR_ENV, None)  # a notifier may have removed it
         else:
             os.environ[RUNS_DIR_ENV] = before
 

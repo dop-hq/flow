@@ -3,6 +3,7 @@ journaled and harmless, and the landed event carries findings re-anchored to the
 
 import asyncio
 import json
+import os
 import subprocess
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -189,6 +190,23 @@ def test_a_failing_notifier_is_journaled_and_fails_neither_the_run_nor_the_round
     unit = EventJournal(outcome.events_path.parent.parent / str(started[0].run_id))
     assert [e.notified for e in unit.read_events() if isinstance(e, NotifierFailedEvent)] == ["verify_results", "run_landed"]
     assert unit.reconstruct().status == "completed"
+
+
+@pytest.mark.usefixtures("pool_order")
+def test_a_notifier_that_removes_the_runs_dir_variable_does_not_end_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Unsetter(Recorder):
+        def notify(self, event: NotifierEvent) -> None:
+            super().notify(event)
+            os.environ.pop(registry.RUNS_DIR_ENV, None)
+
+    monkeypatch.delenv(registry.RUNS_DIR_ENV, raising=False)
+    unsetter = Unsetter()
+    outcome = _wave(tmp_path, unsetter)
+    assert outcome.ok and outcome.landed, outcome.error
+    assert unsetter.kinds()[-1] == "round_ended"
+    assert registry.RUNS_DIR_ENV not in os.environ
 
 
 # ------------------------------------------------------------------ #3 re-anchored findings

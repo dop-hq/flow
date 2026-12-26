@@ -576,7 +576,7 @@ class ContextMixin(EngineHost):
             raise _FlowFailure(f"{error}; {cause}" if cause else error) from None
 
     def _prompt_bases(self, mod: ModuleSpec, cwd: Path) -> tuple[Path, ...]:
-        if mod.prompt_source == "lane":
+        if mod.prompt_source == "lane" and _lane_readable(cwd):
             return (cwd, self.workflow_dir)
         return (self.workflow_dir,)
 
