@@ -132,6 +132,17 @@ def lane_count(
     return n, source
 
 
+def units_refusal(workflow: WorkflowSpec) -> str | None:
+    """Why scheduler mode cannot run the units of `workflow`, a workflow without a pool; None when
+    it can. A lane of the scheduler runs one task, so `units.by` must be `task`."""
+    if workflow.units.by == "task":
+        return None
+    return (
+        f"units.by: {workflow.units.by} groups several tasks into one unit, which scheduler mode "
+        "(a workflow without a pool) cannot run: it runs one task per lane (units.by: task)"
+    )
+
+
 class Scheduler:
     """Runs one `StepEngine.run` per unit in its own lane, concurrently."""
 
@@ -196,11 +207,9 @@ class Scheduler:
             return await self._run()
 
     async def _run(self) -> SchedulerOutcome:
-        if self.workflow.units.by != "task":
-            raise SchedulerRefused(
-                f"units.by: {self.workflow.units.by} groups several tasks into one unit, which needs "
-                "several tasks on one lane; dop run without --only runs units of one task (units.by: task)"
-            )
+        refusal = units_refusal(self.workflow)
+        if refusal is not None:
+            raise SchedulerRefused(refusal)
         if self.router is None:
             try:
                 self.engine.default_harness()

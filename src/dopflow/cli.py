@@ -207,6 +207,7 @@ from dopflow.scheduler import (
     render_wave,
     status_json,
     unfinished_runs_table,
+    units_refusal,
 )
 from dopflow.schema import (
     CHECKOUT_PLACEHOLDER,
@@ -2217,13 +2218,9 @@ def _start_detached(
         workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
         allow_harnesses=allow_harnesses,
     )
-    if wf.units.by != "task":
-        err_console.print(
-            f"[red]run refused:[/red] units.by: {escape(wf.units.by)} is not supported by the scheduler "
-            "(units.by: task)",
-            highlight=False,
-            soft_wrap=True,
-        )
+    refusal = None if wf.is_wave else units_refusal(wf)
+    if refusal is not None:
+        err_console.print(f"[red]run refused:[/red] {escape(refusal)}", highlight=False, soft_wrap=True)
         raise typer.Exit(code=1)
     interactive_steps = wf.interactive_steps()
     if interactive_steps:

@@ -205,7 +205,8 @@ Its stdout and stderr go to `<runs-dir>/scheduler-<utc-time>-<caller-pid>.log`; 
 `<runs-dir>/scheduler.json` names its pid, so `dop status` and `dop tail` follow it as they follow an attached scheduler; [`dop stop`](#dop-stop) stops it.
 The detached scheduler runs in the current directory and loads no Python module from it.
 `--detach` refuses `--only`, which runs one task without the scheduler.
-It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task`, a `--harness` that is not installed, or another scheduler alive on the runs directory exits 1 without starting one.
+A detached wave run forms its units by every `units.by`, as an attached one does.
+It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task` in a workflow without a pool, a `--harness` that is not installed, or another scheduler alive on the runs directory exits 1 without starting one.
 Without `--detach`, the scheduler runs in the calling process.
 
 ## dop status

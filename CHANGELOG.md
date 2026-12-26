@@ -35,6 +35,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- `dop run --detach` and `dop resume --detach` start a wave workflow with `units.by: parent` or `label`, as they do without `--detach`.
+  A workflow without a pool is still refused for those, and the message names scheduler mode.
+  Migration: none for workflows and journals.
+
 - A `prompt` or `resume_prompt` value with a placeholder reads a file only inside the module's prompt directories or the folder its literal text before the first placeholder names; any other rendered value is sent as text, so task text cannot name a file elsewhere or stop a run with a path without access.
   Migration: a workflow whose placeholder chooses a file elsewhere, such as `prompt: "{{task.prompt_path}}"` with an absolute path, moves the file into the workflow directory or writes the folder before the placeholder.
 

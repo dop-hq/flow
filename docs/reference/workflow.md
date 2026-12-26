@@ -402,7 +402,7 @@ flowchart LR
 - A later wave, or a later run of the unit, takes the unit's tasks the intake admits again, in a unit run of its own on the same lane, so it continues on the kept lane, without commits of other work ([scheduler.md](scheduler.md#kept-unit-lanes)), and splits those tasks anew.
   A task of the unit that an earlier unit run passed counts as met for a dependency on it, while its board status has not reached `done` yet.
 - An experiment picks its arm per task ([policy.md](policy.md#experiments)): each pass walks the flow of its own tasks' arm, and a package holds tasks of one arm.
-- The scheduler mode, `dop run` without a pool in the workflow, still refuses `units.by` other than `task`.
+- Scheduler mode, `dop run` on a workflow without a pool, refuses `units.by` other than `task`, attached or with `--detach`.
 
 ### Packages
 
