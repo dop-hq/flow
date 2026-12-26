@@ -105,6 +105,8 @@ def check_stalled(
     - `active_stalled`: a running run (or a live wave that runs no unit) `staleness_minutes` after
       its last event, or after the account reset it waits for.
 
+    A `step_silent` event is not a last event here (`RunSummary.last_event_ts`).
+
     Parked runs that a later run of the same task supersedes raise nothing, and a unit run of an
     interrupted wave is reported by its wave. Each alert is raised once per
     `(kind, run_id, last_event_ts)`.

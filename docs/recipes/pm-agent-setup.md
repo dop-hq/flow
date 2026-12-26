@@ -251,6 +251,7 @@ The heartbeat reads which runs a live process holds and the journal of every run
   A run that is already that old when first seen raises the alarm alone.
 - A running run without a journal event for `staleness_minutes` raises one `Stall alert (active_stalled)`.
   A live wave is measured this way while it runs no unit run, for example in its landing.
+  A `step_silent` event ([Silent steps](../reference/runs.md#silent-steps)) reports that silence and does not count as a journal event, here or for `parked_stalled`, so `policy.silent_step_after_min` neither delays nor repeats an alarm.
 
 A parked run raises nothing once a later run of the same task, or of the same workflow's waves, has started.
 A parked wave reports its unit runs itself.

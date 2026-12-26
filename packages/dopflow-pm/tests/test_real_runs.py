@@ -23,7 +23,9 @@ from pm_runs import (
 )
 
 from dopflow.engine import ExecResult
+from dopflow.journal import EventJournal, StepSilentEvent
 from dopflow.ownership import run_lock
+from dopflow.protocols import EventCallback, SessionRequest, SessionResult
 from dopflow_pm.config import PmConfig
 from dopflow_pm.daemon import PmDaemon, PmService
 from dopflow_pm.evidence import collect_run_evidence
@@ -237,6 +239,57 @@ def test_a_running_run_without_events_past_the_threshold_alerts_once(tmp_path: P
     assert len(sent) == 1
     assert sent[0].startswith(f"Stall alert (active_stalled): `run_id={run_id}` (`T-1`)")
     assert f"dop tail {run_id}" in sent[0]
+
+
+@pytest.mark.parametrize(
+    ("silent_after", "staleness"),
+    [(20, 30), (30, 30), (45, 30), (20, 15)],
+    ids=["below", "equal", "above", "below-short-threshold"],
+)
+def test_step_silent_neither_delays_nor_repeats_the_stall_alarm(
+    tmp_path: Path, silent_after: int, staleness: int
+) -> None:
+    project = make_project(tmp_path, agent_workflow(), "T-1")
+    sent: list[str] = []
+    cfg = PmConfig(stage=2, state_dir=tmp_path / "pm-state", staleness_minutes=staleness)
+    service = PmService(cfg, repo=project.repo, notify_fn=sent.append)
+    alerted_at: list[int] = []
+
+    class Hanging(Harness):
+        async def _session(self, req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+            assert req.log_path is not None
+            run_id = req.log_path.parents[1].name
+            journal = EventJournal(project.runs_dir / run_id)
+            started = datetime.fromisoformat(project.journal(run_id)[-1]["ts"])
+            beats = {5, staleness - 1, staleness, staleness + 1, silent_after, silent_after + 1}
+            beats |= {silent_after + staleness + 1, 120}
+            for minute in sorted(beats):
+                now = started + timedelta(minutes=minute)
+                if minute == silent_after:
+                    journal.append(
+                        StepSilentEvent(
+                            ts=now.isoformat(),
+                            node_id="build/impl",
+                            step_id="impl",
+                            task_id="T-1",
+                            attempt=1,
+                            last_write=started.isoformat(),
+                            log_path="logs/impl.log",
+                            after_min=silent_after,
+                        )
+                    )
+                before = len(sent)
+                service.run_heartbeat(now=now)
+                alerted_at.extend([minute] * (len(sent) - before))
+            return SessionResult(ok=True, session_id="s-T-1", text="done")
+
+    outcome = run_task(project, "T-1", harness=Hanging())
+
+    assert outcome.ok
+
+    assert alerted_at == [staleness], sent
+    assert sent[0].startswith("Stall alert (active_stalled)")
+    assert "last event `node_started`" in sent[0]
 
 
 def test_a_run_a_live_process_owns_is_neither_announced_as_parked_nor_offered_commands(
