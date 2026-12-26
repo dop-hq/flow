@@ -270,13 +270,17 @@ class NodeMixin(EngineHost):
         nid = f"{flow_name}/{step_id}"
         nkey = node_key(nid, run.task.id)
 
-        # the latest values as the park's executions saw them; the run takes none of theirs
-        parked = dict(run.outputs)
+        # Per park, the latest values as the run that ended in it saw them; the run itself takes no
+        # superseded output. An execution sees the outputs of the earlier ones that the same park or
+        # a later one superseded first.
+        views = [dict(run.outputs) for _ in run.replay.parks]
 
         def pass_superseded(key: str, attempt: int, rec: ExecutionRecord) -> None:
             mod = self.workflow.modules.get(rec.module or "")
-            self._take_up(run, rec, attempt=attempt, mod=mod, outputs=parked)
-            _deliver(parked, rec.outputs, rec.absent)
+            first = next(n for n, members in enumerate(run.replay.parks) if (key, attempt) in members)
+            self._take_up(run, rec, attempt=attempt, mod=mod, outputs=views[first])
+            for view in views[: first + 1]:
+                _deliver(view, rec.outputs, rec.absent)
             run.edge_sessions.pop(key, None)  # that attempt has taken the edge's `session`
 
         attempt, rec = run.next_execution(nkey, passed=pass_superseded)

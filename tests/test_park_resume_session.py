@@ -254,3 +254,74 @@ def test_resume_after_a_park_reads_a_repair_agents_kind_from_the_outputs_of_the_
         outcome = asyncio.run(engine.run(only_task="TASK-41"))
         assert outcome.ok is not parks, outcome.error
     assert [s.account for s in _started(outcome) if s.step_id == "fix"] == ["b", "b"]
+
+
+_TWO_PARKS: dict[str, Any] = {
+    "repair": [{"use": "fix"}, {"use": "check"}, {"use": "verify"}],
+}
+_NESTED_PARKS: dict[str, Any] = {
+    "repair": [{"use": "inner", "on_fail": {"call": "deepen", "max": 3, "park": True}}, {"use": "fix"}, {"use": "verify"}],
+    "deepen": [{"use": "check"}, {"use": "probe"}],
+}
+
+
+@pytest.mark.parametrize(
+    ("flows", "failing"),
+    [
+        pytest.param(_TWO_PARKS, [{"gate": 1, "verify": 1}, {"gate": 1, "verify": 1}, {"gate": 1}], id="two-parks"),
+        pytest.param(
+            _NESTED_PARKS, [{"gate": 1, "inner": 1, "probe": 1}, {"verify": 1}, {"gate": 1}], id="nested-parks"
+        ),
+    ],
+)
+def test_resume_reads_a_parked_agents_kind_from_the_outputs_its_own_run_saw(
+    tmp_path: Path, flows: dict[str, Any], failing: list[dict[str, int]]
+) -> None:
+    """`plan` makes `fix` a `repair` agent; `check` delivers `hard`, which only its own run goes on with."""
+    accounts = {name: {"harness": "claude", "models": {"task": "o", "repair": "o", "hard": "o"}} for name in "abc"}
+    repair = {"accounts": ["a", "b", "c"], "after": {"a": ["b"], "b": ["c"]}}
+    router = PolicyRouter(
+        PolicySpec.model_validate(
+            {"accounts": accounts, "routes": {"task:standard": ["a"], "hard": ["b"], "repair": repair}}
+        )
+    )
+    agent: dict[str, Any] = {"type": "agent", "prompt": "GO"}
+    execs = {name: {"type": "exec", "cmd": name} for name in ("gate", "inner", "probe", "verify")}
+    wf = WorkflowSpec.model_validate(
+        {
+            "name": "parked-kinds",
+            "modules": {
+                **execs,
+                "plan": {"type": "exec", "cmd": "plan", "outputs": ["next.kind"]},
+                "check": {"type": "exec", "cmd": "check", "outputs": ["next.kind"]},
+                "impl": {**agent, "requires": "llm(task:standard)"},
+                "fix": {**agent, "requires": "llm({{next.kind}})"},
+            },
+            "flows": {
+                "build": [
+                    {"use": "plan"},
+                    {"use": "impl"},
+                    {"use": "gate", "on_fail": {"call": "repair", "max": 4, "park": True}},
+                ],
+                **flows,
+            },
+        }
+    )
+    r = _Run(tmp_path, wf, [])
+    kinds = {"plan": "repair", "check": "hard"}
+    fixed: list[str | None] = []
+    for run, fails in enumerate(failing, 1):
+        left = dict(fails)
+
+        async def commands(cmd: str, cwd: Path, env: dict[str, str], left: dict[str, int] = left) -> ExecResult:
+            if cmd in kinds:
+                return ExecResult(0, f'```json\n{{"next.kind": "{kinds[cmd]}"}}\n```')
+            left[cmd] = left.get(cmd, 0) - 1
+            return ExecResult(int(left[cmd] >= 0))
+
+        engine = _parking_engine(r, router)
+        engine.exec_runner = commands
+        outcome = asyncio.run(engine.run(only_task="TASK-41"))
+        assert outcome.ok is (run == len(failing)), outcome.error
+        fixed = [s.account for s in _started(outcome) if s.step_id == "fix"]
+    assert fixed == ["b"] * len(fixed) and len(fixed) > 1
