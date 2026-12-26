@@ -784,6 +784,8 @@ It ends interrupted: no `run_completed`, no `failure` or `exhausted` transition,
 
 `dop resume` runs the failed step again, not the repair.
 When the step passes, the flow goes on from it.
+The step's next attempt follows its [`session`](#modules) as a rerun without a park does: with `resume` it continues the latest attempt's session on that attempt's account.
+The same holds for an agent node of the called flow.
 When it fails again, the edge is taken as before and the called flow starts from its first step; rounds taken before the park stay counted, so an edge at its `max` parks the run again at once.
 
 `park` on a `goto` edge or an `on_findings` edge fails validation.

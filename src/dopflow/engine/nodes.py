@@ -235,11 +235,9 @@ class NodeMixin(EngineHost):
         is removed, live as on replay."""
         nid = f"{flow_name}/{step_id}"
         nkey = node_key(nid, run.task.id)
-        attempt, rec = run.next_execution(nkey)
 
-        # Replay check: if this execution already terminated in the journal, skip it.
-        interrupted_rec: ExecutionRecord | None = None
-        if rec is not None:
+        def take_up(attempt: int, rec: ExecutionRecord) -> None:
+            """Leave the node's route, account history and session as the journaled attempt did."""
             if rec.route is not None:
                 run.bind_route(nkey, rec.route)
                 if mod.type == "agent":
@@ -257,6 +255,17 @@ class NodeMixin(EngineHost):
                     run.record_account(replayed_kind, rec.route.account)
             if rec.session_id:
                 run.live_sessions[nkey] = rec.session_id
+
+        def pass_superseded(attempt: int, rec: ExecutionRecord) -> None:
+            take_up(attempt, rec)
+            run.edge_sessions.pop(nkey, None)  # that attempt has taken the edge's `session`
+
+        attempt, rec = run.next_execution(nkey, passed=pass_superseded)
+
+        # Replay check: if this execution already terminated in the journal, skip it.
+        interrupted_rec: ExecutionRecord | None = None
+        if rec is not None:
+            take_up(attempt, rec)
             if rec.terminal is not None:
                 run.edge_sessions.pop(nkey, None)  # this attempt has taken the edge's `session`
                 # a journaled attempt whose comment a stopped run did not post yet posts it now

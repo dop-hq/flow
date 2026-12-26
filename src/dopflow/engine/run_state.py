@@ -197,15 +197,20 @@ class LiveRun:
                 return account
         return default
 
-    def next_execution(self, nkey: str) -> tuple[int, ExecutionRecord | None]:
+    def next_execution(
+        self, nkey: str, passed: Callable[[int, ExecutionRecord], None] | None = None
+    ) -> tuple[int, ExecutionRecord | None]:
         """Advance the walk to the next execution of node `nkey`: its attempt number, and its
         journaled record when the journal holds one. Superseded and retried executions are passed
-        by; their attempt numbers stay taken and their edge rounds stay spent."""
+        by; their attempt numbers stay taken and their edge rounds stay spent. `passed` is called with
+        the attempt number and record of each superseded one, whose route and session stay the node's."""
         history = self.replay.executions.get(nkey, [])
         pos = self.cursors.get(nkey, 0)
         while pos < len(history) and (history[pos].superseded or history[pos].retried):
             for key, count in history[pos].spent_rounds.items():
                 self.edge_counts[key] = max(self.edge_counts.get(key, 0), count)
+            if passed is not None and history[pos].superseded:
+                passed(pos + 1, history[pos])
             pos += 1
         self.cursors[nkey] = pos + 1
         return pos + 1, history[pos] if pos < len(history) else None
