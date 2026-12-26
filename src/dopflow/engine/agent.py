@@ -168,11 +168,9 @@ class AgentMixin(EngineHost):
             if interrupted_rec is not None and interrupted_rec.route is not None
             else (live_routes.get(nkey) if want_resume_session else None)
         )
-        prev_session = (
-            interrupted_rec.session_id
-            if interrupted_rec is not None
-            else (live_sessions.get(nkey) if want_resume_session else None)
-        )
+        # for an interrupted attempt, the node's session as the replay left it: the one the attempt bound,
+        # or the earlier one a continued attempt asked for and no runner reported yet; none for a new one
+        prev_session = live_sessions.get(nkey) if interrupted_rec is not None or want_resume_session else None
         prev_log = interrupted_rec.log_path if interrupted_rec is not None else None
 
         switch_mode: Literal["continue", "park", "takeover", "restart"] | None = None

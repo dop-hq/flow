@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from dopflow.engine import (
     StepEngine,
     build_plan,
 )
+from dopflow.engine.resume_config import diff_run_config, module_fingerprint
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -37,7 +39,7 @@ from dopflow.journal import (
 )
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
-from dopflow.schema import load_policy, load_workflow
+from dopflow.schema import WorkflowSpec, load_policy, load_workflow
 from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 
 runner = CliRunner()
@@ -261,6 +263,33 @@ def test_node_started_fingerprint_reflects_lane_prompt_when_prompt_source_is_lan
     (ws_dir / "prompts" / "impl.md").write_text("Lane prompt v2.", encoding="utf-8")
     fp2 = fp("20261214-1001-0002")
     assert fp1 is not None and fp2 is not None and fp1 != fp2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory of mode 000")
+@pytest.mark.parametrize("key", ["prompt", "resume_prompt"])
+def test_a_lane_made_readable_again_is_no_configuration_change(tmp_path: Path, key: str) -> None:
+    wf_dir, lane = tmp_path / "wf", tmp_path / "lane"
+    for directory in (wf_dir, lane):
+        directory.mkdir()
+        for name in ("prompt.md", "follow.md"):
+            (directory / name).write_text(f"{name} v1", encoding="utf-8")
+    mod = {"type": "agent", "requires": "llm(task)", "prompt": "prompt.md", "prompt_source": "lane"}
+    if key == "resume_prompt":
+        mod["resume_prompt"] = "follow.md"
+    wf = WorkflowSpec.model_validate({"name": "w", "modules": {"impl": mod}, "flows": {"build": [{"use": "impl"}]}})
+
+    lane.chmod(0)
+    try:
+        fp = module_fingerprint(wf.modules["impl"], wf_dir, cwd=lane)
+    finally:
+        lane.chmod(0o755)
+    events = [
+        RunStartedEvent(run_id="r", workflow="w", entry="build"),
+        NodeStartedEvent(
+            node_id="build/impl", flow="build", step_id="impl", module="impl", node_type="agent", fingerprint=fp
+        ),
+    ]
+    assert diff_run_config(events, wf, workflow_dir=wf_dir, runs_dir=tmp_path, cwd=lane) == []
 
 
 # ------------------------------------------------------------------ AC #2: detect changes, journal event, resume plan

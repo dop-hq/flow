@@ -6,6 +6,7 @@ from typing import Literal
 import pytest
 
 from dopflow.journal import (
+    EdgeTakenEvent,
     JournalEvent,
     LoopEndedEvent,
     NodeCompletedEvent,
@@ -170,3 +171,14 @@ def test_residual_findings_do_not_outlive_a_new_review() -> None:
 
     again = [*first_review, _started("build/review"), _completed("build/review", **{"review.findings": []})]
     assert reconstruct_state(again).residual_by_node == {}
+
+
+def test_rounds_taken_after_a_park_are_not_spent_before_it() -> None:
+    def edge(count: int) -> EdgeTakenEvent:
+        return EdgeTakenEvent(
+            node_id=NODE, task_id="T-1", flow="build", step_id="impl", edge="on_fail", target="fix", count=count, max=3
+        )
+
+    replay = build_replay_log([_started(), edge(1), *_parked(), _started(), edge(2)])
+    assert replay.edge_counts == {f"{KEY}:on_fail": 2}
+    assert replay.executions[KEY][0].spent_rounds == {f"{KEY}:on_fail": 1}

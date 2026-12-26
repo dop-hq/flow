@@ -43,6 +43,14 @@ def _rulings(notes: Any) -> list[str]:
     return [p for p in paragraphs if _RULING_START.match(p)]
 
 
+def prompt_bases(mod: ModuleSpec, workflow_dir: Path, cwd: Path | None) -> tuple[Path, ...]:
+    """The directories a relative prompt path of `mod` is read from, in order: the workflow directory,
+    after the lane at `cwd` for `prompt_source: lane` while that lane is readable."""
+    if mod.prompt_source == "lane" and cwd is not None and _lane_readable(cwd):
+        return (cwd, workflow_dir)
+    return (workflow_dir,)
+
+
 class _DeprecatedAlias(dict[str, Any]):
     """A context entry under a renamed name (`leaf` for `task`): it holds the same values
     and reports each lookup through it to `notify`, which warns about the old name."""
@@ -575,11 +583,6 @@ class ContextMixin(EngineHost):
             error = f"{where} reads '{exc.key}', which no node has produced"
             raise _FlowFailure(f"{error}; {cause}" if cause else error) from None
 
-    def _prompt_bases(self, mod: ModuleSpec, cwd: Path) -> tuple[Path, ...]:
-        if mod.prompt_source == "lane" and _lane_readable(cwd):
-            return (cwd, self.workflow_dir)
-        return (self.workflow_dir,)
-
     def _prompt_sources(self, mod: ModuleSpec, ctx: dict[str, Any], cwd: Path) -> list[str]:
         """The prompt text `_resolve_prompt` may render, for `prompt` and `resume_prompt`: the rendered
         path and every file it names (per `mod.prompt_source`: the workflow directory, or the lane
@@ -590,7 +593,7 @@ class ContextMixin(EngineHost):
                 continue
             rendered_ref = render_template(ref, ctx)
             texts += [ref, rendered_ref]
-            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, self._prompt_bases(mod, cwd), template=ref)]
+            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, prompt_bases(mod, self.workflow_dir, cwd), template=ref)]
         return texts
 
     def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:
@@ -612,5 +615,5 @@ class ContextMixin(EngineHost):
         ref = mod.resume_prompt if resume else mod.prompt
         assert ref is not None
         rendered_ref = render_template(ref, ctx)
-        file = next(prompt_files(rendered_ref, self._prompt_bases(mod, cwd), template=ref), None)
+        file = next(prompt_files(rendered_ref, prompt_bases(mod, self.workflow_dir, cwd), template=ref), None)
         return rendered_ref if file is None else render_template(file.read_text(encoding="utf-8"), ctx)

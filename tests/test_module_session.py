@@ -12,7 +12,13 @@ from test_limit_retry import Clock
 from test_resume_prompt import FOLLOW, FULL, _Run, _two_accounts, _wf
 
 from dopflow.engine import ExecResult, StepEngine
-from dopflow.journal import EventJournal, JournalEvent, NodeFailedEvent, NodeWaitingEvent
+from dopflow.journal import (
+    EventJournal,
+    JournalEvent,
+    NodeFailedEvent,
+    NodeStartedEvent,
+    NodeWaitingEvent,
+)
 from dopflow.protocols import EventCallback, RateWindow, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
 from dopflow.schema import WorkflowSpec
@@ -231,3 +237,19 @@ def test_dop_resume_of_the_fresh_session_does_not_ask_for_the_unknown_one(tmp_pa
     first = _impl(again)[0]
     assert first.resume_session_id is None
     assert first.prompt.startswith("FULL")
+
+
+@pytest.mark.parametrize(
+    ("session", "sent"), [("resume", ("impl-1", "FOLLOW")), ("fresh", (None, "FULL"))], ids=["continued", "new"]
+)
+def test_dop_resume_of_an_attempt_killed_before_its_session_was_reported(
+    tmp_path: Path, session: str, sent: tuple[str | None, str]
+) -> None:
+    r = _Run(tmp_path, _wf_sessions(session, None), ["first round", ""])
+    outcome = r.run()
+    _cut_journal(outcome.events_path, lambda ev: isinstance(ev, NodeStartedEvent) and ev.attempt == 2)
+    again = _Run(tmp_path, r.wf, [""])
+    resumed = asyncio.run(again.engine().run(only_task="TASK-41", run_id=outcome.run_id))
+    assert resumed.ok, resumed.error
+    assert resumed.resumed
+    assert _sent(_impl(again))[0] == sent

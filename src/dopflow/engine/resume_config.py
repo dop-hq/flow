@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from dopflow.engine.context import _task_context, render_template
+from dopflow.engine.context import _task_context, prompt_bases, render_template
 from dopflow.journal import (
     ConfigChange,
     EventJournal,
@@ -33,11 +33,8 @@ def _prompt_bytes(
     ref = prompt_ref if prompt_ref is not None else template
     if not ref:
         return None
-    bases: tuple[Path, ...] = (
-        (cwd, workflow_dir) if (mod.prompt_source == "lane" and cwd is not None) else (workflow_dir,)
-    )
     try:
-        file = next(prompt_files(ref, bases, template=template), None)
+        file = next(prompt_files(ref, prompt_bases(mod, workflow_dir, cwd), template=template), None)
         return None if file is None else file.read_bytes()
     except OSError:
         return None
