@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -56,10 +57,20 @@ from dopflow.schema import (
     TaskConfig,
     TaskTransitions,
     WorkflowSpec,
+    journaled_workflow_spec,
     load_policy,
+    workflow_of,
 )
 from dopflow.tail import session_log_path
 from dopflow.wave_view import build_wave_view, running_or_latest_wave, unit_run_journals
+from dopflow.workflow_files import (
+    WorkflowDocument,
+    WorkflowFileError,
+    WorkflowLayer,
+    current_source,
+    read_document,
+    stated_in,
+)
 
 AttemptStatus = Literal["running", "waiting", "completed", "failed"]
 
@@ -934,8 +945,9 @@ class BoardRead(BaseModel):
 class WorkflowFileRead(BaseModel):
     """A workflow read for review.
 
-    `path` is the file read, `sha256` its digest, `workflow_dir` the directory its prompt files are
-    read from. For a journaled copy, `run_id` is the run that journaled it, `source_path` the file
+    `path` is the file read, `sha256` the digest of the workflow read from it, `workflow_dir` the
+    directory its prompt files are read from, before those of the files it `extends`. A workflow
+    with `extends` or variables is read merged and expanded. For a journaled copy, `run_id` is the run that journaled it, `source_path` the file
     it was copied from, and `source_changed` whether that file now differs from the copy (None when
     it is gone). `valid` is False when the workflow does not load as `dop run` loads it; its
     structure then comes from a lenient read and `modules` and `outputs` hold what still parses.
@@ -1006,9 +1018,12 @@ def _lenient_board(data: dict[str, Any]) -> BoardRead | None:
 _PLACE = re.compile(r"flow '([^']+)'(?: step '([^']+)')?|module '([^']+)'")
 
 
-def _load_issues(exc: ValidationError, data: dict[str, Any]) -> list[IssueRead]:
+def _load_issues(
+    exc: ValidationError, data: dict[str, Any], layers: Sequence[WorkflowLayer] = ()
+) -> list[IssueRead]:
     """The errors of a workflow that does not load, each placed at the flow and step or the module
-    its location or its message names."""
+    its location or its message names; for a workflow with `extends`, its `layers` say which files
+    state the key."""
     issues: list[IssueRead] = []
     flows = data.get("flows") if isinstance(data.get("flows"), dict) else {}
     for err in exc.errors():
@@ -1028,20 +1043,22 @@ def _load_issues(exc: ValidationError, data: dict[str, Any]) -> list[IssueRead]:
                 step = str(entry.get("id") or entry.get("use") or entry.get("run") or index)
         elif not loc and (found := _PLACE.search(message)):
             flow, step, module = found.group(1), found.group(2), found.group(3)
-        issues.append(IssueRead(severity="error", message=f"{where}: {message}" if where else message, flow=flow, step=step, module=module))
+        note = stated_in(layers, err["loc"], message) if layers else ""
+        message = (f"{where}: {message}" if where else message) + note
+        issues.append(IssueRead(severity="error", message=message, flow=flow, step=step, module=module))
     return issues
 
 
 def _modules_read(
-    wf_modules: dict[str, ModuleSpec], flows: dict[str, list[StepRead]], workflow_dir: Path
+    wf_modules: dict[str, ModuleSpec], flows: dict[str, list[StepRead]], prompt_dirs: Sequence[Path]
 ) -> dict[str, ModuleRead]:
     from dopflow.validation import prompt_text, resume_prompt_text
 
     template = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
     modules: dict[str, ModuleRead] = {}
     for name, mod in wf_modules.items():
-        text = prompt_text(mod, workflow_dir)
-        resume = resume_prompt_text(mod, workflow_dir)
+        text = prompt_text(mod, prompt_dirs)
+        resume = resume_prompt_text(mod, prompt_dirs)
         names = set(template.findall(text or "")) | set(template.findall(resume or "")) | set(template.findall(mod.cmd or ""))
         used_by = [f"{flow}/{step.step_id}" for flow, steps in flows.items() for step in steps if step.module == name]
         called_by = [
@@ -1058,10 +1075,10 @@ def _modules_read(
             requires=mod.requires,
             cmd=mod.cmd,
             prompt=mod.prompt,
-            prompt_file=bool(mod.prompt) and any(prompt_files(mod.prompt or "", (workflow_dir,), template=mod.prompt or "")),
+            prompt_file=bool(mod.prompt) and any(prompt_files(mod.prompt or "", prompt_dirs, template=mod.prompt or "")),
             prompt_text=text,
             resume_prompt=mod.resume_prompt,
-            resume_prompt_file=bool(mod.resume_prompt) and any(prompt_files(mod.resume_prompt or "", (workflow_dir,), template=mod.resume_prompt or "")),
+            resume_prompt_file=bool(mod.resume_prompt) and any(prompt_files(mod.resume_prompt or "", prompt_dirs, template=mod.resume_prompt or "")),
             resume_prompt_text=resume,
             prompt_source=mod.prompt_source,
             session=mod.session,
@@ -1173,34 +1190,56 @@ def _routes_read(wf: WorkflowSpec, policy: PolicySpec) -> dict[str, ModuleRouteR
 
 
 def _read_workflow_file(
-    path: Path, workflow_dir: Path, policy_path: Path | None, *, run_id: str | None = None, source: Path | None = None
+    path: Path,
+    workflow_dir: Path,
+    policy_path: Path | None,
+    *,
+    run_id: str | None = None,
+    source: Path | None = None,
+    extends: Sequence[str] | None = None,
 ) -> WorkflowFileRead:
+    """`read_workflow` of `path`; with `run_id`, `path` is the copy that run journaled of `source`,
+    and `extends` the base files it names."""
     # dopflow.validation and dopflow.routing import the engine, which imports this module
     from dopflow.validation import all_prompt_texts, arm_flows, validate_policy, validate_workflow
 
-    raw = path.read_bytes()
     try:
-        data = yaml.safe_load(raw.decode("utf-8"))
+        if run_id is None:
+            document = read_document(path)
+        else:  # merged and expanded when the run started
+            raw = path.read_bytes()
+            data = yaml.safe_load(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError(f"{path}: expected a YAML mapping")
+            document = WorkflowDocument(data=data, source=raw)
     except (yaml.YAMLError, UnicodeDecodeError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise TypeError(f"{path}: expected a YAML mapping")
+    data = document.data
+    bases = document.bases if run_id is None else tuple(Path(base) for base in extends or ())
+    prompt_dirs = tuple(dict.fromkeys((workflow_dir, *(base.parent for base in bases))))
     lenient = workflow_read(data)
     read = WorkflowFileRead(
         path=str(path),
-        sha256=hashlib.sha256(raw).hexdigest(),
+        sha256=hashlib.sha256(document.source).hexdigest(),
         workflow_dir=str(workflow_dir),
         run_id=run_id,
         source_path=str(source) if source is not None else None,
         workflow=lenient,
     )
     if source is not None:
-        read.source_changed = hashlib.sha256(source.read_bytes()).hexdigest() != read.sha256 if source.is_file() else None
+        now = current_source(source) if source.is_file() else None
+        read.source_changed = hashlib.sha256(now).hexdigest() != read.sha256 if now is not None else None
     try:
-        wf = WorkflowSpec.model_validate(data, context={UNCHECKED_PLUGINS: True})
-    except ValidationError as exc:
+        wf = (
+            workflow_of(document, context={UNCHECKED_PLUGINS: True})
+            if run_id is None
+            else journaled_workflow_spec(document.source, extends or (), context={UNCHECKED_PLUGINS: True})
+        )
+    except (ValidationError, WorkflowFileError) as exc:
+        cause = exc if isinstance(exc, ValidationError) else exc.__cause__
+        assert isinstance(cause, ValidationError)
         read.valid = False
-        read.issues = _load_issues(exc, data)
+        read.issues = _load_issues(cause, data, document.layers)
         read.board = _lenient_board(data)
         modules: dict[str, ModuleSpec] = {}
         for name, entry in (data.get("modules") or {}).items():
@@ -1208,7 +1247,7 @@ def _read_workflow_file(
                 modules[str(name)] = ModuleSpec.model_validate(entry)
             except ValueError:
                 continue
-        read.modules = _modules_read(modules, lenient.flows, workflow_dir)
+        read.modules = _modules_read(modules, lenient.flows, prompt_dirs)
         read.flow_order = list(lenient.flows)
         return read
 
@@ -1232,7 +1271,7 @@ def _read_workflow_file(
             policy_error = str(exc)
     report = validate_workflow(wf, workflow_dir, arm_flows=arm_flows(policy) if policy else ())
     read.issues += [IssueRead(**vars(issue)) for issue in report.issues]
-    read.modules = _modules_read(wf.modules, lenient.flows, workflow_dir)
+    read.modules = _modules_read(wf.modules, lenient.flows, prompt_dirs)
     read.outputs = _outputs_read(wf, all_prompt_texts(wf, workflow_dir))
     reached = wf.reached_flows()
     read.flow_order = wf.flow_order()
@@ -1258,7 +1297,8 @@ def read_workflow(path: Path, policy_path: Path | None = None) -> WorkflowFileRe
 
     Raises:
         OSError: the file cannot be read.
-        ValueError: the file is no YAML.
+        ValueError: the file is no YAML, a file it `extends` is missing or forms a cycle, or a
+            variable it names is unset.
         TypeError: the file holds no YAML mapping.
     """
     return _read_workflow_file(path, path.resolve().parent, policy_path)
@@ -1266,7 +1306,7 @@ def read_workflow(path: Path, policy_path: Path | None = None) -> WorkflowFileRe
 
 def read_journaled_workflow(runs_dir: Path, run_id: str, policy_path: Path | None = None) -> WorkflowFileRead | None:
     """The workflow run `run_id` journaled at its latest start, read as `read_workflow` reads a file.
-    The journal keeps a copy of the workflow file only: the prompt templates come from the files
+    The journal keeps a copy of the workflow only, merged for a workflow with `extends`: the prompt templates come from the files
     next to the file the copy was taken from, as they are now. None when the run journaled no
     workflow or its copy is gone.
 
@@ -1284,4 +1324,6 @@ def read_journaled_workflow(runs_dir: Path, run_id: str, policy_path: Path | Non
     if not copy.is_relative_to(run_dir.resolve()) or not copy.is_file():
         return None
     original = Path(source.path)
-    return _read_workflow_file(copy, original.parent, policy_path, run_id=run_id, source=original)
+    return _read_workflow_file(
+        copy, original.parent, policy_path, run_id=run_id, source=original, extends=source.extends
+    )

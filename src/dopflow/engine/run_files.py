@@ -16,12 +16,17 @@ from pathlib import Path
 
 from dopflow.journal import (
     EventJournal,
+    JournalEvent,
     PolicyChangedEvent,
+    RunStartedEvent,
     SourceFile,
     TaskAsRead,
     WorkflowChangedEvent,
+    list_run_journals,
 )
 from dopflow.protocols import Task
+from dopflow.schema import WorkflowSpec, journaled_workflow_spec
+from dopflow.workflow_files import current_source
 
 
 def _safe_filename(name: str) -> str:
@@ -56,7 +61,9 @@ def _write_prompt(run_dir: Path, nid: str, attempt: int, text: str, limit_waits:
             n += 1
 
 
-def _keep_source(run_dir: Path, kind: str, path: Path, data: bytes | None = None) -> SourceFile:
+def _keep_source(
+    run_dir: Path, kind: str, path: Path, data: bytes | None = None, *, extends: Sequence[Path] = ()
+) -> SourceFile:
     """Hash `data` (the content of `path`, read now when None) and keep a copy of it as
     `artifacts/<kind>-<sha12><suffix>`.
 
@@ -71,7 +78,56 @@ def _keep_source(run_dir: Path, kind: str, path: Path, data: bytes | None = None
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    return SourceFile(path=str(path.resolve()), sha256=digest, copy_path=rel)
+    return SourceFile(
+        path=str(path.resolve()), sha256=digest, copy_path=rel, extends=[str(base) for base in extends] or None
+    )
+
+
+def journaled_spec(run_dir: Path, events: Sequence[JournalEvent]) -> WorkflowSpec | None:
+    """The merged workflow the run of `events` started with, from the copy in its run directory; None
+    for a run of a workflow without `extends`, whose resume reads the file.
+
+    Raises:
+        RuntimeError: the copy is missing, is outside the run directory, no longer holds what the
+            journal names or no longer validates, so the run cannot continue on the workflow it
+            started with.
+    """
+    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    if first is None or first.workflow_file is None or first.workflow_file.extends is None:
+        return None
+    source = first.workflow_file
+    copy = (run_dir / source.copy_path).resolve()
+    data = copy.read_bytes() if copy.is_relative_to(run_dir.resolve()) and copy.is_file() else None
+    if data is None or hashlib.sha256(data).hexdigest() != source.sha256:
+        raise RuntimeError(
+            f"run {run_dir.name}: the merged workflow it started with, {copy}, is missing or changed; "
+            f"close the run with dop close {run_dir.name}"
+        )
+    try:
+        return journaled_workflow_spec(data, source.extends or [])
+    except ValueError as exc:
+        raise RuntimeError(
+            f"run {run_dir.name}: the merged workflow it started with no longer loads: {exc}; "
+            f"close the run with dop close {run_dir.name}"
+        ) from exc
+
+
+def unfinished_merged_workflow(runs_dir: Path, workflow_path: Path) -> tuple[str, WorkflowSpec] | None:
+    """The id and merged workflow of the latest run `dop resume` continues (an interrupted run, or a
+    failed wave run) that started from `workflow_path` with `extends`; None when there is none."""
+    target = str(workflow_path.resolve())
+    for journal in reversed(list_run_journals(runs_dir)):
+        state = journal.reconstruct()
+        if state.status != "interrupted" and not (state.status == "failed" and state.wave_units is not None):
+            continue
+        events = journal.read_events()
+        first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+        if first is None or first.workflow_file is None or first.workflow_file.path != target:
+            continue
+        spec = journaled_spec(journal.run_dir, events)
+        if spec is not None:
+            return journal.run_id, spec
+    return None
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -93,7 +149,8 @@ def _journal_source_changes(
     """Journal `workflow_changed` and `policy_changed` when a file on disk differs from what the
     engine parsed. Information, not a branch: the run goes on with what the engine parsed."""
     if workflow_file is not None and workflow_path is not None:
-        on_disk = _file_sha256(workflow_path)
+        source = current_source(workflow_path)
+        on_disk = hashlib.sha256(source).hexdigest() if source is not None else None
         if on_disk != workflow_file.sha256:
             journal.append(
                 WorkflowChangedEvent(

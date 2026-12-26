@@ -12,7 +12,7 @@ from dopflow import __version__
 from dopflow.engine.context import _task_context, parse_requires
 from dopflow.engine.resume_config import diff_run_config, unaccepted_changes
 from dopflow.engine.routing import HarnessSwitchMode
-from dopflow.engine.run_files import _running_code_checkout
+from dopflow.engine.run_files import _running_code_checkout, journaled_spec
 from dopflow.journal import ConfigChange, RunState, find_resumable_run
 from dopflow.protocols import RouteDecision, RouteRequest, SandboxProvider, Task, WorkspaceProvider
 from dopflow.routing import AccountStatus, PolicyRouter, impl_model_of
@@ -262,6 +262,12 @@ def build_plan(
     `check_tasks` are the tasks whose agent nodes the report checks for a route (`problems`); the
     planned task is always one of them.
     """
+    if runs_dir is not None:
+        resumable = find_resumable_run(runs_dir, workflow=workflow.name, only_task=task.id if task else None)
+        if resumable is not None:  # a resume runs the merged workflow the run started with
+            started_with = journaled_spec(resumable.run_dir, resumable.read_events())
+            if started_with is not None:
+                workflow = started_with
     accounts = router.account_statuses() if router else []
     lock_counts = locks if locks is not None else (router.spec.locks if router is not None else {})
 

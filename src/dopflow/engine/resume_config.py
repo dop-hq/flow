@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from dopflow.schema import ModuleSpec, WorkflowSpec
 
 
 def _prompt_bytes(
-    mod: ModuleSpec, workflow_dir: Path, *, cwd: Path | None, prompt_ref: str | None, resume: bool = False
+    mod: ModuleSpec, dirs: Sequence[Path], *, cwd: Path | None, prompt_ref: str | None, resume: bool = False
 ) -> bytes | None:
     """Raw content of `mod`'s prompt file (its `resume_prompt` file with `resume`), read from the
     same base directories `_resolve_prompt` searches; None when the module has no such file on disk."""
@@ -34,7 +35,7 @@ def _prompt_bytes(
     if not ref:
         return None
     try:
-        file = next(prompt_files(ref, prompt_bases(mod, workflow_dir, cwd), template=template), None)
+        file = next(prompt_files(ref, prompt_bases(mod, dirs, cwd), template=template), None)
         return None if file is None else file.read_bytes()
     except OSError:
         return None
@@ -50,13 +51,15 @@ def module_fingerprint(
     mod: ModuleSpec,
     workflow_dir: Path,
     *,
+    base_dirs: Sequence[Path] = (),
     cwd: Path | None = None,
     prompt_ref: str | None = None,
     resume_prompt_ref: str | None = None,
 ) -> str:
     """Deterministic sha256 hex digest of a module's definition and its prompt files' content
     (the `resume_prompt` file too, for a module that names one)."""
-    raw_prompt = _prompt_bytes(mod, workflow_dir, cwd=cwd, prompt_ref=prompt_ref)
+    dirs = (workflow_dir, *base_dirs)
+    raw_prompt = _prompt_bytes(mod, dirs, cwd=cwd, prompt_ref=prompt_ref)
     payload: dict[str, Any] = {
         # fields left at their default are left out, so a module written before they existed keeps its digest
         "module": mod.model_dump(mode="json", exclude=_unset_fields(mod)),
@@ -64,7 +67,7 @@ def module_fingerprint(
         "prompt_sha256": hashlib.sha256(raw_prompt).hexdigest() if raw_prompt is not None else None,
     }
     if mod.resume_prompt:
-        raw_resume = _prompt_bytes(mod, workflow_dir, cwd=cwd, prompt_ref=resume_prompt_ref, resume=True)
+        raw_resume = _prompt_bytes(mod, dirs, cwd=cwd, prompt_ref=resume_prompt_ref, resume=True)
         payload["resume_prompt_sha256"] = hashlib.sha256(raw_resume).hexdigest() if raw_resume is not None else None
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
@@ -184,7 +187,14 @@ def diff_run_config(
             if ctx is None:
                 ctx = _task_context(task, fresh=False, outputs=reconstruct_state(events).outputs)
             resume_ref = render_template(resume_ref, ctx)
-        new_fp = module_fingerprint(mod, workflow_dir, cwd=cwd, prompt_ref=prompt_ref, resume_prompt_ref=resume_ref)
+        new_fp = module_fingerprint(
+            mod,
+            workflow_dir,
+            base_dirs=workflow.prompt_dirs(workflow_dir)[1:],
+            cwd=cwd,
+            prompt_ref=prompt_ref,
+            resume_prompt_ref=resume_ref,
+        )
         if new_fp != old_fp:
             changes.append(ConfigChange(item=f"node:{key}", old=old_fp, new=new_fp))
 

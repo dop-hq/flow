@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import inspect
 import logging
@@ -12,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 from pydantic import BaseModel, Field
 
@@ -41,6 +42,7 @@ from dopflow.engine.run_files import (
     _keep_source,
     _running_code_checkout,
     _task_as_read,
+    journaled_spec,
 )
 from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, met_agent_criteria
 from dopflow.engine.silence import DEFAULT_SILENT_STEP_AFTER_MIN, SilenceClock, SystemClock
@@ -179,8 +181,11 @@ class StepEngine(
         accept_changes: bool = False,
         silent_step_after_min: int | None = None,
         silence_clock: SilenceClock | None = None,
+        tasks_for: Callable[[WorkflowSpec], TaskProvider | None] | None = None,
     ) -> None:
         self.workflow = workflow
+        # the task provider of another workflow, for a run that continues on its journaled one
+        self._tasks_for = tasks_for
         # the files the workflow and policy were loaded from; each start of a run hashes and copies
         # the workflow and policy text the engine parsed
         self.workflow_path = workflow_path
@@ -301,8 +306,29 @@ class StepEngine(
         resume_prompt_ref: str | None = None,
     ) -> str:
         return module_fingerprint(
-            mod, self.workflow_dir, cwd=cwd, prompt_ref=prompt_ref, resume_prompt_ref=resume_prompt_ref
+            mod,
+            self.workflow_dir,
+            base_dirs=self.workflow.prompt_dirs(self.workflow_dir)[1:],
+            cwd=cwd,
+            prompt_ref=prompt_ref,
+            resume_prompt_ref=resume_prompt_ref,
         )
+
+    def _continuing(self, journal: EventJournal) -> Self:
+        """The engine that continues the run of `journal`: this one, or, for a run of a workflow with
+        `extends` whose files now merge differently, a copy that runs the workflow the run started
+        with. The copy shares this engine's locks and caches."""
+        spec = journaled_spec(journal.run_dir, journal.read_events()) if journal.events_path.is_file() else None
+        if spec is None or spec.source == self.workflow_source:
+            return self
+        engine = copy.copy(self)
+        engine.workflow = spec
+        engine.workflow_source = spec.source
+        engine.rules = spec.rules()
+        board = (spec.tasks, spec.intake, spec.units)
+        if self._tasks_for is not None and board != (self.workflow.tasks, self.workflow.intake, self.workflow.units):
+            engine.tasks = self._tasks_for(spec)
+        return engine
 
     def _resume_changes(
         self, events: list[JournalEvent], *, task: Task | None, lane: str, base: str
@@ -468,6 +494,13 @@ class StepEngine(
                 state_before = journal.reconstruct()
                 replay = journal.replay_log()
 
+        if resumed and journal is not None and (engine := self._continuing(journal)) is not self:
+            try:
+                return await engine._run(only_task=only_task, run_id=journal.run_id, unit=unit, own=lambda _: None)
+            finally:
+                if engine.tasks is not self.tasks:
+                    engine._commit_board(f"dopflow run {journal.run_id}", scope="unit" if unit is not None else "run")
+
         lane = f"lane-{only_task}"
         base = self.base_ref if unit is None else unit.wave_ws.branch or unit.wave_ws.base_name or self.base_ref
         # a resumed run keeps the base its first start resolved, whatever the base checkout is on now
@@ -565,7 +598,10 @@ class StepEngine(
         )
 
         workflow_file = (
-            _keep_source(journal.run_dir, "workflow", self.workflow_path, self.workflow_source)
+            _keep_source(
+                journal.run_dir, "workflow", self.workflow_path, self.workflow_source,
+                extends=self.workflow.extends_files,
+            )
             if self.workflow_path is not None and self.workflow_source is not None
             else None
         )

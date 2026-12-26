@@ -50,6 +50,7 @@ flowchart TB
 The core is the package `dopflow` without its adapters:
 
 - `schema.py` parses `workflow.yaml` and `policy.yaml` into Pydantic models and checks the graph; `validation.py` adds the checks that read prompt files.
+  `workflow_files.py` reads a workflow file before the models see it: the bases it `extends`, its environment variables and which file states each key ([workflow.md](workflow.md#extending-a-workflow)).
 - `scheduler.py` runs `dop run` without `--only` on a workflow without a pool: it asks the task provider for the units the intake admits and runs one `StepEngine` run per unit, each in its own lane ([scheduler.md](scheduler.md)).
 - `engine/` holds `StepEngine`, which walks one task through the entry flow and the land flow: steps, edges and loops, agent and exec nodes, declared outputs, task transitions, and resume from the journal.
   Its `wave` module runs a wave workflow as one wave run whose pools start one `StepEngine.run` per unit ([scheduler.md](scheduler.md#waves)).

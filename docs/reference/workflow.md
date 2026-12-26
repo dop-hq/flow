@@ -19,6 +19,7 @@ Commands to see a workflow:
 A key the format does not declare fails validation, and the error names it with its path, such as `flows.build.0.on_finding`.
 
 - `name`: the workflow's name (required).
+- `extends`: a base workflow this file is merged over ([Extending a workflow](#extending-a-workflow)).
 - `description`: what the workflow does, for the people who read it ([Descriptions](#descriptions)).
 - `entry`: the flow a run starts with (default `build`).
 - `modules`: reusable node definitions, by name.
@@ -39,6 +40,64 @@ A key the format does not declare fails validation, and the error names it with 
 - `rounds`: whether edge round counts carry across runs of the same task.
   `rounds.across_runs`: `keep` (default) or `reset`; `dop validate` rejects any other value.
   `keep` starts each edge's round count at the count the task's latest earlier run reached, so `max` holds across runs; `reset` starts every new run from 1.
+
+## Extending a workflow
+
+A workflow file with `extends` states only what differs from a base workflow, so several repositories share one development workflow:
+
+```yaml
+extends: $DOP_HOME/home/dev.dopflow.yaml
+tasks:
+  options:
+    board: .              # relative to this file
+intake:
+  labels: ["repo:burst"]  # a list replaces the base's
+modules:
+  gate:
+    cmd: sh $DOP_HOME/home/scripts/gate.sh burst  # the gate keeps the base's other keys
+```
+
+`extends` names one file, relative to the file that states it or absolute.
+A base may extend another base, and the nearer file wins; a chain that reaches a file twice is a cycle and an error.
+
+```mermaid
+flowchart LR
+    RUN["file being run<br/>home/burst/dopflow.yaml"] -->|extends| BASE["base<br/>home/dev.dopflow.yaml"]
+    BASE -->|extends| ROOT["base of the base"]
+    ROOT --> MERGED["merged workflow<br/>validated, run, journaled"]
+    BASE --> MERGED
+    RUN --> MERGED
+```
+
+The merge follows two rules:
+
+- Mappings merge key by key, at every depth.
+- Every other value, lists included, replaces the base's; so a file that changes one step of a flow states the whole list.
+
+The merged workflow passes the same validation as a single file, so a file in the chain need not be a valid workflow alone.
+An error of `dop validate` or of a run's setup names the files that state the key it is about: one file for a value, every file that adds to a mapping.
+`dop validate` also reports a base that does not exist, a cycle and an unset variable, each naming the file that states it.
+
+Paths in the merged workflow resolve so:
+
+- A relative `tasks.options.board` is relative to the file that states it.
+- A relative prompt path is looked up next to the file being run first, then next to each base in turn ([Prompts](#prompts)).
+  A prompt file next to the run file therefore replaces the base's file of the same name.
+- A command in `cmd` runs in the lane, not next to the file that states it, so a base calls its own scripts by a path such as `$DOP_HOME/home/scripts/gate.sh`.
+
+A run journals the merged workflow, and a resume of the run runs that copy, so changes to any of the files apply to new runs only ([runs.md](runs.md#resuming-a-workflow-with-extends)).
+
+### Environment variables
+
+Three places expand `$NAME` and `${NAME}` from the environment of the `dop` process, with or without `extends`:
+
+- `extends`;
+- `tasks.options.board`;
+- a `prompt` or `resume_prompt` value that is a path: one without whitespace outside its `{{...}}` placeholders.
+
+An unset variable is an error that names the file and the key, and so is another shell form such as `${NAME:-default}`.
+A variable anywhere else stays as written: prompt text keeps its `$`, and the shell expands the variables of a `cmd`.
+Expansion happens once, as the file is read, so no `$` in a task, label or output value is ever expanded.
 
 ## Modules
 
@@ -561,11 +620,14 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 A `prompt` or `resume_prompt` value that names an existing file is read from that file.
 Any other value is the prompt text itself, of any length.
 A relative path starts at the workflow directory, and with `prompt_source: lane` at the lane worktree first.
-A lane that a node removed or left unreadable is skipped, so the path starts at the workflow directory alone.
+The workflow directory is that of the file being run.
+With `extends`, a path that names no file there is looked up in the directory of each base in turn, whichever file states the prompt ([Extending a workflow](#extending-a-workflow)).
+A lane that a node removed or left unreadable is skipped, so the path starts at the workflow directory.
+A path may name environment variables ([Environment variables](#environment-variables)).
 A value without a placeholder is the author's, so it names a file anywhere, also by an absolute path or one with `..`.
 A value with a placeholder may hold task text, so it names only a file that lies, with `..` and links resolved, in one of these places:
 
-- the workflow directory, or the lane worktree with `prompt_source: lane`;
+- the workflow directory, the directory of a base, or the lane worktree with `prompt_source: lane`;
 - the folder that the literal text before the first placeholder names, such as `../shared` in `../shared/split-{{unit.id}}.md`.
 
 Every other rendered value is the prompt text, also one that names a path dopflow cannot examine, such as one below a directory without access.
@@ -824,6 +886,7 @@ modules:
 
 `dop validate` loads the workflow and checks, among others:
 
+- every base that `extends` names exists, the chain has no cycle, and every variable of an expanded place is set ([Extending a workflow](#extending-a-workflow));
 - the entry flow and the `scheduler.land` flow exist, and the land flow is not the entry flow;
 - every key is one the format declares;
 - every flow has at least one step, step ids are unique per flow (a step without `id` takes its module's name, else its flow's), and every `use`, `run`, `goto`, `call` and `then` names something that exists;

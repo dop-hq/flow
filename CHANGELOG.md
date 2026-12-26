@@ -13,8 +13,15 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: add the action to an existing manifest.
 - `WorkspaceProvider` gains the optional methods `lane_diff(lane, base_commit, base_name)` and `commit_diff(commit)`, and `dopflow.plugin` exports `LaneDiff` and `FileChange`.
   `CONTRACT_VERSION` is `4.7` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.6` keep loading.
+- A workflow file may name a base with `extends` and state only what differs: mappings merge key by key, every other value replaces the base's.
+  A run journals the merged workflow (`workflow_file.extends` names the bases) and resumes on it.
+  Migration: none; a workflow without `extends` loads as before, apart from the variable expansion below.
 
 ### Breaking
+
+- `tasks.options.board` and prompt paths expand `$NAME` and `${NAME}` from the environment, and an unset variable is an error.
+  A prompt value with whitespace outside its placeholders is text and is not expanded.
+  Migration: rename a board or prompt file whose path holds a literal `$` followed by a letter, `_` or `{`.
 
 - `dop reset` reads the workflow's task board to resolve the id, so it needs the workflow file.
   Migration: run it where `workflow.yaml` is, or pass `--workflow`.

@@ -186,6 +186,9 @@ class SourceFile(BaseModel):
     path: str
     sha256: str
     copy_path: str
+    extends: list[str] | None = None
+    """The base files of a workflow with `extends`, nearest first; the copy then holds the merged
+    workflow, which a resume of the run runs."""
 
 
 class RunBase(BaseModel):

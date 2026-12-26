@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, cast, get_args
 
@@ -39,6 +39,14 @@ from dopflow.rules import (
     UnitConfig,
 )
 from dopflow.unit_plan import PLAN_KEY
+from dopflow.workflow_files import (
+    WorkflowDocument,
+    WorkflowFileError,
+    WorkflowLayer,
+    explain,
+    read_document,
+    stated_in,
+)
 
 ModuleType = Literal["exec", "agent"]
 SessionMode = Literal["fresh", "resume"]
@@ -878,13 +886,32 @@ class WorkflowSpec(BaseModel):
     flows: dict[str, list[StepSpec]]
     flow_descriptions: dict[str, DescriptionText] = Field(default_factory=dict)
     """The `description:` of each flow written as a mapping (`flows.<name>: {description, steps}`), by flow."""
-    # the bytes `load_workflow` parsed this spec from; None for a spec built in code
+    # the text a run journals for this spec; None for a spec built in code
     _source: bytes | None = PrivateAttr(default=None)
+    # the files this spec extends, nearest first, and every file it was merged from with its keys
+    _extends: tuple[Path, ...] = PrivateAttr(default=())
+    _layers: tuple[WorkflowLayer, ...] = PrivateAttr(default=())
 
     @property
     def source(self) -> bytes | None:
-        """The workflow text this spec was parsed from, as read; None for a spec built in code."""
+        """The workflow text a run journals: the file as read, or, with `extends` or an expanded
+        variable, the merged and expanded workflow; None for a spec built in code."""
         return self._source
+
+    @property
+    def extends_files(self) -> tuple[Path, ...]:
+        """The base files the workflow extends, nearest first."""
+        return self._extends
+
+    def prompt_dirs(self, workflow_dir: Path) -> tuple[Path, ...]:
+        """The directories a relative prompt path is looked up in, in order: `workflow_dir`, that
+        of the file being run, then those of its bases."""
+        return tuple(dict.fromkeys((workflow_dir, *(base.parent for base in self._extends))))
+
+    def name_files(self, loc: Sequence[str], message: str) -> str:
+        """`message` about the key at `loc` with the files that state it, for a workflow with
+        `extends`; else `message` alone."""
+        return message + stated_in(self._layers, loc, message) if self._layers else message
 
     @model_validator(mode="before")
     @classmethod
@@ -2267,13 +2294,38 @@ class PolicySpec(BaseModel):
 
 
 def load_workflow(path: Path) -> WorkflowSpec:
-    """Parse `path`; the spec keeps the bytes it was parsed from (`WorkflowSpec.source`)."""
-    raw = path.read_bytes()
-    data = yaml.safe_load(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise TypeError(f"{path}: expected a YAML mapping")
-    spec = WorkflowSpec.model_validate(data)
-    spec._source = raw
+    """Read `path`, merged with the bases its `extends` names (`workflow_files.read_document`);
+    the spec keeps the text a run journals (`WorkflowSpec.source`)."""
+    return workflow_of(read_document(path))
+
+
+def workflow_of(document: WorkflowDocument, *, context: dict[str, Any] | None = None) -> WorkflowSpec:
+    """The validated spec of a read workflow.
+
+    Raises:
+        ValidationError: a workflow without `extends` is invalid.
+        WorkflowFileError: a merged workflow is invalid; the message names the files.
+    """
+    try:
+        spec = WorkflowSpec.model_validate(document.data, context=context)
+    except ValidationError as exc:
+        if not document.layers:
+            raise
+        raise WorkflowFileError(explain(exc, document.layers)) from exc
+    spec._source = document.source
+    spec._extends = document.bases
+    spec._layers = document.layers
+    return spec
+
+
+def journaled_workflow_spec(
+    source: bytes, extends: Sequence[str], *, context: dict[str, Any] | None = None
+) -> WorkflowSpec:
+    """The spec of the workflow a run journaled: `source` is merged and expanded already, so it is
+    read as it is, and `extends` names the bases whose directories its prompts are looked up in."""
+    spec = WorkflowSpec.model_validate(yaml.safe_load(source.decode("utf-8")), context=context)
+    spec._source = source
+    spec._extends = tuple(Path(base) for base in extends)
     return spec
 
 

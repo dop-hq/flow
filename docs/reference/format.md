@@ -13,8 +13,9 @@ Schema: `https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json`
 
 Root schema of workflow.yaml.
 
+- `extends` (string): The workflow file this one is merged over, relative to this file; mappings merge key by key and every other value replaces the base's. Environment variables are expanded.
 - `version` (integer)
-- `name` (string, required)
+- `name` (string, required without `extends`)
 - `description` (string | null)
 - `entry` (string)
 - `tasks` (TaskConfig)
@@ -25,8 +26,8 @@ Root schema of workflow.yaml.
 - `journal` (JournalConfig)
 - `resume` (ResumeConfig)
 - `rounds` (RoundsConfig)
-- `modules` (map[ModuleSpec], required)
-- `flows` (map[list[StepSpec] | object], required)
+- `modules` (map[ModuleSpec], required without `extends`)
+- `flows` (map[list[StepSpec] | object], required without `extends`)
 - `flow_descriptions` (map[string])
 
 ### AttemptComment

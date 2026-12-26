@@ -93,6 +93,8 @@ Every `run_started` (the first start and each resume) carries:
 
 - the task as the task provider returned it at that moment (`task`: id, title, description, criteria, definition of done, notes, and `meta`, everything the provider adds about the task, such as the backlog-md provider's `references`; a null task field such as `notes` is left out, while `meta` keeps its null values);
 - the workflow and the policy the engine parsed (`workflow_file`, `policy_file`: path, sha256 and `copy_path`), with a copy kept as `artifacts/workflow-<sha12>.yaml` and `artifacts/policy-<sha12>.yaml`, so an edit between resumes keeps both versions; both hash and copy the text the scheduler parsed when it started, not the file as it reads at run start; `policy_file` is absent without a policy;
+  for a workflow with `extends`, the copy holds the merged and expanded workflow, the sha256 is that of the copy, `path` names the file being run and `workflow_file.extends` lists the base files, nearest first ([workflow.md](workflow.md#extending-a-workflow));
+  a workflow that names environment variables in an expanded place is copied with their values too;
 - the `dopflow_version`, and the commit of the git checkout the running dopflow code was imported from (`dopflow_commit`) with whether that checkout had uncommitted or untracked changes (`dopflow_dirty`), both absent for a dopflow that git does not track;
 - the `--prefer`, `--route` and `--allow-harness` the run was started with (`route_override`: `prefer`, `routes`, a mapping of route key to its `accounts` and `prefer`, and `allow_harnesses`, a list of harness names), absent without them ([policy.md](policy.md#overriding-routes-for-one-run));
 - the commit the lane was cut from (`base_commit`, as the workspace provider resolved it, never a ref name), absent when it resolves none, as with the local-dir workspace;
@@ -121,6 +123,7 @@ A `board_transition` carries `ok` and `error`, `applied` (the parts a failed wri
 `dop report`, `dop audit` and the `Dopflow:` trailer work per unit run as per any run; a wave step's commit names the wave id where a unit's names its task ([dop audit](#dop-audit)).
 
 When the workflow file at run start differs from the workflow the engine parsed, the run journals a `workflow_changed` event right after `run_started` (`path`, `parsed_sha256`, `file_sha256`, absent when the file is gone) and goes on with the parsed workflow.
+For a workflow with `extends` or variables, both hashes are of the merged and expanded workflow; `file_sha256` is that of the file's own bytes when the file no longer reads, such as after a base was deleted.
 When the policy file at run start differs from the policy the scheduler parsed, the run journals a `policy_changed` event with the same fields and goes on with the parsed policy: a scheduler reads its policy once, when it starts.
 `dop run` prints either as a warning, and `dop status` and `dop report` show it with the hint to restart the scheduler to run the file as it is now.
 
@@ -272,7 +275,7 @@ A run with the setting on whose git config lacks `user.name` or `user.email` sto
 
 A resume compares the configuration at this start with the interrupted run's first `run_started` and its journaled `node_started` events:
 
-- `workflow`: the parsed workflow file's sha256;
+- `workflow`: the parsed workflow file's sha256 (a workflow with `extends` keeps the one it started with, [below](#resuming-a-workflow-with-extends));
 - `policy`: the parsed policy file's sha256;
 - `dopflow_version` and `dopflow_commit`: the running dopflow version and checkout commit;
 - `node:<key>`: each journaled node's `fingerprint` compared against the current module definition and prompt file, and any journaled node key the current workflow no longer has.
@@ -284,6 +287,17 @@ With `warn` (the default), the resume journals one `resume_config_changed` event
 With `stop`, the resume stops before its first node without writing to the journal, names every unaccepted change and names the `--accept-changes` command that accepts them.
 Running `dop resume --accept-changes` or `dop run --only <task> --accept-changes` journals `resume_config_changed` and `resume_changes_accepted` (`run_id`, `changes`, and `actor` when `journal.actor` is on) and goes on.
 A later resume under the same already-accepted changes goes on without asking again; any further change stops again.
+
+### Resuming a workflow with `extends`
+
+A run of a workflow with `extends` resumes on the merged workflow it started with, read from the copy under `artifacts/`, also under `dop run` and in each unit run of a wave.
+Changes to the file being run or to a base apply to new runs: the resume journals `workflow_changed` and makes no `workflow` change that `resume.on_change` acts on.
+Prompt files are not part of the copy: they are read from their directories as they are now, and a changed one is a `node:<key>` change.
+`dop resume` needs no base: when the workflow file no longer loads, it continues with the merged workflow of the latest unfinished run of that file and says so.
+`dop run` picks new tasks too, so it needs the files to load.
+A copy that is missing, changed or no longer valid stops the resume; `dop close` closes such a run.
+To apply a corrected file to an unfinished run, close the run and start a new one.
+`dop plan` previews the merged workflow of the run it would resume, and `dop wave add` and `dop wave refresh` use that of the running wave.
 
 ## dop stop
 

@@ -6,7 +6,7 @@ one mixin calls on another; at run time it is an empty class."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 if TYPE_CHECKING:
     import asyncio
@@ -94,6 +94,7 @@ class EngineHost:
         ) -> AbstractAsyncContextManager[None]: ...
         def default_harness(self) -> str: ...
         def actor(self) -> Actor | None: ...
+        def _continuing(self, journal: EventJournal) -> Self: ...
         def _commit_board(self, reason: str, *, scope: CommitScope = "run") -> None: ...
         def _module_fingerprint(
             self,

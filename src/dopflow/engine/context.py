@@ -43,12 +43,13 @@ def _rulings(notes: Any) -> list[str]:
     return [p for p in paragraphs if _RULING_START.match(p)]
 
 
-def prompt_bases(mod: ModuleSpec, workflow_dir: Path, cwd: Path | None) -> tuple[Path, ...]:
-    """The directories a relative prompt path of `mod` is read from, in order: the workflow directory,
-    after the lane at `cwd` for `prompt_source: lane` while that lane is readable."""
+def prompt_bases(mod: ModuleSpec, dirs: Sequence[Path], cwd: Path | None) -> tuple[Path, ...]:
+    """The directories a relative prompt path of `mod` is read from, in order: `dirs`, the workflow's
+    prompt directories (`WorkflowSpec.prompt_dirs`), after the lane at `cwd` for `prompt_source: lane`
+    while that lane is readable."""
     if mod.prompt_source == "lane" and cwd is not None and _lane_readable(cwd):
-        return (cwd, workflow_dir)
-    return (workflow_dir,)
+        return (cwd, *dirs)
+    return tuple(dirs)
 
 
 class _DeprecatedAlias(dict[str, Any]):
@@ -593,7 +594,7 @@ class ContextMixin(EngineHost):
                 continue
             rendered_ref = render_template(ref, ctx)
             texts += [ref, rendered_ref]
-            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, prompt_bases(mod, self.workflow_dir, cwd), template=ref)]
+            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, prompt_bases(mod, self.workflow.prompt_dirs(self.workflow_dir), cwd), template=ref)]
         return texts
 
     def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:
@@ -615,5 +616,5 @@ class ContextMixin(EngineHost):
         ref = mod.resume_prompt if resume else mod.prompt
         assert ref is not None
         rendered_ref = render_template(ref, ctx)
-        file = next(prompt_files(rendered_ref, prompt_bases(mod, self.workflow_dir, cwd), template=ref), None)
+        file = next(prompt_files(rendered_ref, prompt_bases(mod, self.workflow.prompt_dirs(self.workflow_dir), cwd), template=ref), None)
         return rendered_ref if file is None else render_template(file.read_text(encoding="utf-8"), ctx)

@@ -6,7 +6,7 @@ or template reads exists, and a condition reads only outputs an earlier step can
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -36,6 +36,7 @@ from dopflow.schema import (
     expression_names,
     reads_output,
 )
+from dopflow.workflow_files import place_of
 
 _MUSTACHE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
 
@@ -111,6 +112,27 @@ class ValidationReport:
         self.issues.append(Issue("warning", message, flow, step, module))
 
 
+def _name_files(wf: WorkflowSpec, report: ValidationReport, *, placed_only: bool = False) -> ValidationReport:
+    """For a workflow with `extends`, `report` with the files that state the key each error is about;
+    with `placed_only`, only an error at a module or flow of the workflow names them."""
+    if not wf.extends_files:
+        return report
+    named = ValidationReport()
+    for issue in report.issues:
+        if issue.module:
+            loc: tuple[str, ...] = ("modules", issue.module)
+        elif issue.flow:
+            loc = ("flows", issue.flow)
+        else:
+            loc = place_of(issue.message)
+        message = issue.message
+        if issue.severity == "error" and (loc or not placed_only):
+            message = wf.name_files(loc, message)
+        add = named.error if issue.severity == "error" else named.warning
+        add(message, flow=issue.flow, step=issue.step, module=issue.module)
+    return named
+
+
 def arm_flows(policy: PolicySpec) -> set[str]:
     """The flows the arms of `policy`'s enabled experiments name."""
     return {arm.flow for exp in policy.experiments.values() if exp.enabled for arm in exp.arms.values() if arm.flow}
@@ -133,26 +155,28 @@ RESUME_KEY = ":resume"
 
 def all_prompt_texts(wf: WorkflowSpec, workflow_dir: Path) -> dict[str, str | None]:
     """The prompt text of every module by name, and of each `resume_prompt` under `<name>:resume`."""
-    texts = {name: prompt_text(mod, workflow_dir) for name, mod in wf.modules.items()}
+    dirs = wf.prompt_dirs(workflow_dir)
+    texts = {name: prompt_text(mod, dirs) for name, mod in wf.modules.items()}
     for name, mod in wf.modules.items():
         if mod.resume_prompt:
-            texts[f"{name}{RESUME_KEY}"] = resume_prompt_text(mod, workflow_dir)
+            texts[f"{name}{RESUME_KEY}"] = resume_prompt_text(mod, dirs)
     return texts
 
 
-def resume_prompt_text(mod: ModuleSpec, workflow_dir: Path) -> str | None:
+def resume_prompt_text(mod: ModuleSpec, prompt_dirs: Sequence[Path]) -> str | None:
     """`prompt_text` of `mod`'s `resume_prompt`; None for a module without one."""
     if not mod.resume_prompt:
         return None
-    return prompt_text(mod.model_copy(update={"prompt": mod.resume_prompt}), workflow_dir)
+    return prompt_text(mod.model_copy(update={"prompt": mod.resume_prompt}), prompt_dirs)
 
 
-def prompt_text(mod: ModuleSpec, workflow_dir: Path) -> str | None:
+def prompt_text(mod: ModuleSpec, prompt_dirs: Sequence[Path]) -> str | None:
     """The prompt text the engine renders for `mod`: the file its `prompt` names, relative to the
-    workflow directory, else the `prompt` value itself. None for a module without a prompt."""
+    first of `prompt_dirs` (`WorkflowSpec.prompt_dirs`) that holds it, else the `prompt` value
+    itself. None for a module without a prompt."""
     if not mod.prompt:
         return None
-    file = next(prompt_files(mod.prompt, (workflow_dir,), template=mod.prompt), None)
+    file = next(prompt_files(mod.prompt, prompt_dirs, template=mod.prompt), None)
     return mod.prompt if file is None else file.read_text(encoding="utf-8")
 
 
@@ -373,7 +397,9 @@ def validate_workflow(
                 continue
             missing = (
                 f"; its prompt file '{target_mod.prompt}' does not exist next to the workflow"
-                if not any(prompt_files(target_mod.prompt or "", (workflow_dir,), template=target_mod.prompt or ""))
+                if not any(
+                    prompt_files(target_mod.prompt or "", wf.prompt_dirs(workflow_dir), template=target_mod.prompt or "")
+                )
                 else ""
             )
             hint = f"{{{{{key}}}}} or {{{{history.{key}}}}}"
@@ -407,7 +433,7 @@ def validate_workflow(
             )
     _check_descriptions(wf, report)
     _check_switch_defaults(wf, report)
-    return report
+    return _name_files(wf, report)
 
 
 def _check_switch_defaults(wf: WorkflowSpec, report: ValidationReport) -> None:
@@ -676,4 +702,4 @@ def validate_policy(wf: WorkflowSpec, policy: PolicySpec) -> ValidationReport:
                 f"{account.harness} adds it only to the kinds the policy does not route; "
                 f"list it in a route to place it there"
             )
-    return report
+    return _name_files(wf, report, placed_only=True)

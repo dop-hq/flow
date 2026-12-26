@@ -104,8 +104,9 @@ def _model_section(title: str, node: dict[str, Any], out: list[str]) -> None:
     if node.get("description"):
         out.append(_first_line(node["description"]) + "\n")
     required = set(node.get("required", []))
+    conditional = set(node.get("else", {}).get("required", []))  # required of a file without `extends`
     for key, prop in node.get("properties", {}).items():
-        req = ", required" if key in required else ""
+        req = ", required" if key in required else ", required without `extends`" if key in conditional else ""
         desc = _first_line(prop.get("description"))
         out.append(f"- `{key}` ({_type_of(prop)}{req})" + (f": {desc}" if desc else ""))
     out.append("")

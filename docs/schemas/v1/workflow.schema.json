@@ -1081,6 +1081,10 @@
   "additionalProperties": false,
   "description": "Root schema of workflow.yaml.",
   "properties": {
+    "extends": {
+      "type": "string",
+      "description": "The workflow file this one is merged over, relative to this file; mappings merge key by key and every other value replaces the base's. Environment variables are expanded."
+    },
     "version": {
       "default": 1,
       "title": "Version",
@@ -1178,11 +1182,18 @@
       "type": "object"
     }
   },
-  "required": [
-    "name",
-    "modules",
-    "flows"
-  ],
   "title": "WorkflowSpec",
-  "type": "object"
+  "type": "object",
+  "if": {
+    "required": [
+      "extends"
+    ]
+  },
+  "else": {
+    "required": [
+      "name",
+      "modules",
+      "flows"
+    ]
+  }
 }

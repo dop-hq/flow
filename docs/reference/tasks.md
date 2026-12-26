@@ -19,7 +19,7 @@ It writes the whole document anew, so comments, blank lines and the file's own q
 A symlinked `tasks.yaml` stays a link, and the write goes to its target, which keeps its permissions.
 Each write reads, changes and replaces the file under a `flock` on the file's directory, through a temporary file of its own, so `dop` processes writing at once lose no change.
 The lock holds between `dopflow` processes only: an editor that saves during a run can still overwrite a write, or be overwritten.
-`backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file.
+`backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file that states it, and the value may name environment variables ([workflow.md](workflow.md#extending-a-workflow)).
 Its task files and IDs carry the board's `task_prefix` (default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
 The prefix comes from `backlog.config.yml` in the Backlog.md root, else from `config.yml` in the board folder; a config that cannot be read is an error.
 

@@ -35,6 +35,10 @@ yet released for work; `blocked` means waiting on something.
 **Workflow**:
 The checked-in definition of what runs: modules plus named flows, one of them the entry.
 
+**Base workflow**:
+A workflow file another one names with `extends` and is merged over. Unrelated to the git base a
+lane is cut from.
+
 **Flow**:
 An ordered list of steps.
 

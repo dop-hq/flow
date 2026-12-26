@@ -34,7 +34,7 @@ from dopflow.engine.nodes import ExecResult, ExecRunner, default_exec_runner
 from dopflow.engine.plan import PlannedStep, PlanReport, ResumePlanItem, build_plan
 from dopflow.engine.resume_config import module_fingerprint
 from dopflow.engine.routing import HarnessSwitchMode, SleepFn
-from dopflow.engine.run_files import code_checkout
+from dopflow.engine.run_files import code_checkout, journaled_spec, unfinished_merged_workflow
 from dopflow.engine.wave import (
     EmptyWave,
     NoWaveToResume,
@@ -78,10 +78,12 @@ __all__ = [
     "failed_waves",
     "interrupted_wave_message",
     "interrupted_waves",
+    "journaled_spec",
     "module_fingerprint",
     "parse_requires",
     "path_matches",
     "render_template",
     "truncate_tail",
+    "unfinished_merged_workflow",
     "wave_lane",
 ]
