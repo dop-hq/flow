@@ -250,3 +250,30 @@ def test_every_arm_reports_findings_fixed_and_rejected(tmp_path: Path) -> None:
     assert arm["findings"] == {"fixed": 0, "rejected": 0}
     reports = build_reports(journals(*two_dirs(tmp_path)))
     assert reports["runs"]
+
+
+def test_estimated_cost_is_summed_per_arm_and_averaged_per_task(tmp_path: Path) -> None:
+    from dopflow.compare import compare
+
+    runs = tmp_path / "runs"
+    wave = "20260101T000000Z-aaaa"
+    j = EventJournal(runs / wave)
+    j.append(RunStartedEvent(run_id=wave, workflow="wf", entry="wave", wave_units=["T-1", "T-2"]))
+    # T-1 runs twice, so its estimate is a sum over runs; T-2 once
+    for n, (task, estimate) in enumerate([("T-1", 1.0), ("T-1", 2.0), ("T-2", 6.0)]):
+        run_id = f"20260101T000000Z-000{n}"
+        j.append(UnitRunStartedEvent(node_id="wave/lanes", unit=task, run_id=run_id, lane=f"lane-{task}"))
+        u = EventJournal(runs / run_id)
+        u.append(RunStartedEvent(run_id=run_id, workflow="wf", entry="build", only_task=task, wave_run=wave))
+        u.append(NodeStartedEvent(node_id="build/implement", flow="build", step_id="implement", node_type="agent",
+                                  task_id=task, harness="claude", account="seat-a", experiment="seats", arm="solo"))
+        u.append(SessionBoundEvent(node_id="build/implement", task_id=task, session_id=run_id))
+        u.append(NodeCompletedEvent(node_id="build/implement", task_id=task, cost_usd_estimated=estimate))
+        u.append(RunCompletedEvent(run_id=run_id, ok=True))
+    j.append(RunCompletedEvent(run_id=wave, ok=True))
+
+    arm = compare(journals(runs))["experiments"]["seats"]["arms"]["solo"]
+    assert arm["cost_usd"] == {"measured": None, "estimated": 9.0, "unknown": 0}
+    point = wave_trends(journals(runs))["series"][0]["points"][0]
+    assert point["cost_per_task_estimated"] == 4.5
+    assert point["cost_per_task"] is None

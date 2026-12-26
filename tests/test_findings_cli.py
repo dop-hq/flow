@@ -823,3 +823,41 @@ def test_render_table_prints_every_external_cell_verbatim(
     for name in ("file", "body", "sev", "node", "source", "verdict", "linked"):
         assert text(name) in out, name
     assert "[filter=all]" in out
+
+
+def test_finding_in_loop_end_stays_despite_a_later_fixed_verdict(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(
+        _clean_end("2026-12-24T10:02:00Z").model_copy(update={"open_findings": [_NIT]})
+    )
+    journal.append(_verdict("2026-12-24T10:03:00Z", "fixed"))
+
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is False
+
+
+def test_fixed_verdict_of_one_task_leaves_the_same_finding_id_of_another_open(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    out = tmp_path / "findings.jsonl"
+
+    def review(task: str, body: str) -> NodeCompletedEvent:
+        finding = {**_NIT, "body": body}
+        return NodeCompletedEvent(node_id="unit/review", task_id=task, outputs={"review.findings": [finding]})
+
+    _write_events(
+        runs,
+        "20261224-1000-a001",
+        [
+            RunStartedEvent(run_id="20261224-1000-a001", workflow="wf", entry="unit"),
+            review("TASK-1", "Nit of task one"),
+            review("TASK-2", "Nit of task two"),
+            NodeCompletedEvent(
+                node_id="unit/implement",
+                task_id="TASK-1",
+                outputs={"implement.verdicts": [{"id": "F1", "verdict": "fixed"}]},
+            ),
+        ],
+    )
+
+    collect_into_file(runs, out)
+    assert [(r.body, r.verdict, r.resolved) for r in load_findings(out)] == [("Nit of task two", None, False)]
