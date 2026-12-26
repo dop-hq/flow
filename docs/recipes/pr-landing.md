@@ -86,7 +86,9 @@ flows:
 - The `pr-land` arm runs the pull request's code (the gate, and in dopflow's own workflow the forge steps after the merge) with the operator's credentials, so it trusts the author.
   The recipe and dopflow's own `dopflow.yaml` trust only the login in `$DOP_TRUSTED_AUTHOR` (unset, no pull request lands).
 - Any of those pre-check failures exits `75` (`park_on_exit: 75`), parking the unit cleanly instead of invoking conflict resolution.
+- A failed `pr view` or `git fetch`, such as when GitHub cannot be reached, parks the unit the same way and starts no agent.
 - When the checks pass, `fetch-pr` fetches `pull/<nr>/head`, parks the unit when the fetched commit is not the head the check saw, merges it onto the unit lane and pins `pr.head_sha` in the journal (P6).
+  A merge conflict fails the step and names the conflicting files, which the `resolve` flow's agent reads from `{{failure.error}}`.
 - With `--squash`, `fetch-pr` stages the pull request's change uncommitted instead of merging it, so the workflow's own commit step makes one commit with its trailer (`dop audit` attributes it), and a conflict with the base parks the unit: the pull request needs a rebase.
 - `gate` runs the deterministic test and lint checks before any review agent starts.
 - `pr-review` runs with a stronger review route (`llm(review:reasoning)`), checks features, bugs, slop, documentation and security, and can deliver `task.park` when a pull request is off-target or needs a human decision.

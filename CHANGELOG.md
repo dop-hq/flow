@@ -35,6 +35,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- The agents of the example workflows and of the `dop init` starter read the failed step and its output (`{{failure.node}}`, `{{failure.error}}`).
+  In the pull request recipe a failed `pr view` or `git fetch` parks the unit instead of starting an agent, and a merge conflict names its files.
+  Migration: a project made with `dop init` adds the "Failure to fix" section of the starter's `prompts/implement.md` to its own prompt.
+
 - `dop run --detach` and `dop resume --detach` start a wave workflow with `units.by: parent` or `label`, as they do without `--detach`.
   A workflow without a pool is still refused for those, and the message names scheduler mode.
   Migration: none for workflows and journals.

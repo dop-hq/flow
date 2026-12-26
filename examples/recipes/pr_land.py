@@ -8,10 +8,10 @@ Four subcommands work together without adding any forge or pull-request concept 
   ones to include in a checkbox list, and marks/creates `ready` board tasks with label `pr:<nr>`.
 - `classify`: reads `{{task.labels}}` (JSON list or comma-separated) and emits
   `{"classify.mode": "land-pr" | "build", "pr.number": "<nr>" | ""}` for a `type: switch` step.
-- `fetch`: checks that PR `#<nr>` is open, not a draft and targets `--base` (exiting 75 on mismatch
-  for `park_on_exit: 75`), fetches `pull/<nr>/head`, checks that the fetched commit is the head the
-  check saw, and merges it onto the unit lane (`--squash`: stages it uncommitted instead, and a
-  conflict exits 75), emitting `pr.number`, `pr.head_sha`, `pr.base_ref`, `pr.url` and `pr.title`.
+- `fetch`: checks that PR `#<nr>` is open, not a draft and targets `--base` (exiting 75 on mismatch,
+  and when the forge CLI or `git fetch` fails, for `park_on_exit: 75`), fetches `pull/<nr>/head`,
+  checks that the fetched commit is the head the check saw, and merges it onto the unit lane
+  (`--squash`: stages it uncommitted instead, and a conflict exits 75), emitting `pr.number`, `pr.head_sha`, `pr.base_ref`, `pr.url` and `pr.title`.
 - `close`: checks that the remote PR still stands at the pinned `--head-sha` (exiting 75 if new
   commits were pushed while the wave ran) and closes it with a comment naming the wave and commit.
   `close --wave <id> --runs-dir <dir>` closes every pull request the wave's landed unit runs fetched,
@@ -448,20 +448,21 @@ def fetch_pr(
 ) -> tuple[int, dict[str, str] | None, str]:
     """Validate and merge PR `#pr_number` onto the current lane.
 
-    Returns `(exit_code, outputs_or_none, message)`. Pre-check failures (draft, closed, base branch
-    mismatch, a fork, an author outside `trusted_authors` when they are given, a head that moved
-    between the check and the fetch) return exit code 75
-    (`park_on_exit`). Without `squash` a merge conflict returns git's non-zero code so the
-    workflow's `on_fail: {call: resolve}` edge handles it. With `squash` the pull request's change
-    is staged uncommitted, for the workflow's own commit step, and a conflict resets the lane and
-    returns 75: the pull request needs a rebase onto the base.
+    Returns `(exit_code, outputs_or_none, message)`. A failed `pr view` or `git fetch` and the
+    pre-check failures (draft, closed, base branch mismatch, a fork, an author outside
+    `trusted_authors` when they are given, a head that moved between the check and the fetch) return
+    exit code 75 (`park_on_exit`): no change to the code repairs them. Without `squash` a merge
+    conflict returns git's non-zero code and names the conflicting files, so the workflow's
+    `on_fail: {call: resolve}` edge handles it. With `squash` the pull request's change is staged
+    uncommitted, for the workflow's own commit step, and a conflict resets the lane and returns 75:
+    the pull request needs a rebase onto the base.
     """
     fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,title,url,body,author,isCrossRepository"
     view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
     view_proc = runner(view_argv, cwd)
     if view_proc.returncode != 0:
         detail = (view_proc.stderr or view_proc.stdout).strip()
-        return view_proc.returncode, None, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
+        return PARK_EXIT, None, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
     pr = _parse_pr(json.loads(view_proc.stdout))
     if pr.state != "OPEN":
         return PARK_EXIT, None, f"PR #{pr.number} is {pr.state}, not OPEN"
@@ -478,7 +479,7 @@ def fetch_pr(
     fetch_proc = runner(["git", "fetch", remote, f"pull/{pr.number}/head"], cwd)
     if fetch_proc.returncode != 0:
         detail = (fetch_proc.stderr or fetch_proc.stdout).strip()
-        return fetch_proc.returncode, None, f"git fetch PR #{pr.number} failed: {detail}"
+        return PARK_EXIT, None, f"git fetch PR #{pr.number} failed: {detail}"
     fetched = runner(["git", "rev-parse", "FETCH_HEAD"], cwd).stdout.strip()
     if pr.head_sha and fetched != pr.head_sha:
         return (
@@ -498,7 +499,11 @@ def fetch_pr(
         cwd,
     )
     if merge_proc.returncode != 0:
-        detail = (merge_proc.stderr or merge_proc.stdout).strip()
+        detail = (merge_proc.stdout + merge_proc.stderr).strip()
+        unmerged = runner(["git", "-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=U"], cwd)
+        if files := unmerged.stdout.strip():
+            # the list comes last: a long error is cut from the front
+            detail = f"{detail}\nPR #{pr.number} does not merge onto the lane. Conflicting files:\n{files}"
         return merge_proc.returncode, None, detail
     return 0, _fetch_outputs(pr), ""
 
