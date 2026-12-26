@@ -353,6 +353,94 @@ def test_close_refuses_when_remote_head_moved_and_closes_when_matching(tmp_path:
     assert calls[1][:4] == ["gh", "pr", "close", "42"]
 
 
+def _faulty_view(fault: str, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    if fault == "not-found":
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+    if fault == "undecodable":
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    return _proc(stdout={"not-json": "Update available!", "not-an-object": "[]"}[fault])
+
+
+_VIEW_FAULTS = [
+    ("not-json", "answered without readable JSON"),
+    ("not-an-object", "answered without readable JSON"),
+    ("undecodable", "answered without readable JSON"),
+    ("not-found", "could not be started"),
+]
+
+
+@pytest.mark.parametrize(("fault", "said"), _VIEW_FAULTS)
+def test_close_parks_when_the_view_of_a_pull_request_is_unusable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fault: str, said: str
+) -> None:
+    mod = _module()
+    calls: list[list[str]] = []
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return _faulty_view(fault, argv)
+
+    rc = mod.main(["close", "--pr", "42", "--wave", "wave-1", "--head-sha", "aaa111", "--repo", str(tmp_path)], runner=runner)
+    assert rc == 75
+    assert f"gh pr view #42 {said}" in capsys.readouterr().err
+    assert len(calls) == 1
+
+
+def test_close_parks_when_the_forge_command_cannot_be_parsed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _module()
+    rc = mod.main(["close", "--pr", "42", "--wave", "wave-1", "--forge-cmd", "gh '", "--repo", str(tmp_path)])
+    assert rc == 75
+    assert "could not be started" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("fault", "said"), _VIEW_FAULTS)
+def test_close_wave_leaves_an_unusable_pull_request_open_and_closes_the_next(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, fault: str, said: str
+) -> None:
+    mod = _module()
+    monkeypatch.setattr(mod, "landed_pull_requests", lambda *_: [(42, "aaa111", "run-1"), (43, "bbb222", "run-3")])
+    closed: list[str] = []
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv[2] == "view" and argv[3] in ("42", "wave/wave-1"):
+            return _faulty_view(fault, argv)
+        if argv[2] == "view":
+            return _proc(stdout=json.dumps({"state": "OPEN", "headRefOid": "bbb222"}))
+        closed.append(argv[3])
+        return _proc()
+
+    rc = mod.main(
+        ["close", "--wave", "wave-1", "--reference-branch", "wave/wave-1", "--repo", str(tmp_path)], runner=runner
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"left open: gh pr view #42 {said}" in out
+    assert "(run run-1)" in out
+    assert closed == ["43"]
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (PermissionError(13, "Permission denied"), "could not be started"),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "answered with undecodable output"),
+    ],
+)
+def test_close_parks_when_the_close_call_itself_faults(tmp_path: Path, error: Exception, said: str) -> None:
+    mod = _module()
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if "view" in argv:
+            return _proc(stdout=json.dumps({"state": "OPEN", "headRefOid": "aaa111"}))
+        raise error
+
+    rc, msg = mod.close_pr(pr_number=42, head_sha="aaa111", wave_id="wave-1", commit="", cwd=tmp_path, runner=runner)
+    assert rc == 75
+    assert f"gh pr close #42 {said}" in msg
+
+
 def test_preview_panel_wraps_metadata_and_description() -> None:
     mod = _module()
     pr = mod.PullRequest(

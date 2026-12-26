@@ -17,9 +17,11 @@ Four subcommands work together without adding any forge or pull-request concept 
   checks that the fetched commit is the head the check saw, and merges it onto the unit lane
   (`--squash`: stages it uncommitted instead, and a conflict exits 75), emitting `pr.number`, `pr.head_sha`, `pr.base_ref`, `pr.url` and `pr.title`.
 - `close`: checks that the remote PR still stands at the pinned `--head-sha` (exiting 75 if new
-  commits were pushed while the wave ran) and closes it with a comment naming the wave and commit.
+  commits were pushed while the wave ran, and when the forge CLI cannot be started or `pr view`
+  answers without readable JSON) and closes it with a comment naming the wave and commit.
   `close --wave <id> --runs-dir <dir>` closes every pull request the wave's landed unit runs fetched,
-  each at the head its unit run pinned, and leaves a moved one open.
+  each at the head its unit run pinned, and leaves open, naming it, one that moved or that the
+  forge would not close.
 
 The forge CLI defaults to `gh` (override with `--forge-cmd` or `DOP_FORGE_CMD`).
 """
@@ -539,6 +541,67 @@ def classify_labels(raw_labels: str) -> dict[str, str]:
     return {"classify.mode": "build", "pr.number": ""}
 
 
+def _run_forge(
+    args: Sequence[str],
+    *,
+    label: str,
+    forge_cmd: str,
+    cwd: Path,
+    runner: CommandRunner,
+    undecodable: str = "answered with undecodable output",
+) -> tuple[subprocess.CompletedProcess[str] | None, str]:
+    """Run the forge CLI with `args`; returns `(process, "")`, or `(None, message)` when it cannot
+    be started or its output cannot be decoded."""
+    try:
+        return runner([*shlex.split(forge_cmd), *args], cwd), ""
+    except UnicodeDecodeError as exc:
+        return None, f"{label} {undecodable}: {exc}"
+    except (OSError, ValueError) as exc:  # not installed, not executable or an unbalanced quote
+        return None, f"{label} could not be started: {exc}"
+
+
+def _view_pr[T](
+    ref: int | str,
+    *,
+    fields: str,
+    parse: Callable[[Any], T],
+    forge_cmd: str,
+    cwd: Path,
+    runner: CommandRunner,
+) -> tuple[int, T | None, str]:
+    """`pr view` of `ref` (a number or a branch), its JSON answer read by `parse`.
+
+    Returns `(0, parsed, "")`, or `(exit_code, None, message)`: the forge CLI's own exit code when it
+    fails, and `PARK_EXIT` when it cannot be started or answers without JSON that `parse` can read.
+    """
+    name = f"#{ref}" if isinstance(ref, int) else ref
+    label = f"{forge_cmd} pr view {name}"
+    unreadable = "answered without readable JSON"
+    proc, fault = _run_forge(
+        ["pr", "view", str(ref), "--json", fields],
+        label=label,
+        forge_cmd=forge_cmd,
+        cwd=cwd,
+        runner=runner,
+        undecodable=unreadable,
+    )
+    if proc is None:
+        return PARK_EXIT, None, fault
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        return proc.returncode, None, f"{label} failed: {detail}"
+    try:
+        return 0, parse(json.loads(proc.stdout)), ""
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return PARK_EXIT, None, f"{label} {unreadable}: {proc.stdout.strip()[:200]!r}"
+
+
+def _json_object(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise TypeError("not a JSON object")
+    return raw
+
+
 def fetch_pr(
     *,
     pr_number: int,
@@ -563,21 +626,9 @@ def fetch_pr(
     the pull request needs a rebase onto the base.
     """
     fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,title,url,body,author,isCrossRepository"
-    unreadable = f"{forge_cmd} pr view #{pr_number} answered without readable JSON"
-    try:
-        view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
-        view_proc = runner(view_argv, cwd)
-    except UnicodeDecodeError as exc:
-        return PARK_EXIT, None, f"{unreadable}: {exc}"
-    except (OSError, ValueError) as exc:  # not installed, not executable or an unbalanced quote
-        return PARK_EXIT, None, f"{forge_cmd} pr view #{pr_number} could not be started: {exc}"
-    if view_proc.returncode != 0:
-        detail = (view_proc.stderr or view_proc.stdout).strip()
-        return PARK_EXIT, None, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
-    try:
-        pr = _parse_pr(json.loads(view_proc.stdout))
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return PARK_EXIT, None, f"{unreadable}: {view_proc.stdout.strip()[:200]!r}"
+    _, pr, fault = _view_pr(pr_number, fields=fields, parse=_parse_pr, forge_cmd=forge_cmd, cwd=cwd, runner=runner)
+    if pr is None:
+        return PARK_EXIT, None, fault
     if pr.state != "OPEN":
         return PARK_EXIT, None, f"PR #{pr.number} is {pr.state}, not OPEN"
     if pr.is_draft:
@@ -648,14 +699,16 @@ def close_pr(
     """Close PR `#pr_number` after the wave lands, unless its remote head moved. `reference` (such
     as the wave's own pull request) goes into the closing comment; `delete_branch` then deletes the
     pull request's branch on `remote` when it lives in the same repository (the forge keeps its
-    commits reachable as `pull/<nr>/head`), and never a local branch."""
+    commits reachable as `pull/<nr>/head`), and never a local branch.
+
+    Returns `(exit_code, message)`: the forge CLI's own exit code when it fails, and 75 when the head
+    moved, the forge CLI cannot be started or `pr view` answers without readable JSON."""
     fields = "state,headRefOid,headRefName,isCrossRepository"
-    view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
-    view_proc = runner(view_argv, cwd)
-    if view_proc.returncode != 0:
-        detail = (view_proc.stderr or view_proc.stdout).strip()
-        return view_proc.returncode, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
-    data = json.loads(view_proc.stdout)
+    rc, data, fault = _view_pr(
+        pr_number, fields=fields, parse=_json_object, forge_cmd=forge_cmd, cwd=cwd, runner=runner
+    )
+    if data is None:
+        return rc, fault
     state = str(data.get("state") or "").upper()
     if state in {"MERGED", "CLOSED"}:
         return 0, f"PR #{pr_number} is already {state}"
@@ -667,8 +720,15 @@ def close_pr(
         )
     ref = f" ({commit[:12]})" if commit else ""
     comment = f"Landed in dopflow wave `{wave_id}`{ref}" + (f": {reference}" if reference else "") + "."
-    close_argv = [*shlex.split(forge_cmd), "pr", "close", str(pr_number), "--comment", comment]
-    close_proc = runner(close_argv, cwd)
+    close_proc, fault = _run_forge(
+        ["pr", "close", str(pr_number), "--comment", comment],
+        label=f"{forge_cmd} pr close #{pr_number}",
+        forge_cmd=forge_cmd,
+        cwd=cwd,
+        runner=runner,
+    )
+    if close_proc is None:
+        return PARK_EXIT, fault
     if close_proc.returncode != 0:
         detail = (close_proc.stderr or close_proc.stdout).strip()
         return close_proc.returncode, f"{forge_cmd} pr close #{pr_number} failed: {detail}"
@@ -702,9 +762,17 @@ def landed_pull_requests(runs_dir: Path, wave_id: str) -> list[tuple[int, str, s
 def _cmd_close(args: argparse.Namespace, runner: CommandRunner) -> int:
     reference = args.reference
     if args.reference_branch:
-        view = runner([*shlex.split(args.forge_cmd), "pr", "view", args.reference_branch, "--json", "url"], Path(args.repo))
-        if view.returncode == 0:
-            reference = str(json.loads(view.stdout).get("url") or "") or reference
+        # without a readable answer the comment keeps `--reference`
+        _, data, _ = _view_pr(
+            args.reference_branch,
+            fields="url",
+            parse=_json_object,
+            forge_cmd=args.forge_cmd,
+            cwd=Path(args.repo),
+            runner=runner,
+        )
+        if data is not None:
+            reference = str(data.get("url") or "") or reference
     if args.wave and args.pr is None:
         prs = landed_pull_requests(Path(args.runs_dir), args.wave)
         if not prs:

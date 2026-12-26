@@ -127,6 +127,8 @@ uv run python examples/recipes/pr_land.py close \
 Run `close` only after the wave itself lands on the base branch (`when: "run.id == wave.id"`), never when a unit lands on the wave lane ([ADR-0005](../adr/0005-wave-model.md)).
 
 `close --wave <wave-id> --runs-dir <runs-dir>` closes every pull request the wave's landed unit runs fetched, each at the head its unit run pinned, and leaves one whose head moved open, naming it.
+It also leaves open, with a message, a pull request the forge does not close, and goes on with the next one.
+With `--pr`, a forge CLI that cannot be started, or a `pr view` that answers without readable JSON, exits `75` with a message, as a moved head does.
 `--reference-branch <branch>` names the pull request opened from that branch in the closing comment, and `--delete-branch` deletes each closed pull request's branch on `--remote` (default `origin`) when it lives in the same repository, never a local branch; the forge keeps its commits reachable as `pull/<nr>/head`.
 
 How the wave lands decides when closing is safe:
