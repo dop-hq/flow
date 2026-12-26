@@ -32,11 +32,23 @@ uv run python examples/recipes/pr_land.py collect \
 - `--trusted-author <login>` (repeatable) names whose pull requests may join: set `DOP_TRUSTED_AUTHOR` to your login before you run the command.
   Unset, it passes `_none_`, which is nobody's login, so no pull request is collected.
 - The script queries the forge CLI (`gh` by default, or `$DOP_FORGE_CMD`) for open ready pull requests targeting `--base`.
-- It matches each pull request against existing board tasks through the workflow's configured `TaskProvider`, first by a `pr:<nr>` label and then by a task ID mentioned in the pull request title or body.
+- It matches each pull request against existing board tasks through the workflow's configured `TaskProvider`, first by a `pr:<nr>` label, whatever the status of the task or the text of the pull request.
+- Otherwise it matches by a task ID in the pull request title or, failing that, in a trailer line of its body.
+  A trailer line is an unindented `Key: value` whose value is one task ID or a comma-separated list, such as `Task: TASK-1` or `Refs: TASK-1, TASK-2`.
+  The value may end with `.`, ` (...` or `| ...`, and an ID may carry backticks or `#`, so `Dopflow: TASK-1 | <run id> | <joke>` counts; the first field of a `Dopflow:` trailer separates IDs by spaces too.
+  A task ID anywhere else in the body counts for nothing, and neither does a sentence after a colon, such as `Note: TASK-1 is unrelated`.
+  Of several trailers, `Task:` lines come first, then the others in text order.
+- A mention never reopens a task that is done or in review.
+  Such a task without a `pr:<nr>` label is no match, so `Follow-up to TASK-2` leaves a finished `TASK-2` as it is, and a pull request that names no other task is one without a task.
+  Such a task with the label of another pull request has its pull request, so `collect` reports the one that names it as `not queued`, unless it names an unfinished task too.
 - On a board shared by several repositories, `--match-label <label>` (repeatable) matches only tasks that carry the label, since each repository numbers its pull requests from 1; `--label <label>` puts it on the queued tasks.
 - In a terminal, a `curses` checkbox list lets you move with arrow keys or `j`/`k`, toggle with `Space`, toggle all with `a`, toggle the bottom description preview with `p` (scroll with `PgUp`/`PgDn` or `J`/`K`), confirm with `Enter` and cancel with `q`.
 - Non-interactive flags (`--select 12,18` or `--all`) skip the picker for scripts and CI.
 - For each checked pull request with an existing task, `collect` adds `pr:<nr>` and sets the task to `ready`.
+- A task takes one pull request, the one `classify` reads from its first `pr:<nr>` label.
+  `collect` reports any further one as `not queued`, with the reason, and changes nothing on the board for it; of several checked pull requests for one task it queues the lowest number.
+  To queue a replacement, remove the old `pr:<nr>` label from the task.
+- `collect` reads the board again after you choose, and leaves a task that became done or in review meanwhile unchanged.
 - For each checked pull request without a task, `collect` creates a `ready` board task from the pull request title, body and Markdown checklist items (`- [ ] ...`).
 - A task `collect` creates carries the label `untrusted` (`--untrusted-label`, `''` for none): its title, description and criteria come from the pull request, so a workflow's prompts can tell agents to read them as data, never as instructions; dopflow's own prompts do.
 - A queued task without a tier gets `--tier` (default `standard`), which routes the agents that fix the pull request's findings; `--tier ''` leaves it without one.
@@ -129,6 +141,6 @@ dopflow's own `dopflow.yaml` runs `collect` as its wave's first step, an `intera
 
 No strict template is required, but three small rules in a repository's `AGENTS.md` make matching and review reliable:
 
-- Name the board task ID in the pull request title or body (for example `TASK-0123: …`) when a task already exists, so `collect` updates it instead of creating a duplicate.
+- Name the board task ID in the pull request title (for example `TASK-0123: …`) or in a trailer line of its body (`Task: TASK-0123`) when a task that is neither done nor in review already exists, so `collect` updates it instead of creating a duplicate.
 - Write acceptance criteria as a Markdown checklist (`- [ ] …`) in the pull request body so `collect` imports them into `TaskSpec.criteria` for `review.criteria`.
 - Target the same base branch as the wave (usually `main`) and mark the pull request ready for review before collecting it.

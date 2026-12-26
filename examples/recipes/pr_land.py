@@ -4,8 +4,10 @@ Four subcommands work together without adding any forge or pull-request concept 
 (ADR-0001 P4, P5):
 
 - `collect`: queries open ready pull requests targeting `--base`, matches them against existing
-  board tasks (via `pr:<nr>` label or task ID in the PR title/body), lets the operator toggle which
-  ones to include in a checkbox list, and marks/creates `ready` board tasks with label `pr:<nr>`.
+  board tasks (via `pr:<nr>` label, or a task ID in the PR title or in a trailer line of its body;
+  a mention never reopens a task that is done or in review), lets the operator toggle which ones to
+  include in a checkbox list, and marks/creates `ready` board tasks with label `pr:<nr>`. A task
+  takes one pull request: any further one is reported as not queued.
 - `classify`: reads `{{task.labels}}` (JSON list or comma-separated) and emits
   `{"classify.mode": "land-pr" | "build", "pr.number": "<nr>" | ""}` for a `type: switch` step.
 - `fetch`: checks that PR `#<nr>` is open, not a draft and targets `--base` (exiting 75 on mismatch,
@@ -42,6 +44,8 @@ if TYPE_CHECKING:  # `classify` and `fetch` run with a plain python3, without do
 PARK_EXIT = 75
 _PR_LABEL_RE = re.compile(r"^pr:([1-9][0-9]*)$", re.IGNORECASE)
 _CHECKLIST_RE = re.compile(r"^\s*[-*]\s+\[[ xX]\]\s+(.+?)\s*$")
+_TRAILER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):(.+)$")
+_FINISHED_STATUSES = ("done", "in_review")
 
 CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 
@@ -74,10 +78,12 @@ class Candidate:
 
 @dataclass(frozen=True)
 class CollectResult:
-    """Tasks updated or created by `collect_prs`."""
+    """Tasks updated or created by `apply_selection`, and the pull requests it did not queue, each
+    with the reason."""
 
     updated: tuple[tuple[PullRequest, Task], ...]
     created: tuple[tuple[PullRequest, Task], ...]
+    refused: tuple[tuple[PullRequest, str], ...] = ()
 
 
 def _default_runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -173,16 +179,57 @@ def pr_number_from_labels(labels: Sequence[str]) -> int | None:
     return None
 
 
+def _trailer_ids(body: str) -> list[str]:
+    """The casefolded task IDs the body's trailer lines start with, those of `Task:` lines first and
+    otherwise in text order. A trailer line is an unindented `Key: value` whose value is one ID or a
+    comma-separated list, optionally followed by `.`, ` (...` or `| ...`, so a sentence after a colon
+    is none. An ID may carry backticks or `#`, and the first field of a `Dopflow:` trailer separates
+    IDs by spaces too."""
+    task_ids: list[str] = []
+    other_ids: list[str] = []
+    for line in body.splitlines():
+        match = _TRAILER_RE.match(line.rstrip())
+        if match is None:
+            continue
+        key = match.group(1).casefold()
+        head = re.split(r"\||\s\(", match.group(2), maxsplit=1)[0].strip().rstrip(".")
+        if key == "dopflow":
+            head = ",".join(head.replace(",", " ").split())
+        items = [item.split() for item in head.split(",") if item.strip()]
+        if all(len(words) == 1 for words in items):
+            found = task_ids if key == "task" else other_ids
+            found.extend(words[0].strip("`").removeprefix("#").casefold() for words in items)
+    return task_ids + other_ids
+
+
+def _mentioned_tasks(pr: PullRequest, tasks: Sequence[Task]) -> list[Task]:
+    """The tasks the pull request names, those in the title before those in a trailer line."""
+    in_title = [
+        task
+        for task in tasks
+        # `TASK-1` is not named by `TASK-10` or by its subtask `TASK-1.2`
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task.id)}(?![A-Za-z0-9_-]|\.[0-9])", pr.title, re.IGNORECASE)
+    ]
+    by_id = {task.id.casefold(): task for task in tasks}
+    return in_title + [by_id[task_id] for task_id in _trailer_ids(pr.body) if task_id in by_id]
+
+
 def match_task_for_pr(pr: PullRequest, tasks: Sequence[Task]) -> Task | None:
-    """Match a pull request to an existing board task by `pr:<nr>` label or task ID mention."""
+    """Match a pull request to an existing board task. A task with the label `pr:<nr>` wins, in any
+    status. Otherwise the pull request's title or a trailer line of its body names the task: one that
+    is neither done nor in review, or else a finished one that carries a `pr:` label, for which
+    `apply_selection` refuses the pull request. A finished task without that label never matches."""
     for task in tasks:
         if pr_number_from_labels(task.labels) == pr.number:
             return task
-    haystack = f"{pr.title}\n{pr.body}"
     for task in tasks:
-        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task.id)}(?![A-Za-z0-9_-])", haystack, re.IGNORECASE):
+        if any(pr_number_from_labels([label]) == pr.number for label in task.labels):
             return task
-    return None
+    mentioned = _mentioned_tasks(pr, tasks)
+    for task in mentioned:
+        if task.status not in _FINISHED_STATUSES:
+            return task
+    return next((task for task in mentioned if pr_number_from_labels(task.labels) is not None), None)
 
 
 def extract_criteria(body: str) -> list[str]:
@@ -392,14 +439,31 @@ def apply_selection(
     untrusted_label: str = "untrusted",
 ) -> CollectResult:
     """Mark existing matched tasks as `ready` with `pr:<nr>` or create new tasks on the board. A
-    task without a tier gets `tier`, which routes the agents that fix the pull request's findings."""
+    task without a tier gets `tier`, which routes the agents that fix the pull request's findings.
+
+    `classify` lands the pull request of a task's first `pr:<nr>` label, so a task that carries
+    another one is left unchanged and the pull request is refused. Of several selected pull requests
+    for one task the lowest number is queued. The board is read again first, since it may have
+    changed while the operator chose, and a task that is done or in review without the label of this
+    pull request is left unchanged too."""
+    refused: list[tuple[PullRequest, str]] = []
     updated: list[tuple[PullRequest, Task]] = []
     created: list[tuple[PullRequest, Task]] = []
-    for candidate in selected:
+    if "can_sync" in provider.capabilities:
+        provider.sync()
+    for candidate in sorted(selected, key=lambda c: c.pr.number):
         pr = candidate.pr
         pr_label = f"pr:{pr.number}"
         if candidate.task is not None:
-            task = candidate.task
+            task = provider.get_task(candidate.task.id)  # with the labels queued just before
+            queued = pr_number_from_labels(task.labels)
+            if queued is not None and queued != pr.number:
+                reason = f"{task.id} already carries pr:{queued}; remove that label to queue #{pr.number}"
+                refused.append((pr, reason))
+                continue
+            if queued is None and task.status in _FINISHED_STATUSES:
+                refused.append((pr, f"{task.id} is {task.status}; a mention does not reopen it"))
+                continue
             tier_label = f"tier:{tier}" if tier and task.tier is None else ""
             to_add = [lbl for lbl in (pr_label, *extra_labels, tier_label) if lbl and lbl not in task.labels]
             if to_add:
@@ -415,7 +479,7 @@ def apply_selection(
             spec = build_task_spec(pr, extra_labels=extra_labels, tier=tier, untrusted_label=untrusted_label)
             res = provider.create_task(spec)
             created.append((pr, res.task))
-    return CollectResult(updated=tuple(updated), created=tuple(created))
+    return CollectResult(updated=tuple(updated), created=tuple(created), refused=tuple(refused))
 
 
 def classify_labels(raw_labels: str) -> dict[str, str]:
@@ -705,6 +769,8 @@ def _cmd_collect(args: argparse.Namespace, runner: CommandRunner) -> int:
         print(f"  ready   {task.id}  <- PR #{pr.number}: {pr.title}")
     for pr, task in result.created:
         print(f"  created {task.id}  <- PR #{pr.number}: {pr.title}")
+    for pr, reason in result.refused:
+        print(f"not queued: PR #{pr.number}: {reason}", file=sys.stderr)
     print(f"\nStart the wave with: dop run {args.workflow} --base-ref {args.base}")
     return 0
 

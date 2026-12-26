@@ -509,3 +509,209 @@ def test_recipe_and_documented_commands_trust_nobody_by_default() -> None:
         commands = [line for line in re.sub(r"\s*\\\n\s*", " ", text).splitlines() if "pr_land.py collect --" in line]
         assert commands
         assert all(option in command for command in commands), commands
+
+
+def _pr(mod: ModuleType, number: int, title: str = "Change", body: str = "") -> Any:
+    return mod.PullRequest(
+        number=number, title=title, body=body, url="", base_ref="main", head_ref="x", head_sha="s", is_draft=False
+    )
+
+
+def _collect(tmp_path: Path, tasks: list[dict[str, Any]], prs: list[tuple[int, str]]) -> dict[str, dict[str, Any]]:
+    """Run `collect --all` over `(number, title)` pull requests and return the board's tasks by id."""
+    board = tmp_path / "tasks.yaml"
+    board.write_text(yaml.safe_dump({"tasks": tasks}))
+    payload = [{"number": n, "title": title, "body": "", "baseRefName": "main"} for n, title in prs]
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return _proc(stdout=json.dumps(payload))
+
+    workflow = str(ROOT / "examples" / "recipes" / "pr_land.yaml")
+    rc = _module().main(
+        ["collect", "--workflow", workflow, "--tasks", str(board), "--repo", str(tmp_path), "--all"], runner=runner
+    )
+    assert rc == 0
+    return {t["id"]: t for t in yaml.safe_load(board.read_text())["tasks"]}
+
+
+def test_collect_queues_one_of_two_pull_requests_that_name_one_task(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The forge lists the newest first; the lower number is queued."""
+    task = {"id": "TASK-1", "title": "One", "status": "todo", "labels": []}
+    tasks = _collect(tmp_path, [task], [(42, "TASK-1: again"), (41, "TASK-1: first")])
+
+    assert list(tasks) == ["TASK-1"]
+    assert (tasks["TASK-1"]["status"], tasks["TASK-1"]["labels"]) == ("ready", ["pr:41", "tier:standard"])
+    out, err = capsys.readouterr()
+    assert "PR #41" in out
+    assert "PR #42" not in out
+    assert "not queued: PR #42: TASK-1 already carries pr:41" in err
+
+
+@pytest.mark.parametrize(
+    ("status", "labels", "number"),
+    [
+        ("todo", ["pr:41"], 42),  # a task queued by an earlier run
+        ("done", ["pr:41"], 42),
+        ("todo", ["pr:41", "pr:42"], 42),  # `classify` reads the first label only
+    ],
+)
+def test_collect_changes_nothing_for_a_task_that_carries_another_pull_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], status: str, labels: list[str], number: int
+) -> None:
+    mod = _module()
+    task = Task(id="TASK-1", title="One", status=status, labels=list(labels))
+    provider = FakeTaskProvider([task])
+    # matched by hand where the text alone would not match, so the queueing itself is under test
+    result = mod.apply_selection([mod.Candidate(pr=_pr(mod, number), task=task)], provider)
+
+    assert (result.updated, result.created) == ((), ())
+    assert [pr.number for pr, _ in result.refused] == [number]
+    assert "already carries pr:41" in result.refused[0][1]
+    after = provider.get_task("TASK-1")
+    assert (after.status, after.labels, after.tier) == (status, labels, None)
+
+
+@pytest.mark.parametrize("status", ["done", "in_review"])
+def test_a_mention_reopens_no_finished_task(tmp_path: Path, status: str) -> None:
+    finished = {"id": "TASK-2", "title": "Two", "status": status, "labels": []}
+    tasks = _collect(tmp_path, [finished], [(7, "Follow-up to TASK-2")])
+
+    assert (tasks["TASK-2"]["status"], tasks["TASK-2"]["labels"]) == (status, [])
+    assert [t["labels"][0] for i, t in tasks.items() if i != "TASK-2"] == ["pr:7"]
+
+
+@pytest.mark.parametrize("status", ["done", "in_review"])
+def test_a_finished_task_gives_way_to_an_open_one_and_keeps_its_own_pull_request(status: str) -> None:
+    mod = _module()
+    finished = Task(id="TASK-2", title="Two", status=status, labels=["pr:5"])
+    unfinished = Task(id="TASK-3", title="Three", status="todo")
+    tasks = [finished, unfinished]
+
+    assert mod.match_task_for_pr(_pr(mod, 7, "Follow-up to TASK-2", "Task: TASK-3"), tasks) is unfinished
+    assert mod.match_task_for_pr(_pr(mod, 5), tasks) is finished  # by label, whatever the text says
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        ("TASK-1: fix", ""),
+        ("Fix the parser (task-1)", ""),
+        ("Fix", "Summary.\r\n\r\nTask: TASK-1\r\n"),
+        ("Fix", "Closes: task-1"),
+        ("Fix", "Task: TASK-9, TASK-1"),
+        ("Fix", "Reviewed-by: someone\nRefs:TASK-1"),
+        ("Fix", "Dopflow: TASK-1 | 20261226-0729-74e0 | joke"),
+        ("Fix", "Dopflow: TASK-9, TASK-1 | run | joke"),
+        ("Fix", "Dopflow: TASK-9 TASK-1 | run | joke"),
+        ("Fix", "Task: TASK-1 (parser)"),
+        ("Fix", "Task: `TASK-1`"),
+        ("Fix", "Task: TASK-1."),
+        ("Fix", "Task: #TASK-1"),
+    ],
+)
+def test_a_mention_in_the_title_or_a_trailer_counts(title: str, body: str) -> None:
+    mod = _module()
+    task = Task(id="TASK-1", title="One", status="todo")
+    assert mod.match_task_for_pr(_pr(mod, 7, title, body), [task]) is task
+
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        ("Fix", "This builds on TASK-1."),
+        ("Fix", "TASK-1"),
+        ("Fix", "- Task: TASK-1"),
+        ("Fix", "    Task: TASK-1"),
+        ("Fix", "Note: TASK-1 is unrelated"),
+        ("Fix", "Note: TASK-1, which is done"),
+        ("Fix", "Note: see | TASK-1"),
+        ("Fix", "Follow-up to: TASK-1"),
+        ("Fix", "Task: TASK-10"),
+        ("TASK-1.2: subtask", "Task: TASK-1.2"),
+    ],
+)
+def test_a_mention_anywhere_else_counts_for_nothing(title: str, body: str) -> None:
+    mod = _module()
+    task = Task(id="TASK-1", title="One", status="todo")
+    assert mod.match_task_for_pr(_pr(mod, 7, title, body), [task]) is None
+
+
+def test_the_title_wins_over_a_trailer() -> None:
+    mod = _module()
+    tasks = [Task(id="TASK-1", title="One"), Task(id="TASK-2", title="Two")]
+    assert mod.match_task_for_pr(_pr(mod, 7, "TASK-2: fix", "Depends-on: TASK-1"), tasks) is tasks[1]
+
+
+@pytest.mark.parametrize("status", ["done", "in_review"])
+def test_a_second_pull_request_stays_refused_once_the_task_is_finished(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], status: str
+) -> None:
+    task = {"id": "TASK-1", "title": "One", "status": "todo", "labels": []}
+    queued = _collect(tmp_path, [task], [(41, "TASK-1: first"), (42, "TASK-1: again")])
+    capsys.readouterr()
+
+    tasks = _collect(tmp_path, [{**queued["TASK-1"], "status": status}], [(42, "TASK-1: again")])
+
+    assert list(tasks) == ["TASK-1"]
+    assert (tasks["TASK-1"]["status"], tasks["TASK-1"]["labels"]) == (status, ["pr:41", "tier:standard"])
+    assert "not queued: PR #42: TASK-1 already carries pr:41" in capsys.readouterr().err
+
+
+def test_a_later_pull_request_label_matches_without_a_mention() -> None:
+    mod = _module()
+    task = Task(id="TASK-1", title="One", status="todo", labels=["pr:41", "pr:42"])
+    assert mod.match_task_for_pr(_pr(mod, 42, "Fix parser"), [task]) is task
+
+
+@pytest.mark.parametrize(
+    ("status", "labels", "reason"),
+    [
+        ("done", [], "TASK-1 is done"),
+        ("in_review", [], "TASK-1 is in_review"),
+        ("ready", ["pr:41"], "TASK-1 already carries pr:41"),
+    ],
+)
+def test_collect_reads_the_board_again_after_the_picker(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    labels: list[str],
+    reason: str,
+) -> None:
+    mod = _module()
+    board = tmp_path / "tasks.yaml"
+    task = {"id": "TASK-1", "title": "One", "status": "in_progress", "labels": []}
+    board.write_text(yaml.safe_dump({"tasks": [task]}))
+
+    def picker(candidates: Sequence[Any], base: str) -> list[Any]:
+        board.write_text(yaml.safe_dump({"tasks": [{**task, "status": status, "labels": labels}]}))
+        return list(candidates)
+
+    monkeypatch.setattr(mod, "select_candidates_plain", picker)
+    monkeypatch.setattr(mod, "select_candidates_curses", picker)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    payload = [{"number": 42, "title": "TASK-1: x", "body": "", "baseRefName": "main"}]
+
+    rc = mod.main(
+        ["collect", "--workflow", str(ROOT / "examples" / "recipes" / "pr_land.yaml"), "--tasks", str(board),
+         "--repo", str(tmp_path)],
+        runner=lambda argv, cwd: _proc(stdout=json.dumps(payload)),
+    )
+
+    assert rc == 0
+    after = yaml.safe_load(board.read_text())["tasks"]
+    assert [(t["status"], t["labels"]) for t in after] == [(status, labels)]
+    assert f"not queued: PR #42: {reason}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["Task: TASK-3\nDepends-on: TASK-1", "Depends-on: TASK-1\nTask: TASK-3", "Refs: TASK-3\nDepends-on: TASK-1"],
+)
+def test_the_task_trailer_then_text_order_decides_between_trailers(body: str) -> None:
+    mod = _module()
+    tasks = [Task(id="TASK-1", title="One"), Task(id="TASK-3", title="Three")]
+    assert mod.match_task_for_pr(_pr(mod, 7, "Fix parser", body), tasks) is tasks[1]
