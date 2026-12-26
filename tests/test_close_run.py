@@ -195,6 +195,42 @@ def test_close_rejects_missing_finished_and_live_runs(tmp_path: Path) -> None:
     assert "running" in live_res.output.lower()
 
 
+def test_closing_a_wave_closes_only_its_own_unit_runs(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    closed_wave, other_wave = "20261210-1000-aaaa", "20261210-1001-bbbb"
+    for wave_id, unit_id, task_id in (
+        (closed_wave, "20261210-1002-cccc", "T-1"),
+        (other_wave, "20261210-1003-dddd", "T-2"),
+    ):
+        EventJournal(runs_dir / wave_id).append(
+            RunStartedEvent(run_id=wave_id, workflow="close-demo", entry="build", wave_units=[task_id])
+        )
+        EventJournal(runs_dir / unit_id).append(
+            RunStartedEvent(run_id=unit_id, workflow="close-demo", entry="build", only_task=task_id, wave_run=wave_id)
+        )
+    _interrupted_run(runs_dir, "20261210-1004-eeee", "T-3")
+
+    res = CliRunner().invoke(app, ["close", closed_wave, "--runs-dir", str(runs_dir)])
+
+    assert res.exit_code == 0, res.output
+    assert {j.run_id for j, _ in find_open_runs(runs_dir)} == {other_wave, "20261210-1003-dddd", "20261210-1004-eeee"}
+
+
+def test_close_refuses_the_wave_a_live_scheduler_runs(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    wave = EventJournal(runs_dir / "20261210-1000-aaaa")
+    wave.append(RunStartedEvent(run_id=wave.run_id, workflow="close-demo", entry="build", wave_units=["T-1"]))
+    (runs_dir / "scheduler.json").write_text(
+        json.dumps({"pid": os.getpid(), "wave": wave.run_id, "stopped_at": None, "units": {}}), encoding="utf-8"
+    )
+
+    res = CliRunner().invoke(app, ["close", wave.run_id, "--runs-dir", str(runs_dir)])
+
+    assert res.exit_code == 1, res.output
+    assert "currently running" in " ".join(res.output.split())
+    assert [e.event for e in wave.read_events()] == ["run_started"]
+
+
 def test_closed_run_is_skipped_by_run_resume_plan_and_tail(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     closed_id = "20261210-1000-aaaa"
