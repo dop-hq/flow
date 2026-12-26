@@ -831,3 +831,70 @@ def test_a_changed_split_is_reported_on_resume(tmp_path: Path, change: str) -> N
         _wave(_split_engine(data, tmp_path, tasks, FakeHarness()))
 
     assert [c.item for c in err.value.changes if c.item.startswith("node:")] == ["node:T-1::unit/split"]
+
+
+# ------------------------------------------------------------------ every task of a package
+
+
+def test_every_task_of_the_last_package_gets_its_status(tmp_path: Path) -> None:
+    data = _split_data()
+    data["tasks"]["transitions"]["success"] = {"to": "in_review", "labels": {"add": ["passed"]}}
+    outcome, tasks, _, _ = _run(tmp_path, _plan(["T-1"], ["T-2", "T-3"]), data=data)
+
+    assert outcome.ok, outcome.error
+    assert {t.id: t.labels for t in tasks.list_tasks()} == {t: ["passed"] for t in ("T-1", "T-2", "T-3")}
+
+
+def test_every_task_of_a_failed_package_gets_the_failure_transition(tmp_path: Path) -> None:
+    harness = FakeHarness(fail={"T-1"}, delay=0)
+    outcome, tasks, _, _ = _run(tmp_path, _plan(["T-1", "T-2"], ["T-3"]), harness=harness)
+
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert unit.status == "failed", unit.error
+    assert _status(tasks) == {"T-1": "blocked", "T-2": "blocked", "T-3": "ready"}
+
+
+class HangingSplit(HangingHarness):
+    """The split session hangs while `hang` names its task; else it delivers one package of all."""
+
+    async def run(self, req: Any, *, on_event: Any = None) -> Any:
+        result = await super().run(req, on_event=on_event)
+        if req.prompt.startswith("Split"):
+            return result.model_copy(update={"text": json.dumps({"unit.packages": _plan(["T-1", "T-2", "T-3"])})})
+        return result
+
+
+def test_a_unit_run_stopped_in_its_split_splits_again_and_starts_every_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "split.md").write_text("Split", encoding="utf-8")
+    tasks = _board(tmp_path)
+    data = _split_data()
+    data["modules"]["split"] = {"type": "agent", "prompt": "split.md", "outputs": ["unit.packages"]}
+    wf = WorkflowSpec.model_validate(data)
+    _interrupt(_engine(wf, tmp_path, tasks, HangingSplit(hang={"T-1"}), PlanExecs(None)), hung="T-1")
+
+    harness = HangingSplit()
+    outcome = _wave(_engine(wf, tmp_path, tasks, harness, PlanExecs(None)))
+
+    assert outcome.ok, outcome.error
+    run = _unit_runs(outcome)["P"]
+    assert run.reconstruct().packages == [["T-1", "T-2", "T-3"]]
+    starts = [e.task_id for e in run.read_events() if isinstance(e, BoardTransitionEvent) and e.task_event == "start"]
+    assert starts == ["T-1", "T-2", "T-3"]
+
+
+def test_a_task_the_split_left_out_is_parked_once_across_a_resume(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    wf = WorkflowSpec.model_validate(_split_data())
+    execs = PlanExecs(_plan(["T-1"], ["T-2"], left_out=[{"task": "T-3", "reason": "which API?"}]))
+    _interrupt(_engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), execs), hung="T-2")
+
+    outcome = _wave(_engine(wf, tmp_path, tasks, FakeHarness(delay=0), execs))
+
+    assert outcome.ok, outcome.error
+    events = _unit_runs(outcome)["P"].read_events()
+    parks = [e.task_id for e in events if isinstance(e, BoardTransitionEvent) and e.task_event == "parked"]
+    assert parks == ["T-3"]
+    assert [tid for tid, status, *_ in tasks.status_updates if status == "blocked"] == ["T-3"]

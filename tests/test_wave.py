@@ -1345,3 +1345,23 @@ def test_standalone_run_with_commit_wave_and_wave_with_commit_true(tmp_path: Pat
 def test_dopflow_yaml_sets_commit_wave() -> None:
     wf = load_workflow(Path(__file__).resolve().parents[1] / "dopflow.yaml")
     assert wf.tasks.options.get("commit") == "wave"
+
+
+def test_a_unit_run_that_raises_ends_failed_and_its_sibling_still_lands(tmp_path: Path) -> None:
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"})
+    engine = _engine(WorkflowSpec.model_validate(_data()), tmp_path, tasks, FakeHarness(delay=0), Execs())
+    run_unit = engine.run
+
+    async def run(**kwargs: Any) -> Any:
+        if kwargs["only_task"] == "T-1":
+            raise RuntimeError("disk on fire")
+        return await run_unit(**kwargs)
+
+    engine.run = run  # type: ignore[method-assign]
+    outcome = _wave(engine)
+
+    assert outcome.ok and outcome.landed, outcome.error
+    units = {u.unit_id: u for u in outcome.units}
+    assert units["T-2"].landed and units["T-2"].status == "ok"
+    assert not units["T-1"].landed and units["T-1"].status == "failed"
+    assert units["T-1"].error == "RuntimeError: disk on fire"
