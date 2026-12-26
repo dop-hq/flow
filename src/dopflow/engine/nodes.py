@@ -18,7 +18,7 @@ from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _outputs_or_error
-from dopflow.engine.run_files import _node_tmp_dir, _safe_filename
+from dopflow.engine.run_files import _lane_readable, _node_tmp_dir, _safe_filename
 from dopflow.engine.run_state import LiveRun
 from dopflow.engine.silence import heard_output, watching
 from dopflow.findings import settle_or_error
@@ -306,7 +306,7 @@ class NodeMixin(EngineHost):
         snapshot onto that base, when the workspace provider can: a later diff against it then
         shows the lane's own change, not the base's."""
         carry = getattr(self.workspace, "carry_snapshot", None)
-        if carry is None:
+        if carry is None or not _lane_readable(run.ws.path):
             return
         task, journal = run.task, run.journal
         for module, refs in journal.snapshots(task.id).items():
@@ -321,13 +321,13 @@ class NodeMixin(EngineHost):
     def _dirty(self, ws: Workspace) -> bool | None:
         """Whether `ws` holds uncommitted changes, read through the workspace provider's optional `dirty`."""
         dirty = getattr(self.workspace, "dirty", None)
-        return dirty(ws) if dirty is not None else None
+        return dirty(ws) if dirty is not None and _lane_readable(ws.path) else None
 
     def _workspace_state(self, ws: Workspace) -> WorkspaceState:
         """The workspace's `head` and `dirty` fields for `node_started`."""
         head = getattr(self.workspace, "head", None)
         return {
-            "head": head(ws) if head is not None else None,
+            "head": head(ws) if head is not None and _lane_readable(ws.path) else None,
             "dirty": self._dirty(ws),
         }
 
@@ -335,7 +335,7 @@ class NodeMixin(EngineHost):
         """The workspace's HEAD and, for a node that writes the base checkout (`access: base-write`),
         the base checkout's HEAD, both read through the workspace provider."""
         head = getattr(self.workspace, "head", None)
-        if head is None:
+        if head is None or not _lane_readable(ws.path):
             return None, None
         base = None
         if mod.access == "base-write" and ws.base_dir is not None:
@@ -354,6 +354,18 @@ class NodeMixin(EngineHost):
         if after[1] is not None and after[1] != before[1]:
             moved["base_head"] = after[1]
         return moved
+
+    def _moved_heads_or_error(
+        self, ws: Workspace, mod: ModuleSpec, before: tuple[str | None, str | None]
+    ) -> tuple[MovedHeads, str | None]:
+        """`_moved_heads` of the lane `ws` after a node that succeeded, or the error that fails the
+        node: its lane is gone, or cannot be read."""
+        if not _lane_readable(ws.path):
+            return {}, f"the lane {ws.path} is gone or unreadable after the node ran"
+        try:
+            return self._moved_heads(ws, mod, before), None
+        except (OSError, RuntimeError) as exc:  # a `GitError` is a RuntimeError
+            return {}, f"could not read the lane {ws.path} after the node ran: {exc}"
 
     def _commit_size(self, ws: Workspace, since: str | None, head: str) -> CommitSize | None:
         """The size of the commits from `since` to `head`, read now: a later rebase replaces them,
@@ -596,80 +608,92 @@ class NodeMixin(EngineHost):
         t0 = time.monotonic()
 
         exec_cost_usd: float | None = None
-        with _node_tmp_dir(
-            journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
-        ) as tmp_dir:
-            meta_path = tmp_dir / "exec_meta.json"
-            exec_env = {
-                **ws.env,
-                "DOP_TASK_ID": task.id,
-                "DOP_TASK_IDS": self._pass_task_ids(journal, task),
-                "DOP_LANE": ws.lane,
-                "TMPDIR": str(tmp_dir),
-                **_deprecated_env(task.id),
-            }
-            exec_env.setdefault(EXEC_META_FILE_ENV, str(meta_path))
-            _exec_log_header(log_path, rendered, cmd)
-            runner_kwargs: dict[str, Any] = {}
-            if withheld is not None:
-                runner_kwargs["withhold_credentials"] = withheld
-            if on_terminal:
-                runner_kwargs["interactive"] = True
-                _append_log(log_path, ["# on the terminal: streams not captured"])
-            handed = self.terminal.handed_over() if on_terminal else contextlib.nullcontext()
-
-            def watched() -> contextlib.AbstractAsyncContextManager[None]:
-                # a command on the terminal writes nothing to its log, so it is not watched
+        setting_up = True
+        try:
+            with _node_tmp_dir(
+                journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
+            ) as tmp_dir:
+                meta_path = tmp_dir / "exec_meta.json"
+                exec_env = {
+                    **ws.env,
+                    "DOP_TASK_ID": task.id,
+                    "DOP_TASK_IDS": self._pass_task_ids(journal, task),
+                    "DOP_LANE": ws.lane,
+                    "TMPDIR": str(tmp_dir),
+                    **_deprecated_env(task.id),
+                }
+                exec_env.setdefault(EXEC_META_FILE_ENV, str(meta_path))
+                _exec_log_header(log_path, rendered, cmd)
+                runner_kwargs: dict[str, Any] = {}
+                if withheld is not None:
+                    runner_kwargs["withhold_credentials"] = withheld
                 if on_terminal:
-                    return contextlib.nullcontext()
-                return self._watching_silence(
-                    journal, nid=nid, step_id=step_id, task_id=task.id, attempt=attempt, log_path=log_path
-                )
+                    runner_kwargs["interactive"] = True
+                    _append_log(log_path, ["# on the terminal: streams not captured"])
+                handed = self.terminal.handed_over() if on_terminal else contextlib.nullcontext()
 
-            try:
-                async with handed:
-                    async with watched():
-                        res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
-                    retry = mod.retry_on_exit
-                    retries = 0
-                    while retry is not None and res.returncode in retry.codes and retries < retry.max:
-                        retries += 1
-                        _append_log(
-                            log_path,
-                            [f"# exit {res.returncode}: retry {retries}/{retry.max} in {retry.wait_seconds:g}s"],
-                        )
-                        await asyncio.sleep(retry.wait_seconds)  # a wait dopflow chose is no silence
+                def watched() -> contextlib.AbstractAsyncContextManager[None]:
+                    # a command on the terminal writes nothing to its log, so it is not watched
+                    if on_terminal:
+                        return contextlib.nullcontext()
+                    return self._watching_silence(
+                        journal, nid=nid, step_id=step_id, task_id=task.id, attempt=attempt, log_path=log_path
+                    )
+
+                setting_up = False
+                try:
+                    async with handed:
                         async with watched():
                             res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
-            except OSError as exc:
-                # such as a command too large to start: the node ends like any failed command
+                        retry = mod.retry_on_exit
+                        retries = 0
+                        while retry is not None and res.returncode in retry.codes and retries < retry.max:
+                            retries += 1
+                            _append_log(
+                                log_path,
+                                [f"# exit {res.returncode}: retry {retries}/{retry.max} in {retry.wait_seconds:g}s"],
+                            )
+                            await asyncio.sleep(retry.wait_seconds)  # a wait dopflow chose is no silence
+                            async with watched():
+                                res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
+                except OSError:
+                    raise
+                except BaseException as exc:
+                    # the runner returns the streams only when the command ends, so none reach the log here
+                    reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    with contextlib.suppress(OSError):
+                        _append_log(log_path, [f"interrupted: {reason}"])
+                    raise
+                exec_cost_usd = _read_exec_cost_usd(Path(exec_env[EXEC_META_FILE_ENV]))
+        except OSError as exc:
+            # such as a full disk or a command too large to start: the node ends like any failed command
+            with contextlib.suppress(OSError):  # the journal holds the error when the log cannot
                 _append_log(log_path, [f"interrupted: {type(exc).__name__}: {exc}"])
-                err = f"could not run the {len(cmd.encode())}-byte command: {exc}"
-                journal.append(
-                    NodeFailedEvent(
-                        node_id=nid,
-                        task_id=task.id,
-                        end_kind="error",
-                        error=err,
-                        duration_ms=int((time.monotonic() - t0) * 1000),
-                        cmd=rendered,
-                    )
+            what = "set up" if setting_up else "run"
+            err = f"could not {what} the {len(cmd.encode())}-byte command: {exc}"
+            journal.append(
+                NodeFailedEvent(
+                    node_id=nid,
+                    task_id=task.id,
+                    end_kind="error",
+                    error=err,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    cmd=rendered,
                 )
-                return False, {}, err
-            except BaseException as exc:
-                # the runner returns the streams only when the command ends, so none reach the log here
-                reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                _append_log(log_path, [f"interrupted: {reason}"])
-                raise
-            exec_cost_usd = _read_exec_cost_usd(Path(exec_env[EXEC_META_FILE_ENV]))
+            )
+            return False, {}, err
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        _exec_log_result(log_path, res)
+        with contextlib.suppress(OSError):  # the command's result stands without its log
+            _exec_log_result(log_path, res)
         node_out, out_err = _outputs_or_error(
             res.stdout, mod.outputs, mod.optional_outputs, mod.output_enums, mod.output_shapes
         )
         if out_err is None:
             node_out, out_err = settle_or_error(node_out, journal.journaled())
         absent = _absent(mod, node_out, out_err)
+        moved: MovedHeads = {}
+        if res.returncode == 0 and out_err is None:
+            moved, out_err = self._moved_heads_or_error(lane_ws or ws, mod, heads)
         if res.returncode == 0 and out_err is not None:
             journal.append(
                 NodeFailedEvent(
@@ -695,7 +719,7 @@ class NodeMixin(EngineHost):
                     absent=absent,
                     cmd=rendered,
                     exit_code=res.returncode,
-                    **self._moved_heads(lane_ws or ws, mod, heads),
+                    **moved,
                 )
             )
             return True, node_out, None

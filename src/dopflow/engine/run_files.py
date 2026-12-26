@@ -28,6 +28,12 @@ def _safe_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "node"
 
 
+def _lane_readable(path: Path) -> bool:
+    """Whether the lane at `path` is a directory dopflow can enter and list. A node can remove its
+    lane or take these permissions away, and then nothing is read from it. Never raises."""
+    return os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
+
+
 def _write_prompt(run_dir: Path, nid: str, attempt: int, text: str, limit_waits: int = 0) -> str:
     """Write the rendered prompt for one agent node start without ever overwriting an earlier file.
 

@@ -14,6 +14,7 @@ from dopflow.conditions import Clause, Value, parse_condition
 from dopflow.engine.edges import _FAILURE_KEYS, _attempt_findings, _findings_key
 from dopflow.engine.errors import _FlowFailure
 from dopflow.engine.host import EngineHost
+from dopflow.engine.run_files import _lane_readable
 from dopflow.journal import EventJournal, attempt_ref
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.prompt_files import PLACEHOLDER, prompt_files
@@ -417,7 +418,7 @@ def _diff_figures(workspace: Any, ws: Workspace, test_paths: Iterable[str]) -> d
     """`files`, `lines` and `touches_tests` of the lane against its base, from the workspace
     provider's `diff_stats`; None when the provider cannot tell."""
     stats_of = getattr(workspace, "diff_stats", None)
-    stats = stats_of(ws) if stats_of is not None else None
+    stats = stats_of(ws) if stats_of is not None and _lane_readable(ws.path) else None
     if stats is None:
         return None
     patterns = list(test_paths)

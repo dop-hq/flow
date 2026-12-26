@@ -11,6 +11,7 @@ from typing import Any
 from dopflow.engine.context import _nested, render_template
 from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
+from dopflow.engine.run_files import _lane_readable
 from dopflow.engine.run_state import BoardReplay, LiveRun
 from dopflow.journal import (
     AttemptCommentEvent,
@@ -115,7 +116,7 @@ class LandingMixin(EngineHost):
 
     def _head_of(self, ws: Workspace) -> str | None:
         head = getattr(self.workspace, "head", None)
-        return head(ws) if head is not None else None
+        return head(ws) if head is not None and _lane_readable(ws.path) else None
 
     def _resolved_base(self, ws: Workspace) -> RunBase:
         """The base of a starting run, as `ws`, the first workspace cut from it, resolved it."""

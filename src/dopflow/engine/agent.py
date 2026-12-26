@@ -15,7 +15,7 @@ from dopflow.board import SOCKET_ENV, BoardBroker
 from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _session_outputs
-from dopflow.engine.nodes import _deprecated_env, _enforcement
+from dopflow.engine.nodes import MovedHeads, _deprecated_env, _enforcement
 from dopflow.engine.routing import HarnessSwitchMode, NodeStart
 from dopflow.engine.run_files import _node_tmp_dir, _output_dir, _safe_filename, _write_prompt
 from dopflow.engine.run_state import LiveRun
@@ -249,7 +249,13 @@ class AgentMixin(EngineHost):
             prompt_kind = "resume"
 
         log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.jsonl"
-        prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt)
+        # a prompt that cannot be written fails the node once its start is journaled: see `setting_up`
+        prompt_rel: str | None = None
+        prompt_error: OSError | None = None
+        try:
+            prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt)
+        except OSError as exc:
+            prompt_error = exc
 
         sandbox = confining(mod.type, mod.access, self.sandbox)
         withheld = withheld_credentials(mod.type, mod.access, self.withheld)
@@ -305,7 +311,8 @@ class AgentMixin(EngineHost):
                 shutil.rmtree(output_dir, ignore_errors=True)
             write_declared(output_dir, mod.outputs, mod.optional_outputs, mod.output_enums, mod.output_shapes)
 
-        open_output_dir(keep=interrupted_rec is not None and resume_session_id is not None)
+        # whether the next session keeps what the one before it delivered
+        keep_outputs = interrupted_rec is not None and resume_session_id is not None
         if output_dir is not None:
             session_env[OUTPUT_DIR_ENV] = str(output_dir)
 
@@ -336,10 +343,7 @@ class AgentMixin(EngineHost):
         # reset and continues its own session, at most `policy.limit_retries` times per attempt.
         limit_retries = self.router.spec.policy.limit_retries if self.router is not None else 0
         limit_waits = 0
-        with _node_tmp_dir(
-            journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
-        ) as tmp_dir:
-            session_env["TMPDIR"] = str(tmp_dir)
+        with contextlib.ExitStack() as scratch:
             while True:
                 t0 = time.monotonic()
                 sent = prompt
@@ -350,7 +354,24 @@ class AgentMixin(EngineHost):
                     def wrap_argv(argv: list[str], _sb: SandboxProvider = sandbox) -> list[str]:
                         return _sb.wrap(argv, access=mod.access, cwd=ws.path)
 
+                # an operating system error while the session is set up ends the node like one of the
+                # session itself, and leaves through the `finally` that frees the account
+                setting_up = True
                 try:
+                    if prompt_error is not None:
+                        raise prompt_error
+                    open_output_dir(keep=keep_outputs)
+                    if limit_waits:
+                        prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt, limit_waits)
+                        journal_started()
+                    else:
+                        tmp_dir = scratch.enter_context(
+                            _node_tmp_dir(
+                                journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
+                            )
+                        )
+                        session_env["TMPDIR"] = str(tmp_dir)
+                    setting_up = False
                     if sandbox is not None and not getattr(harness, "applies_sandbox", False):
                         err = (
                             f"sandbox '{sandbox.name}' enforces {mod.access}, but harness "
@@ -455,7 +476,13 @@ class AgentMixin(EngineHost):
                 except OSError as exc:
                     # such as a runner that cannot be started: the node ends like any failed session
                     await asyncio.sleep(0)
-                    err = f"harness '{harness.name}' could not run the session on a {len(sent.encode())}-byte prompt: {exc}"
+                    if setting_up:
+                        err = f"could not set up the session: {exc}"
+                    else:
+                        err = (
+                            f"harness '{harness.name}' could not run the session on a "
+                            f"{len(sent.encode())}-byte prompt: {exc}"
+                        )
                     journal.append(
                         NodeFailedEvent(
                             node_id=nid,
@@ -511,10 +538,8 @@ class AgentMixin(EngineHost):
                             reason=f"account limit on {route.account}",
                         )
                 route = new_route
-                open_output_dir(keep=resume_session_id is not None)
+                keep_outputs = resume_session_id is not None
                 log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.{limit_waits}.jsonl"
-                prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt, limit_waits)
-                journal_started()
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         node_out, out_err, channel = _session_outputs(
@@ -524,6 +549,9 @@ class AgentMixin(EngineHost):
             node_out, out_err = settle_or_error(node_out, journal.journaled())
         absent = _absent(mod, node_out, out_err)
         cost_usd, cost_usd_estimated = self._cost_pair(route, res)
+        moved: MovedHeads = {}
+        if res.ok and out_err is None:
+            moved, out_err = self._moved_heads_or_error(lane_ws or ws, mod, heads)
         if res.ok and out_err is not None:
             journal.append(
                 NodeFailedEvent(
@@ -559,7 +587,7 @@ class AgentMixin(EngineHost):
                     outputs=node_out,
                     absent=absent,
                     output_channel=channel,
-                    **self._moved_heads(lane_ws or ws, mod, heads),
+                    **moved,
                 )
             )
             return True, node_out, None
