@@ -9,12 +9,13 @@ from typing import Any
 
 import pytest
 from test_limit_retry import Clock
-from test_resume_prompt import _Run, _two_accounts, _wf
+from test_prompt_artifacts import _ok_exec
+from test_resume_prompt import _Run, _started, _two_accounts, _wf
 
 from dopflow.engine import ExecResult, StepEngine
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
-from dopflow.schema import WorkflowSpec
+from dopflow.schema import PolicySpec, WorkflowSpec
 
 
 def _wf_park(session: str = "resume", *, edge: str | None = None) -> WorkflowSpec:
@@ -113,3 +114,143 @@ def test_resume_after_a_park_continues_the_session_of_the_repair_agent(tmp_path:
     second = r.impl()[1]
     assert second.resume_session_id == "impl-1"
     assert second.prompt.startswith("FOLLOW")
+
+
+def _wf_repair_goto(module: str, edge: str) -> WorkflowSpec:
+    """`gate` parks over `repair`, where a failing `check` jumps to the agent `fix` under `session: <edge>`."""
+    return WorkflowSpec.model_validate(
+        {
+            "name": "repair-goto",
+            "modules": {
+                "gate": {"type": "exec", "cmd": "gate"},
+                "check": {"type": "exec", "cmd": "check"},
+                "fix": {"type": "agent", "requires": "llm(task:standard)", "prompt": "FIX", "session": module},
+                "verify": {"type": "exec", "cmd": "verify"},
+            },
+            "flows": {
+                "build": [{"use": "gate", "on_fail": {"call": "repair", "max": 3, "park": True}}],
+                "repair": [
+                    {"use": "check", "on_fail": {"goto": "fix", "session": edge, "max": 3}},
+                    {"use": "fix"},
+                    {"use": "verify"},
+                ],
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(("module", "edge", "resumed"), [("resume", "fresh", None), ("fresh", "resume", "impl-1")])
+def test_an_edge_session_in_the_called_flow_wins_after_a_park(
+    tmp_path: Path, module: str, edge: str, resumed: str | None
+) -> None:
+    r = _Run(tmp_path, _wf_repair_goto(module, edge), [])
+    runs: dict[str, int] = {}
+
+    async def commands(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        runs[cmd] = runs.get(cmd, 0) + 1
+        fails = cmd == "check" or (cmd == "gate" and runs[cmd] <= 2) or (cmd == "verify" and runs[cmd] == 1)
+        return ExecResult(1 if fails else 0)
+
+    for parks in (True, False):
+        engine = _parking_engine(r)
+        engine.exec_runner = commands
+        outcome = asyncio.run(engine.run(only_task="TASK-41"))
+        assert outcome.ok is not parks, outcome.error
+    assert [q.resume_session_id for q in r.requests] == [None, resumed]
+
+
+def test_resume_after_a_park_knows_the_accounts_of_the_repair_agents_in_start_order(tmp_path: Path) -> None:
+    accounts = {
+        name: {"harness": "claude", "models": {"task": "opus", "repair": "opus", "mend": "opus", "review": "opus"}}
+        for name in ("a", "b", "c")
+    }
+    router = PolicyRouter(
+        PolicySpec.model_validate(
+            {
+                "accounts": accounts,
+                "routes": {
+                    "task:standard": ["a"],
+                    "repair": ["b"],
+                    "mend": ["c"],
+                    "review": {"accounts": ["a", "b", "c"], "after": {"a": ["b"], "b": ["c"], "c": ["a"]}},
+                },
+            }
+        )
+    )
+    agent: dict[str, Any] = {"type": "agent", "prompt": "GO"}
+    wf = WorkflowSpec.model_validate(
+        {
+            "name": "repair-account",
+            "modules": {
+                "impl": {**agent, "requires": "llm(task:standard)"},
+                "gate": {"type": "exec", "cmd": "gate"},
+                "fix": {**agent, "requires": "llm(repair)"},
+                "mend": {**agent, "requires": "llm(mend)"},
+                "check": {"type": "exec", "cmd": "check"},
+                "review": {**agent, "requires": "llm(review)"},
+            },
+            "flows": {
+                "build": [
+                    {"use": "impl"},
+                    {"use": "gate", "on_fail": {"call": "repair", "max": 2, "park": True}},
+                    {"use": "review"},
+                ],
+                "repair": [{"use": "fix"}, {"use": "mend"}, {"use": "check"}],
+            },
+        }
+    )
+    r = _Run(tmp_path, wf, [])
+    outcome = asyncio.run(_parking_engine(r, router).run(only_task="TASK-41"))
+    assert not outcome.ok
+    engine = _parking_engine(r, router)
+    engine.exec_runner = _ok_exec
+    outcome = asyncio.run(engine.run(only_task="TASK-41"))
+    assert outcome.ok, outcome.error
+    assert [s.account for s in _started(outcome) if s.node_type == "agent"] == ["a", "b", "c", "a"]
+
+
+def test_resume_after_a_park_reads_a_repair_agents_kind_from_the_outputs_of_the_parked_repair(tmp_path: Path) -> None:
+    accounts = {name: {"harness": "claude", "models": {"task": "opus", "repair": "opus"}} for name in ("a", "b", "c")}
+    router = PolicyRouter(
+        PolicySpec.model_validate(
+            {
+                "accounts": accounts,
+                "routes": {
+                    "task:standard": ["a"],
+                    "repair": {"accounts": ["a", "b", "c"], "after": {"a": ["b"], "b": ["c"]}},
+                },
+            }
+        )
+    )
+    agent: dict[str, Any] = {"type": "agent", "prompt": "GO"}
+    wf = WorkflowSpec.model_validate(
+        {
+            "name": "repair-kind",
+            "modules": {
+                "impl": {**agent, "requires": "llm(task:standard)"},
+                "gate": {"type": "exec", "cmd": "gate"},
+                "triage": {"type": "exec", "cmd": "triage", "outputs": ["triage.kind"]},
+                "fix": {**agent, "requires": "llm({{triage.kind}})"},
+                "check": {"type": "exec", "cmd": "check"},
+            },
+            "flows": {
+                "build": [{"use": "impl"}, {"use": "gate", "on_fail": {"call": "repair", "max": 3, "park": True}}],
+                "repair": [{"use": "triage"}, {"use": "fix"}, {"use": "check"}],
+            },
+        }
+    )
+    r = _Run(tmp_path, wf, [])
+    for parks, failing in ((True, {"gate": 1, "check": 1}), (False, {"gate": 1})):
+        left = dict(failing)
+
+        async def commands(cmd: str, cwd: Path, env: dict[str, str], left: dict[str, int] = left) -> ExecResult:
+            if cmd == "triage":
+                return ExecResult(0, '```json\n{"triage.kind": "repair"}\n```')
+            left[cmd] = left.get(cmd, 0) - 1
+            return ExecResult(int(left[cmd] >= 0))
+
+        engine = _parking_engine(r, router)
+        engine.exec_runner = commands
+        outcome = asyncio.run(engine.run(only_task="TASK-41"))
+        assert outcome.ok is not parks, outcome.error
+    assert [s.account for s in _started(outcome) if s.step_id == "fix"] == ["b", "b"]

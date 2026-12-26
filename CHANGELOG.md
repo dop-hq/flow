@@ -35,6 +35,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- `dop resume` of a run parked by `on_fail` `park: true` takes up every attempt the park left behind as it passes the failed step, so later `after` routes see the accounts of the called flow's agents, and a `goto` edge's `session` wins also for its target's first attempt since the resume.
+  Migration: none for workflows and journals.
+
 - An attempt that starts a new session, such as under `session: fresh` or after `resume_failed`, ends the use of the node's earlier session, so no later attempt or `dop resume` asks for it when the new session fails before the runner names it.
   `node_started` of the fresh session after `resume_failed` has no `switch_mode`.
   Migration: none for workflows and journals.

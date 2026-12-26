@@ -789,6 +789,8 @@ It ends interrupted: no `run_completed`, no `failure` or `exhausted` transition,
 When the step passes, the flow goes on from it.
 The step's next attempt follows its [`session`](#modules) as a rerun without a park does: with `resume` it continues the latest attempt's session on that attempt's account.
 The same holds for an agent node of the called flow.
+As the resume passes the failed step, it takes up every attempt the park left behind, the called flow's included, in the order they started: their accounts count for later [`after` routes](policy.md#conditional-branches-after-and-fallback-accounts-fallback), also when the step passes and the called flow does not run again.
+A `session` on a `goto` edge taken after the resume wins over the module's also for the target's first attempt since the resume.
 When it fails again, the edge is taken as before and the called flow starts from its first step; rounds taken before the park stay counted, so an edge at its `max` parks the run again at once.
 
 `park` on a `goto` edge or an `on_findings` edge fails validation.

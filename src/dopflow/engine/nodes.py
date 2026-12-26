@@ -218,6 +218,40 @@ class NodeMixin(EngineHost):
                 SnapshotTakenEvent(node_id=nid, task_id=task.id, module=module_name, attempt=attempt, ref=ref)
             )
 
+    def _take_up(
+        self,
+        run: LiveRun,
+        rec: ExecutionRecord,
+        *,
+        attempt: int,
+        mod: ModuleSpec | None,
+        outputs: dict[str, Any],
+    ) -> None:
+        """Leave the route, account history and session of the journaled execution's node as that
+        attempt did. `outputs` are the latest values as that attempt started, which its `requires`
+        reads, and `mod` is None when the workflow no longer declares its module."""
+        nid = rec.node_id
+        nkey = node_key(nid, run.task.id)
+        if rec.route is not None:
+            run.bind_route(nkey, rec.route)
+            if mod is not None and mod.type == "agent":
+                ctx = self._context(
+                    run.task,
+                    fresh=run.fresh,
+                    outputs=outputs,
+                    journal=run.journal,
+                    ws=run.ws,
+                    attempt=(nid.rpartition("/")[2], attempt),
+                    node=(nid, mod),
+                    reruns=run.replay.rerun_attempts(nkey, attempt),
+                )
+                kind, _ = parse_requires(mod.requires, ctx, default_tier=run.task.tier)
+                run.record_account(kind, rec.route.account)
+        if rec.new_session:
+            run.live_sessions.pop(nkey, None)
+        if rec.session_id:
+            run.live_sessions[nkey] = rec.session_id
+
     async def _execute_module(
         self,
         run: LiveRun,
@@ -236,38 +270,21 @@ class NodeMixin(EngineHost):
         nid = f"{flow_name}/{step_id}"
         nkey = node_key(nid, run.task.id)
 
-        def take_up(attempt: int, rec: ExecutionRecord) -> None:
-            """Leave the node's route, account history and session as the journaled attempt did."""
-            if rec.route is not None:
-                run.bind_route(nkey, rec.route)
-                if mod.type == "agent":
-                    ctx = self._context(
-                        run.task,
-                        fresh=run.fresh,
-                        outputs=run.outputs,
-                        journal=run.journal,
-                        ws=run.ws,
-                        attempt=(step_id, attempt),
-                        node=(nid, mod),
-                        reruns=run.replay.rerun_attempts(nkey, attempt),
-                    )
-                    replayed_kind, _ = parse_requires(mod.requires, ctx, default_tier=run.task.tier)
-                    run.record_account(replayed_kind, rec.route.account)
-            if rec.new_session:
-                run.live_sessions.pop(nkey, None)
-            if rec.session_id:
-                run.live_sessions[nkey] = rec.session_id
+        # the latest values as the park's executions saw them; the run takes none of theirs
+        parked = dict(run.outputs)
 
-        def pass_superseded(attempt: int, rec: ExecutionRecord) -> None:
-            take_up(attempt, rec)
-            run.edge_sessions.pop(nkey, None)  # that attempt has taken the edge's `session`
+        def pass_superseded(key: str, attempt: int, rec: ExecutionRecord) -> None:
+            mod = self.workflow.modules.get(rec.module or "")
+            self._take_up(run, rec, attempt=attempt, mod=mod, outputs=parked)
+            _deliver(parked, rec.outputs, rec.absent)
+            run.edge_sessions.pop(key, None)  # that attempt has taken the edge's `session`
 
         attempt, rec = run.next_execution(nkey, passed=pass_superseded)
 
         # Replay check: if this execution already terminated in the journal, skip it.
         interrupted_rec: ExecutionRecord | None = None
         if rec is not None:
-            take_up(attempt, rec)
+            self._take_up(run, rec, attempt=attempt, mod=mod, outputs=run.outputs)
             if rec.terminal is not None:
                 run.edge_sessions.pop(nkey, None)  # this attempt has taken the edge's `session`
                 # a journaled attempt whose comment a stopped run did not post yet posts it now

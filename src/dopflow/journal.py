@@ -2032,6 +2032,10 @@ class ExecutionRecord(BaseModel):
     resume passes it by and runs the node again."""
     spent_rounds: dict[str, int] = Field(default_factory=dict)
     """A superseded execution only: the edge rounds taken up to the park, which stay spent."""
+    park: int | None = None
+    """A superseded execution only: the index in `ReplayLog.parks` of the park that superseded it."""
+    module: str | None = None
+    """The module the execution runs; None for a step without one."""
     retried: bool = False
     """This execution's failure ended a wave run that was resumed: the next one runs it again."""
 
@@ -2062,6 +2066,8 @@ class ReplayLog(BaseModel):
     """
 
     executions: dict[str, list[ExecutionRecord]] = Field(default_factory=dict)
+    parks: list[list[tuple[str, int]]] = Field(default_factory=list)
+    """Per park on a step, the `(node key, attempt)` of every execution it superseded, in start order."""
     edge_counts: dict[str, int] = Field(default_factory=dict)
     initial_edge_counts: dict[str, int] = Field(default_factory=dict)
     switches: dict[str, list[SwitchTakenEvent]] = Field(default_factory=dict)
@@ -2180,10 +2186,16 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
             parked = log.executions.get(node_key(ev.node_id, ev.task_id))
             if parked:
                 first = next(i for i, rec in enumerate(started) if rec is parked[-1])
+                members: list[tuple[str, int]] = []
                 for rec in started[first:]:
                     if rec.task_id == ev.task_id:
                         rec.superseded = True
                         rec.spent_rounds = dict(log.edge_counts)
+                        rec.park = len(log.parks)
+                        key = node_key(rec.node_id, rec.task_id)
+                        attempt = next(n for n, other in enumerate(log.executions[key], 1) if other is rec)
+                        members.append((key, attempt))
+                log.parks.append(members)
                 forget_decisions_after(parked[-1])
         elif isinstance(ev, RunCompletedEvent):
             failing = last_ended if not ev.ok and last_ended is not None and last_ended.terminal == "failed" else None
@@ -2231,6 +2243,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                 ExecutionRecord(
                     node_id=ev.node_id,
                     task_id=ev.task_id,
+                    module=ev.module,
                     route=route,
                     new_session=starts_new_session(ev.switch_mode),
                     log_path=ev.log_path,

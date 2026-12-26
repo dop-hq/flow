@@ -144,6 +144,8 @@ class LiveRun:
     """True for a run that starts, False for one that resumes."""
     cursors: dict[str, int] = field(default_factory=dict)
     """Per node key, which journaled execution the walk is at."""
+    taken_parks: set[int] = field(default_factory=set)
+    """The parks (indexes in `replay.parks`) whose superseded executions the walk has taken up."""
     switch_cursors: dict[str, int] = field(default_factory=dict)
     """Per switch node key, which journaled `switch_taken` event the walk is at."""
     when_cursors: dict[str, int] = field(default_factory=dict)
@@ -199,19 +201,25 @@ class LiveRun:
         return default
 
     def next_execution(
-        self, nkey: str, passed: Callable[[int, ExecutionRecord], None] | None = None
+        self, nkey: str, passed: Callable[[str, int, ExecutionRecord], None] | None = None
     ) -> tuple[int, ExecutionRecord | None]:
         """Advance the walk to the next execution of node `nkey`: its attempt number, and its
         journaled record when the journal holds one. Superseded and retried executions are passed
-        by; their attempt numbers stay taken and their edge rounds stay spent. `passed` is called with
-        the attempt number and record of each superseded one, whose route and session stay the node's."""
+        by; their attempt numbers stay taken and their edge rounds stay spent.
+
+        The first time a superseded execution is passed, `passed` is called with the node key, attempt
+        number and record of every execution its park superseded, of this and other nodes, in start
+        order: their routes and sessions stay their nodes'."""
         history = self.replay.executions.get(nkey, [])
         pos = self.cursors.get(nkey, 0)
         while pos < len(history) and (history[pos].superseded or history[pos].retried):
             for key, count in history[pos].spent_rounds.items():
                 self.edge_counts[key] = max(self.edge_counts.get(key, 0), count)
-            if passed is not None and history[pos].superseded:
-                passed(pos + 1, history[pos])
+            park = history[pos].park
+            if passed is not None and park is not None and park not in self.taken_parks:
+                self.taken_parks.add(park)
+                for key, attempt in self.replay.parks[park]:
+                    passed(key, attempt, self.replay.executions[key][attempt - 1])
             pos += 1
         self.cursors[nkey] = pos + 1
         return pos + 1, history[pos] if pos < len(history) else None
