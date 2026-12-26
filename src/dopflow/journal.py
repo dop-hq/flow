@@ -477,6 +477,7 @@ class NodeStartedEvent(_BaseEvent):
     # `resume`: the follow-up `resume_prompt` went to the continued session; None: the full `prompt`
     # (a journal from before the follow-up reads as full)
     prompt_kind: Literal["resume"] | None = None
+    # `continue` and `park` keep the node's session; anything else starts a new one, see `starts_new_session`
     switch_mode: Literal["continue", "park", "takeover", "restart"] | None = None
     takeover_from: str | None = None
     # the enforcement the node runs under, from the same `confining()` and `withheld_credentials()`
@@ -518,6 +519,11 @@ class StepSilentEvent(_BaseEvent):
             f"{ref} has written nothing since {self.last_write} (limit {self.after_min}m) "
             f"· log {self.log_path}"
         )
+
+
+def starts_new_session(switch_mode: str | None) -> bool:
+    """Whether a `node_started` with `switch_mode` ends the use of the node's earlier session."""
+    return switch_mode not in ("continue", "park")
 
 
 class SessionBoundEvent(_BaseEvent):
@@ -1837,9 +1843,10 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 )
                 if ev.switch_mode in {"takeover", "restart"}:
                     state.sticky_by_node[key] = new_sticky
-                    state.sessions_by_node.pop(key, None)
                 else:
                     state.sticky_by_node.setdefault(key, new_sticky)
+            if starts_new_session(ev.switch_mode):
+                state.sessions_by_node.pop(key, None)
             sticky = state.sticky_by_node.get(key)
             prev_rec = state.nodes.get(key)
             state.nodes[key] = NodeRecord(
@@ -2000,6 +2007,8 @@ class ExecutionRecord(BaseModel):
     task_id: str | None = None
     route: StickyRoute | None = None
     session_id: str | None = None
+    new_session: bool = False
+    """A start of this execution left the node's earlier session behind."""
     log_path: str | None = None
     prompt_kind: Literal["resume"] | None = None
     """`resume` when the execution's latest start sent the follow-up `resume_prompt`."""
@@ -2209,10 +2218,10 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     execs[-1].reopen()
             if execs and execs[-1].terminal is None:
                 # a restart of an interrupted execution continues it (or takes it over)
-                if ev.switch_mode in {"takeover", "restart"} and route is not None:
-                    execs[-1].route = route
+                if starts_new_session(ev.switch_mode):
+                    execs[-1].new_session = True
                     execs[-1].session_id = None
-                elif execs[-1].route is None:
+                if execs[-1].route is None or (ev.switch_mode in {"takeover", "restart"} and route is not None):
                     execs[-1].route = route
                 if ev.log_path:
                     execs[-1].log_path = ev.log_path
@@ -2223,6 +2232,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     node_id=ev.node_id,
                     task_id=ev.task_id,
                     route=route,
+                    new_session=starts_new_session(ev.switch_mode),
                     log_path=ev.log_path,
                     prompt_kind=ev.prompt_kind,
                 )

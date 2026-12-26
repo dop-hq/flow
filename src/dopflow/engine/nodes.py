@@ -253,6 +253,8 @@ class NodeMixin(EngineHost):
                     )
                     replayed_kind, _ = parse_requires(mod.requires, ctx, default_tier=run.task.tier)
                     run.record_account(replayed_kind, rec.route.account)
+            if rec.new_session:
+                run.live_sessions.pop(nkey, None)
             if rec.session_id:
                 run.live_sessions[nkey] = rec.session_id
 

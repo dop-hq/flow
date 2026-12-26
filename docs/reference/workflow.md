@@ -140,6 +140,7 @@ Module keys:
 - `session`: `fresh` (default) starts a new session per attempt; `resume` continues the node's previous session whenever the node runs again in the run.
   A `session` on the `goto` edge that sends the flow back to the node wins over the module's for that attempt ([Edges and loops](#edges-and-loops)).
   A first attempt has no previous session and starts a new one.
+  An attempt that starts a new session ends the use of the earlier one, also when it fails before the runner names its session: a later attempt continues only a session named since then, and else starts a new one with the full `prompt`.
   A session belongs to its harness and account, so a node that moves to another one (`--harness`, a takeover or restart after an account limit) starts a new session.
 - `residual_findings`: what happens to the findings an `on_findings` loop of this review leaves open (below `min_severity`, with `actionable: false`, or still open when it ends with `exhausted: pass`).
   `note` (default) posts them as one board note at the end of the run; `ignore` leaves them in the journal only.

@@ -35,6 +35,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- An attempt that starts a new session, such as under `session: fresh` or after `resume_failed`, ends the use of the node's earlier session, so no later attempt or `dop resume` asks for it when the new session fails before the runner names it.
+  `node_started` of the fresh session after `resume_failed` has no `switch_mode`.
+  Migration: none for workflows and journals.
+
 - The agents of the example workflows and of the `dop init` starter read the failed step and its output (`{{failure.node}}`, `{{failure.error}}`).
   In the pull request recipe a failed `pr view` or `git fetch` parks the unit instead of starting an agent, and a merge conflict names its files.
   Migration: a project made with `dop init` adds the "Failure to fix" section of the starter's `prompts/implement.md` to its own prompt.

@@ -160,7 +160,8 @@ class LiveRun:
     rounds (seeded on fresh and resumed passes alike), and a resume re-takes the journaled edges on
     top of them so `max` holds across resumes and across runs."""
     live_sessions: dict[str, str] = field(default_factory=dict)
-    """Per node key, the latest session on the node's route."""
+    """Per node key, the latest session on the node's route, bound since the node's last start of a new
+    session."""
     live_routes: dict[str, StickyRoute] = field(default_factory=dict)
     route_history: list[tuple[str, str | None]] = field(default_factory=list)
     """`(kind, account)` of each agent node that ran or replayed in this run, in execution order."""

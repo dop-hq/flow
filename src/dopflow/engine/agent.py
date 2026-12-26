@@ -31,6 +31,7 @@ from dopflow.journal import (
     node_key,
     session_totals,
     session_usage,
+    starts_new_session,
 )
 from dopflow.outputs import OUTPUT_DIR_ENV, write_declared
 from dopflow.protocols import (
@@ -262,6 +263,8 @@ class AgentMixin(EngineHost):
 
         def journal_started() -> None:
             run.bind_route(nkey, route)
+            if starts_new_session(switch_mode):
+                live_sessions.pop(nkey, None)
             run.record_account(kind, route.account)
             journal.append(
                 NodeStartedEvent(
@@ -448,6 +451,7 @@ class AgentMixin(EngineHost):
                             broker.reload_prior()
                             # the session is gone, so the fresh one gets the full prompt, never the follow-up
                             prompt, prompt_kind = base_prompt, None
+                            switch_mode, takeover_from = None, None
                             fresh_prompt = _handover_prompt(
                                 prompt,
                                 old_harness=route.harness,
