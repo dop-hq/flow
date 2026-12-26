@@ -52,6 +52,7 @@ from dopflow.compare import CompareError, merge_journals, render_compare, wave_t
 from dopflow.compare import compare as compare_runs
 from dopflow.compare_html import render_html
 from dopflow.diagram import to_html, to_mermaid
+from dopflow.diff_command import diff_command
 from dopflow.engine import (
     EmptyWave,
     HarnessSwitchMode,
@@ -4334,6 +4335,9 @@ def findings_view_command(
         )
         return
     run_view_tui(target, records, initial_filter=status_filter, initial_search=search)
+
+
+app.command("diff")(diff_command)
 
 
 def _mount_plugin_commands(target: typer.Typer) -> None:

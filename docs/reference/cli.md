@@ -363,6 +363,19 @@ dop audit [OPTIONS] {rev}
 - `--json`: Print the audit as JSON
 - `--feedback`: Feedback file with human verdicts (default: $DOP_FEEDBACK, else paths.feedback of the policy)
 
+## `dop diff`
+
+Print what a run has changed so far, as Markdown: a file list with line counts, then one diff block per file. An unfinished run shows its lane against the base it started from: commits, uncommitted and new files together. A landed run shows its landed commit, as does a run whose lane is gone. Exits 1 with a message when there is neither. Only reads, so an agent may be working in the lane.
+
+```text
+dop diff [OPTIONS] {run_id}
+```
+
+- `run_id`: The run, as `dop status` and `dop report` name it
+- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy)
+- `--repo`: Repo the run's lane belongs to
+- `--policy`: policy.yaml that places runs and lanes (default: the one in effect)
+
 ## `dop wave`
 
 Change the units and start order of a running wave's pool.

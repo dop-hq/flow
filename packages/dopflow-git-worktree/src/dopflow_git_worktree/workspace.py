@@ -8,6 +8,7 @@ such a snapshot, for read-only nodes whose writes must not reach the lane.
 
 Invariants:
 - never `git stash` (the stash list is shared across worktrees);
+- showing a diff only reads: a temporary index and object directory take what git has to write;
 - keeping only ever *creates* refs (`git update-ref <ref> <sha> ""` fails on an existing ref);
 - a reset (`reset --hard` + `clean -fd`) happens only after keeping succeeded;
 - a restore changes the lane only after keeping succeeded, as a reset does;
@@ -28,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from dopflow.plugin import LaneRelease, Workspace
+from dopflow.plugin import FileChange, LaneDiff, LaneRelease, Workspace
 
 KEEP_PREFIX = "refs/dop/kept"
 _LEGACY_KEEP_PREFIX = "refs/dop/parked"
@@ -96,7 +97,7 @@ class GitWorktreeProvider:
     """`WorkspaceProvider` creating one git worktree per lane under `<repo>/.dopflow/worktrees/`."""
 
     name = "git-worktree"
-    contract_version = "4.6"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.7"  # dopflow.plugin contract this adapter is built against
 
     def __init__(
         self,
@@ -397,6 +398,69 @@ class GitWorktreeProvider:
         except GitError:
             return None
         return _numstat(out)
+
+    def lane_diff(self, lane: str, base_commit: str | None, base_name: str | None) -> LaneDiff | None:
+        """The lane's commits, uncommitted and new files against the base its run started from
+        (the fork from `base_name` after a rebase onto it); None without a worktree of the lane."""
+        path = self.lane_path(lane)
+        if not (path.is_dir() and path.resolve() in self._registered_worktrees()):
+            return None
+        head = self.rev_parse("HEAD", path)
+        start = self.rev_parse(base_commit, path) if base_commit else None
+        fork = (self._out(["merge-base", "HEAD", base_name], path) if base_name else None) or None
+        # a fork that is HEAD says the base holds the whole lane, which tells nothing about its start
+        rebased = fork is not None and fork != head and start is not None
+        if rebased and self._run(["merge-base", "--is-ancestor", str(start), str(fork)], path).returncode == 0:
+            start = fork
+        base = start or fork
+        if base is None:
+            raise GitError(f"the base of the lane {path} does not resolve")
+        with tempfile.TemporaryDirectory(prefix="dop-diff-") as tmp:
+            objects = _read_git(["rev-parse", "--path-format=absolute", "--git-path", "objects"], path).strip()
+            index = Path(_read_git(["rev-parse", "--path-format=absolute", "--git-path", "index"], path).strip())
+            copy = Path(tmp) / "index"
+            if index.is_file():
+                # with its mtime: git compares it with a file's to tell a change within one second
+                shutil.copy2(index, copy)
+            (Path(tmp) / "objects").mkdir()
+            env = {
+                "GIT_INDEX_FILE": str(copy),
+                "GIT_OBJECT_DIRECTORY": str(Path(tmp) / "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+            }
+            # a file the agent removes or locks meanwhile must not cost the rest of the diff
+            added = _git_bytes(["add", "-A", "--ignore-errors"], path, env)
+            problem = added.stderr.decode("utf-8", "replace").strip() if added.returncode != 0 else ""
+            return self._diff_of(base, None, path, env, problem=problem)
+
+    def commit_diff(self, commit: str) -> LaneDiff | None:
+        """`commit` against its first parent; None when the repository does not hold it."""
+        sha = self.rev_parse(commit)
+        if sha is None:
+            return None
+        parent = self.rev_parse(f"{sha}^1") or _read_git(["hash-object", "-t", "tree", os.devnull], self.repo).strip()
+        subject = _read_git(["log", "-1", "--format=%s", sha, "--"], self.repo).strip()
+        return self._diff_of(parent, sha, self.repo, {}, subject=subject)
+
+    def _diff_of(
+        self, base: str, target: str | None, cwd: Path, env: dict[str, str], *, subject: str = "", problem: str = ""
+    ) -> LaneDiff:
+        """`base` against `target`, or against the index of `env` when `target` is None."""
+        ends = [base, target] if target else ["--cached", base]
+        flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--submodule=short"]
+        numstat = _read_git(["diff", *flags, "--numstat", "-z", *ends, "--"], cwd, env)
+        files = []
+        for record in filter(None, numstat.split("\0")):
+            added, deleted, path = record.split("\t", 2)
+            files.append(
+                FileChange(
+                    path=path,
+                    added=int(added) if added.isdigit() else None,
+                    deleted=int(deleted) if deleted.isdigit() else None,
+                )
+            )
+        patch = _read_git(["diff", *flags, "--src-prefix=a/", "--dst-prefix=b/", *ends, "--"], cwd, env)
+        return LaneDiff(base=base, files=files, patch=patch, subject=subject, problem=problem)
 
     def commit_stats(self, ws: Workspace, since: str, head: str) -> list[tuple[str, int, int]] | None:
         """`(path, added, deleted)` per file the commits from `since` to `head` change (a binary file
@@ -704,6 +768,35 @@ class GitWorktreeProvider:
                 reason=f"removed worktree {path}; kept branch {branch}: {deleted.stderr.strip()}",
             )
         return LaneRelease(released=True, reason=f"removed worktree {path} and branch {branch}, merged into {base}")
+
+
+_READ_ONLY = ("core.hooksPath=/dev/null", "core.fsmonitor=false", "core.splitIndex=false", "core.quotePath=false")
+"""Settings under which a reading command runs no hook and no monitor and writes no shared index."""
+
+
+def _git_bytes(args: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+    """`git args` without optional locks; output as bytes, as a file may hold any."""
+    return subprocess.run(
+        ["git", *(part for setting in _READ_ONLY for part in ("-c", setting)), *args],
+        cwd=str(cwd),
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", **(env or {})},
+        capture_output=True,
+        check=False,
+        start_new_session=True,
+    )
+
+
+def _read_git(args: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> str:
+    """The output of `git args` as text, its line breaks as they are.
+
+    Raises:
+        GitError: the command failed.
+    """
+    proc = _git_bytes(args, cwd, env)
+    if proc.returncode != 0:
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-5:]
+        raise GitError(f"git {' '.join(args)} failed: {' | '.join(tail)}")
+    return proc.stdout.decode("utf-8", "replace")
 
 
 _CHECKOUT_KEY = "Dop-Checkout"

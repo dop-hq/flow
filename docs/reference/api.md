@@ -31,6 +31,8 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - TaskSpec
         - CreatedTask
         - Workspace
+        - FileChange
+        - LaneDiff
         - RateWindow
         - SessionRequest
         - TokenUsage

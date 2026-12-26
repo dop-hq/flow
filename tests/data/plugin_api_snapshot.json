@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.6",
+  "contract_version": "4.7",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -503,6 +503,25 @@
       },
       "kind": "model"
     },
+    "FileChange": {
+      "fields": {
+        "added": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "deleted": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "path": {
+          "required": true,
+          "type": "str"
+        }
+      },
+      "kind": "model"
+    },
     "HUMAN_MARKER": {
       "kind": "constant",
       "value": "'(human)'"
@@ -531,6 +550,35 @@
           "default": "None",
           "required": false,
           "type": "str | None"
+        }
+      },
+      "kind": "model"
+    },
+    "LaneDiff": {
+      "fields": {
+        "base": {
+          "required": true,
+          "type": "str"
+        },
+        "files": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[dopflow.protocols.FileChange]"
+        },
+        "patch": {
+          "default": "''",
+          "required": false,
+          "type": "str"
+        },
+        "problem": {
+          "default": "''",
+          "required": false,
+          "type": "str"
+        },
+        "subject": {
+          "default": "''",
+          "required": false,
+          "type": "str"
         }
       },
       "kind": "model"

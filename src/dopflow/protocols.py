@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.6"
+CONTRACT_VERSION = "4.7"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -164,6 +164,29 @@ class Workspace(BaseModel):
     base_name: str | None = None
     base_dir: Path | None = None
     env: dict[str, str] = Field(default_factory=dict)
+
+
+class FileChange(BaseModel):
+    """One file of a `LaneDiff`; `added` and `deleted` are None for a binary file."""
+
+    path: str
+    added: int | None = None
+    deleted: int | None = None
+
+
+class LaneDiff(BaseModel):
+    """What a lane or a commit changes, as `dop diff` shows it.
+
+    `base` is the commit compared against, `patch` the unified diff with one `diff --git` section per
+    change and no content of binary files, `subject` the subject of a shown commit and `problem`
+    what the provider could not read, so the diff lacks it.
+    """
+
+    base: str
+    files: list[FileChange] = Field(default_factory=list)
+    patch: str = ""
+    subject: str = ""
+    problem: str = ""
 
 
 class RateWindow(BaseModel):
@@ -412,7 +435,15 @@ class WorkspaceProvider(Protocol):
     such a node on a provider without them. `diff_stats(ws)` (optional) returns `[(path, added,
     deleted)]` per file the lane changed since it forked from its base, or None when it cannot
     tell; the engine builds `diff.files`, `diff.lines` and `diff.touches_tests` from it, and a
-    provider without it leaves them to a node's outputs. `commit_stats(ws, since, head)` (optional)
+    provider without it leaves them to a node's outputs. `lane_diff(lane, base_commit, base_name)`
+    and `commit_diff(commit)` (optional, together) serve `dop diff`: `lane_diff` returns the
+    `LaneDiff` of the lane's commits, uncommitted and new files against the commit its run started on
+    (`base_commit`, else where the lane forks from `base_name`; after a rebase onto a moved
+    `base_name`, the new fork), or None when there is no such lane; `commit_diff` returns that of a
+    commit against its first parent, or None when the repository lacks it. Both only read: they leave
+    the lane's index, files and the repository's objects as they are and take no lock, as an agent
+    may be working in the lane. A provider without them cannot show a diff.
+    `commit_stats(ws, since, head)` (optional)
     returns `[(path, added, deleted)]` per file the commits from `since` to `head` change, or None
     when `head` does not build on `since` or the provider cannot tell; the engine journals their sum
     as a node's `commit_size` when the node ends, and a provider without it journals none.

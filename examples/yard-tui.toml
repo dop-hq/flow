@@ -31,6 +31,12 @@ detail = { command = ["dop", "report", "{run_id}"], format = "markdown" }
 refresh = 5
 
 [[views.actions]]
+key = "D"
+label = "Lane diff"
+run = ["dop", "diff", "{run_id}"]
+show = "markdown"
+
+[[views.actions]]
 key = "c"
 label = "Ask agent"
 chat = "Unit {id} (run {run_id}) is {status} at {current_node}. Inspect it with `dop report {run_id}` and explain what is happening."

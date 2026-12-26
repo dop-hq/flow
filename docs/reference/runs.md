@@ -1,7 +1,7 @@
 # Runs
 
 Every `dop run` and `dop resume` writes a run directory.
-The commands that read runs write nothing: `dop status`, `dop tail`, `dop report` and `dop audit`.
+The commands that read runs write nothing: `dop status`, `dop tail`, `dop report`, `dop diff` and `dop audit`.
 
 ## Run ids
 
@@ -254,7 +254,7 @@ Without a live scheduler the object describes the latest run with `live: false`:
 For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
 With no runs it prints the same keys with `null` values and empty lists, and exits 0.
 
-[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
+[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail, and [`dop diff <run_id>`](#dop-diff) on the key `D`), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
 Its `[context]` header reads `dop status --json --context` for pipeline stages, scheduler counts, optional burst profile and spend, and host load.
 `dop init` writes this manifest to `.dopflow/yard-tui.toml` of a project ([policy.md](policy.md#dop-init)); start `yard-tui --manifest .dopflow/yard-tui.toml`.
 Its `cwd = ".."` is relative to the manifest and names the project root, where the commands run and find the runs directory.
@@ -518,6 +518,30 @@ A prompt that is no longer in the run directory lists as `prompt: gone`, and pri
 Each step prints as a Markdown block of its own, and a long tool output shows its first 6 and last 12 lines unless `--full` is given.
 Starts of one attempt that wrote to the same log print together.
 The command prints what the log holds now; `dop tail` follows a running session.
+
+## dop diff
+
+`dop diff <run_id>` shows what a run has changed: whether a running or parked unit is on the right way shows best there.
+It prints Markdown: what is compared, a file list with line counts, then one `diff` block per file.
+
+| The run | `dop diff` shows |
+|---|---|
+| has its lane and has not completed with a landing | the lane: commits, uncommitted and new files together, ignored files left out |
+| completed and landed | its landed commit |
+| has no lane of its own any more, and landed | its landed commit |
+| has neither | a message, exit code 1 |
+
+The lane is compared with the commit the run's first start cut it from, after a rebase onto a moved base with the new fork point, so the base's own commits stay out.
+A later run of the same task takes the lane over; the earlier run has no lane of its own from then on.
+The landed commit is the one the base stood on after the run's last landing, shown against its first parent; commits landed before it in the same run are not part of the output.
+
+`<run_id>` names a run of the runs directory, never a path.
+The command only reads, so an agent may be working in the lane: it builds the diff in a temporary index and object directory and takes no lock.
+`--repo` names the repository (default: the current directory), and its workspace provider reads the lane; `dir` has no diff.
+
+The diff is outside text: control characters are removed, and each code block's fence is longer than any run of backticks in it.
+A binary file is listed as `binary` without content.
+The blocks hold at most 3000 lines and 200000 characters, then a line says how many diff lines are not shown; the file list names at most 500 files.
 
 ## dop report
 

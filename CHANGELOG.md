@@ -6,6 +6,14 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ## [Unreleased]
 
+### Added
+
+- `dop diff <run_id>` shows what a run has changed: its lane against the base of the run, or its landed commit.
+  The `dop init` manifest and `examples/yard-tui.toml` open it on the key `D` of the Scheduler view.
+  Migration: add the action to an existing manifest.
+- `WorkspaceProvider` gains the optional methods `lane_diff(lane, base_commit, base_name)` and `commit_diff(commit)`, and `dopflow.plugin` exports `LaneDiff` and `FileChange`.
+  `CONTRACT_VERSION` is `4.7` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.6` keep loading.
+
 ### Breaking
 
 - `dop reset` reads the workflow's task board to resolve the id, so it needs the workflow file.
