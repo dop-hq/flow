@@ -14,10 +14,13 @@ def main(argv: list[str]) -> int:
     with log.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(argv) + "\n")
     if (store / "fail").exists():
-        print("forge exploded", file=sys.stderr)
-        return 1
+        # the file names the subcommand that fails (empty: all), then exit code and stderr
+        fault = json.loads((store / "fail").read_text(encoding="utf-8"))
+        if fault["sub"] in ("", argv[1]):
+            sys.stderr.write(fault["stderr"])
+            return fault["code"]
     if not pr_file.exists():
-        print("no pull requests found for branch", file=sys.stderr)
+        print(f'no pull requests found for branch "{argv[2]}"', file=sys.stderr)  # as gh words it
         return 1
     pr = json.loads(pr_file.read_text(encoding="utf-8"))
     cmd = argv[:2]

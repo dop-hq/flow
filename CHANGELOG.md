@@ -35,6 +35,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- `pr-live` skips an event while the land branch has no pull request, where each such event was journaled as `notifier_failed`; every other forge failure is journaled as before.
+  Migration: a custom `DOP_FORGE_CMD` reports a branch without a pull request with exit code 1 and `no pull requests found for branch "<branch>"` on stderr, as `gh` does.
+
 - `dop run --only` and `dop reset` take any spelling of a task id the board knows, such as `task-7` for `TASK-7`, and name the task as the board spells it, so `dop resume`, `dop run --only` and a pending reset find the run.
   `dop reset` refuses an id the board does not know.
   Migration: close an interrupted run journaled under another spelling with `dop close <run-id>`, and run `dop reset` again for a reset recorded under one.
