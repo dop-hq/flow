@@ -152,7 +152,7 @@ def prompt_text(mod: ModuleSpec, workflow_dir: Path) -> str | None:
     workflow directory, else the `prompt` value itself. None for a module without a prompt."""
     if not mod.prompt:
         return None
-    file = next(prompt_files(mod.prompt, (workflow_dir,)), None)
+    file = next(prompt_files(mod.prompt, (workflow_dir,), template=mod.prompt), None)
     return mod.prompt if file is None else file.read_text(encoding="utf-8")
 
 
@@ -373,7 +373,7 @@ def validate_workflow(
                 continue
             missing = (
                 f"; its prompt file '{target_mod.prompt}' does not exist next to the workflow"
-                if not any(prompt_files(target_mod.prompt or "", (workflow_dir,)))
+                if not any(prompt_files(target_mod.prompt or "", (workflow_dir,), template=target_mod.prompt or ""))
                 else ""
             )
             hint = f"{{{{{key}}}}} or {{{{history.{key}}}}}"

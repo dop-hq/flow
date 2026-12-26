@@ -16,15 +16,12 @@ from dopflow.engine.errors import _FlowFailure
 from dopflow.engine.host import EngineHost
 from dopflow.journal import EventJournal, attempt_ref
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
-from dopflow.prompt_files import prompt_files
+from dopflow.prompt_files import PLACEHOLDER, prompt_files
 from dopflow.protocols import ChecklistItem, Task, Workspace
 from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec
 from dopflow.unit_plan import details_of
 
 log = logging.getLogger(__name__)
-
-_MUSTACHE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
-
 
 _SNAPSHOT_REF = re.compile(r"\{\{\s*snapshots\.([A-Za-z0-9_-]+)\s*\}\}")
 
@@ -104,7 +101,7 @@ def render_template(
         text_val = json.dumps(val, ensure_ascii=False) if isinstance(val, list | dict) else str(val)
         return quote(text_val) if quote else text_val
 
-    return _MUSTACHE.sub(_sub, text)
+    return PLACEHOLDER.sub(_sub, text)
 
 
 class UnproducedOutput(LookupError):
@@ -592,7 +589,7 @@ class ContextMixin(EngineHost):
                 continue
             rendered_ref = render_template(ref, ctx)
             texts += [ref, rendered_ref]
-            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, self._prompt_bases(mod, cwd))]
+            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, self._prompt_bases(mod, cwd), template=ref)]
         return texts
 
     def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:
@@ -614,5 +611,5 @@ class ContextMixin(EngineHost):
         ref = mod.resume_prompt if resume else mod.prompt
         assert ref is not None
         rendered_ref = render_template(ref, ctx)
-        file = next(prompt_files(rendered_ref, self._prompt_bases(mod, cwd)), None)
+        file = next(prompt_files(rendered_ref, self._prompt_bases(mod, cwd), template=ref), None)
         return rendered_ref if file is None else render_template(file.read_text(encoding="utf-8"), ctx)

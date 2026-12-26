@@ -29,19 +29,18 @@ def _prompt_bytes(
 ) -> bytes | None:
     """Raw content of `mod`'s prompt file (its `resume_prompt` file with `resume`), read from the
     same base directories `_resolve_prompt` searches; None when the module has no such file on disk."""
-    ref = prompt_ref if prompt_ref is not None else (mod.resume_prompt if resume else mod.prompt)
+    template = (mod.resume_prompt if resume else mod.prompt) or ""
+    ref = prompt_ref if prompt_ref is not None else template
     if not ref:
         return None
     bases: tuple[Path, ...] = (
         (cwd, workflow_dir) if (mod.prompt_source == "lane" and cwd is not None) else (workflow_dir,)
     )
-    for base in bases:
-        try:
-            for file in prompt_files(ref, (base,)):
-                return file.read_bytes()
-        except OSError:
-            continue
-    return None
+    try:
+        file = next(prompt_files(ref, bases, template=template), None)
+        return None if file is None else file.read_bytes()
+    except OSError:
+        return None
 
 
 def _unset_fields(mod: ModuleSpec) -> set[str]:

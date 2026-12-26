@@ -35,6 +35,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A `prompt` or `resume_prompt` value with a placeholder reads a file only inside the module's prompt directories or the folder its literal text before the first placeholder names; any other rendered value is sent as text, so task text cannot name a file elsewhere or stop a run with a path without access.
+  Migration: a workflow whose placeholder chooses a file elsewhere, such as `prompt: "{{task.prompt_path}}"` with an absolute path, moves the file into the workflow directory or writes the folder before the placeholder.
+
 - `pr-live` skips an event while the land branch has no pull request, where each such event was journaled as `notifier_failed`; every other forge failure is journaled as before.
   Migration: a custom `DOP_FORGE_CMD` reports a branch without a pull request with exit code 1 and `no pull requests found for branch "<branch>"` on stderr, as `gh` does.
 

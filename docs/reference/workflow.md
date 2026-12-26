@@ -556,6 +556,14 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 
 A `prompt` or `resume_prompt` value that names an existing file is read from that file.
 Any other value is the prompt text itself, of any length.
+A relative path starts at the workflow directory, and with `prompt_source: lane` at the lane worktree first.
+A value without a placeholder is the author's, so it names a file anywhere, also by an absolute path or one with `..`.
+A value with a placeholder may hold task text, so it names only a file that lies, with `..` and links resolved, in one of these places:
+
+- the workflow directory, or the lane worktree with `prompt_source: lane`;
+- the folder that the literal text before the first placeholder names, such as `../shared` in `../shared/split-{{unit.id}}.md`.
+
+Every other rendered value is the prompt text, also one that names a path dopflow cannot examine, such as one below a directory without access.
 The rendered prompt may be of any size the runner accepts.
 Linux caps one argument of a process at 128 KiB, so the `claude` and `agy` adapters pass a prompt of 131072 bytes or more on stdin: `claude -p` reads it as is, and `agy` reads it as one `--input-format stream-json` user message.
 A runner adapter that cannot pass such a prompt fails the node with an error that names the prompt's size.
