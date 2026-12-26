@@ -13,6 +13,7 @@ from dopflow.journal import (
     NodeStartedEvent,
     NodeWaitingEvent,
     SessionBoundEvent,
+    SwitchTakenEvent,
     WhenEvaluatedEvent,
     build_replay_log,
     node_key,
@@ -95,6 +96,26 @@ def test_a_park_passes_by_from_the_last_execution_of_the_parked_step() -> None:
     assert [rec.superseded for rec in replay.executions[KEY]] == [False, True]
     assert [rec.superseded for rec in replay.executions[node_key("build/check", "T-1")]] == [False]
     assert replay.whens == {when_key("build/check", "T-1", None): [holds]}
+
+
+def _switched(value: str, step_id: str = "pick", task_id: str = "T-1") -> SwitchTakenEvent:
+    return SwitchTakenEvent(
+        node_id=f"build/{step_id}",
+        task_id=task_id,
+        flow="build",
+        step_id=step_id,
+        by="kind",
+        value=value,
+        target=f"flow-{value}",
+    )
+
+
+def test_a_park_passes_by_only_the_switches_its_task_took_after_the_parked_step_started() -> None:
+    before, other = _switched("a", "outer"), _switched("a", task_id="T-2")
+    replay = build_replay_log(
+        [before, _started(), _started(task_id="T-2"), _switched("a"), other, _completed(task_id="T-2"), *_parked()]
+    )
+    assert replay.switches == {node_key("build/outer", "T-1"): [before], node_key("build/pick", "T-2"): [other]}
 
 
 @pytest.mark.parametrize("switch_mode", ["takeover", "restart"])

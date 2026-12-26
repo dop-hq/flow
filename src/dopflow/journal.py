@@ -2072,10 +2072,12 @@ class ReplayLog(BaseModel):
     edge_counts: dict[str, int] = Field(default_factory=dict)
     initial_edge_counts: dict[str, int] = Field(default_factory=dict)
     switches: dict[str, list[SwitchTakenEvent]] = Field(default_factory=dict)
+    """The `switch_taken` events per node key, in the order the walk decided them."""
     whens: dict[str, list[WhenEvaluatedEvent]] = Field(default_factory=dict)
-    """The `when_evaluated` events per `when_key`, in the order the walk decided them. Those of a
-    superseded or retried execution that were decided after it started are left out: its next attempt
-    decides anew."""
+    """The `when_evaluated` events per `when_key`, in the order the walk decided them.
+
+    `switches` and `whens` leave out the decisions of a task taken after a superseded or retried
+    execution of it started: its next attempt decides anew."""
 
     def rerun_attempts(self, key: str, attempt: int) -> list[int]:
         """The failed attempts directly before attempt `attempt` of `key` that it runs again, in
@@ -2176,7 +2178,8 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     last_ended: ExecutionRecord | None = None  # the execution that terminated last
     failing: ExecutionRecord | None = None  # the failed execution that ended the run
     started: list[ExecutionRecord] = []  # every execution, in start order
-    decided: list[tuple[int, WhenEvaluatedEvent]] = []  # every decision, with how many executions had started
+    # every `when:` and switch decision, with how many executions had started
+    decided: list[tuple[int, WhenEvaluatedEvent | SwitchTakenEvent]] = []
 
     def forget_decisions_after(execution: ExecutionRecord) -> None:
         first = next(i for i, rec in enumerate(started) if rec is execution)
@@ -2284,12 +2287,13 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
         elif isinstance(ev, EdgeTakenEvent):
             ck = f"{node_key(ev.node_id, ev.task_id)}:{ev.edge}"
             log.edge_counts[ck] = max(log.edge_counts.get(ck, 0), ev.count)
-        elif isinstance(ev, SwitchTakenEvent):
-            log.switches.setdefault(node_key(ev.node_id, ev.task_id), []).append(ev)
-        elif isinstance(ev, WhenEvaluatedEvent):
+        elif isinstance(ev, SwitchTakenEvent | WhenEvaluatedEvent):
             decided.append((len(started), ev))
     for _, ev in decided:
-        log.whens.setdefault(when_key(ev.node_id, ev.task_id, ev.edge), []).append(ev)
+        if isinstance(ev, SwitchTakenEvent):
+            log.switches.setdefault(node_key(ev.node_id, ev.task_id), []).append(ev)
+        else:
+            log.whens.setdefault(when_key(ev.node_id, ev.task_id, ev.edge), []).append(ev)
     for execs in log.executions.values():
         if execs and execs[-1].retried:  # the rerun has not started yet
             execs.append(execs[-1].retry())

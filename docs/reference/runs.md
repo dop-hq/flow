@@ -152,7 +152,7 @@ A resumed run continues in the journaled target flow without repeating finished 
 
 Each decision of a step's or an edge's `when` journals `when_evaluated`: `node_id`, `flow`, `step_id`, `edge` (`on_fail` or `on_findings`, absent for the step's own `when`), `when` (the expression), `holds`, and `forced`, true when it holds without being evaluated ([workflow.md](workflow.md#when-a-condition-is-decided)).
 A resumed run reads the decisions back in order and evaluates a `when` only where the journal holds none.
-The next attempt of a step that parked the run, or of a node that failed a resumed wave, decides anew whatever was decided after the earlier attempt started.
+The next attempt of a step that parked the run, or of a node that failed a resumed wave, decides anew every `when` and `switch` decided after the earlier attempt started.
 
 Each live board write from an agent session through `dop board` ([tasks.md](tasks.md#agent-board-channel)) journals a `board_write` event (`node_id`, `task_id`, `attempt`, `op`, `target_task_id`, `request_key`, `result`, `labels_dropped`, `ok` and `error` when failed).
 When an interrupted execution resumes, the broker matches incoming requests by `op` and `request_key` against the execution's successful `board_write` events and returns the recorded `result` without repeating the write on the board.

@@ -336,6 +336,7 @@ Keys of a `switch` step:
 A `switch` step takes no other key.
 Reading `by` before any node produced it fails the flow.
 The engine journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before the chosen flow's first node; a resumed run continues in the journaled target flow.
+A `switch` reached again by the next attempt of a [parked step](#parking-on-a-failed-step), or of a node that failed a resumed wave, chooses its flow from the output of that pass.
 `dop plan` lists the switch step and walks each case flow; `dop diagram` draws it as a diamond with edges labelled by the values that lead to each flow.
 
 ## Pools and waves
