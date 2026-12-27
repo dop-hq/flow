@@ -17,7 +17,7 @@ import pytest
 from pm_runs import gate_workflow, make_project, run_task
 
 from dopflow.plugin import UnitEnded
-from dopflow_pm import evidence, slack
+from dopflow_pm import evidence, slack, spool
 from dopflow_pm.config import PmConfig, SlackConfig
 from dopflow_pm.daemon import DaemonError, PmDaemon, PmService
 from dopflow_pm.evidence import ProposedAction
@@ -240,13 +240,11 @@ def test_events_spooled_while_the_daemon_was_down_reach_slack_once(
         notifier.notify(_failed("while-up"))  # over the socket
         await asyncio.to_thread(notifier.flush)
         await _until(lambda: any("while-up" in m for m in slack_posts))
-        with inbox.open("a", encoding="utf-8") as fh:  # the notifier's fallback while the daemon runs
-            envelope = {"trigger": "run_failed", "event": _failed("spooled-later").model_dump(mode="json")}
-            fh.write(json.dumps(envelope) + "\n")
+        envelope = {"trigger": "run_failed", "event": _failed("spooled-later").model_dump(mode="json")}
+        spool.append(inbox, json.dumps(envelope).encode())  # the notifier's fallback while the daemon runs
         await _until(lambda: any("spooled-later" in m for m in slack_posts))
-        with inbox.open("a", encoding="utf-8") as fh:  # one more drain of the inbox, to see no repeat
-            envelope = {"trigger": "run_failed", "event": _failed("last").model_dump(mode="json")}
-            fh.write(json.dumps(envelope) + "\n")
+        envelope = {"trigger": "run_failed", "event": _failed("last").model_dump(mode="json")}
+        spool.append(inbox, json.dumps(envelope).encode())  # one more drain of the inbox, to see no repeat
         await _until(lambda: any("run_id=`last`" in m for m in slack_posts))
         stop.set()
         await daemon
