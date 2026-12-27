@@ -37,6 +37,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - The journal gains the event `step_silent`, written while an agent or `exec` step has logged nothing for longer than `policy.silent_step_after_min` (default 20 minutes, 0 turns it off); an older dopflow cannot read a journal that holds it.
   Migration: none for workflows and policies; a reader of `events.jsonl` that refuses unknown events must accept it.
 
+- The journal gains the events `lock_waiting` and `lock_acquired`, written around a wait for a `lock:`, for the turn to land on a target branch and for an account at `max_concurrent`, and `dop status --json` gains the optional `lock_wait` of a unit whose run waits; an older dopflow cannot read a journal that holds either event.
+  Migration: none for workflows and policies; a reader of `events.jsonl` that refuses unknown events must accept them.
+
 - The processes a runner or an `exec` command starts end with its node, also those that redirect their output.
   Migration: a command that leaves a service running for a later node starts it in a session of its own with its output redirected, such as `setsid my-server >server.log 2>&1 &`.
 

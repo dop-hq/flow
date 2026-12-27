@@ -151,6 +151,8 @@ def test_range_markdown_gives_the_evidence_of_each_commit(tmp_path: Path) -> Non
         RUN, "`T-1`", "REQ-7", "a" * 64, "b" * 64, "0.9.1", "c" * 12,
         "exit 2", "exit 0", "tests failed", "build/review", "high", "f.py:3", "`ac #1` met",
         "no terminal", "resumed with configuration changes", "accepted",
+        # a line break in outside text reads as a space
+        "`` bad ## Fake [31m`x` ``",
         "workflow file workflow.yaml is now eeeeeeeeeeee", "policy file policy.yaml is gone",
     ):
         assert wanted in section, wanted
@@ -272,3 +274,45 @@ def test_range_markdown_lists_a_parked_gate_result(tmp_path: Path, resumed: bool
     text = _audit(tmp_path, "v1.1..HEAD").output
     assert "`build/gate` attempt 1 for `T-1`: parked, exit 75, cmd `./gate`, reason `docker is down`" in text
     assert ("`build/gate` attempt 2 for `T-1`: completed, exit 0" in text) is resumed
+
+
+def test_range_lists_parents_before_children_whatever_their_dates(tmp_path: Path, monkeypatch) -> None:
+    def at(day: int) -> None:
+        for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+            monkeypatch.setenv(name, f"2026-01-{day:02}T12:00:00Z")
+
+    at(1)
+    repo = _init(tmp_path)
+    at(10)
+    _commit(repo, "p10")
+    _git(repo, "branch", "side")
+    at(3)
+    _commit(repo, "child03")
+    _git(repo, "checkout", "-q", "side")
+    at(12)
+    _commit(repo, "side12")
+    _git(repo, "checkout", "-q", "main")
+    at(13)
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge13", "side")
+    data = json.loads(_audit(tmp_path, "v1.1..HEAD", "--json").output)
+    assert [d["subject"] for d in data] == ["p10", "child03", "side12", "merge13"]
+
+
+def test_range_markdown_lists_each_configuration_a_run_started_with(tmp_path: Path) -> None:
+    repo = _init(tmp_path)
+    _commit(repo, "Restarted", f"Dopflow: T-1 | {RUN}")
+    j = EventJournal(tmp_path / "runs" / RUN)
+    for version in ("0.9.1", "0.9.1", "0.9.2"):
+        j.append(RunStartedEvent(run_id=RUN, workflow="wf", entry="build", dopflow_version=version))
+    text = _audit(tmp_path, "v1.1..HEAD").output
+    configs = text.split("### Run configuration")[1].split("###")[0].strip().splitlines()
+    assert [line.rsplit(" ", 1)[1] for line in configs] == ["`0.9.1`", "`0.9.2`"]
+
+
+def test_range_markdown_says_a_task_no_run_started_with_is_not_journaled(tmp_path: Path) -> None:
+    repo = _init(tmp_path)
+    _commit(repo, "Package", f"Dopflow: T-1,T-2 | {RUN}")
+    _record(tmp_path / "runs")
+    text = _audit(tmp_path, "v1.1..HEAD").output
+    assert "- Task meta of `T-1`: ``" in text
+    assert "- Task meta of `T-2`: not journaled" in text

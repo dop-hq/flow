@@ -11,9 +11,11 @@ from typing import Any
 import pytest
 import yaml
 from rich.console import Console
-from waits import until
+from waits import queued, until
 
+from dopflow import slots
 from dopflow.engine import ExecResult, StepEngine
+from dopflow.engine.locks import TrackedLock
 from dopflow.journal import (
     EventJournal,
     LockAcquiredEvent,
@@ -193,6 +195,111 @@ def test_a_unit_run_waiting_to_land_names_the_landing_run_and_its_node(tmp_path:
     [holder] = waits[-1].holders
     assert (holder.task_id, holder.node_id) == (first, "land/gate")
     assert any(isinstance(ev, LockAcquiredEvent) and ev.kind == "land" for ev in journals[second])
+
+
+# ------------------------------------------------------------------ what a waiter is told
+
+
+def _named(run_id: str, node_id: str = "land") -> LockHolder:
+    return LockHolder(run_id=run_id, node_id=node_id)
+
+
+async def _take(lock: TrackedLock, holder: LockHolder, waiting: Any, done: asyncio.Event) -> None:
+    """Hold `lock` until `done` is set."""
+    async with lock.hold(holder, waiting=waiting, acquired=lambda: None):
+        await done.wait()
+
+
+def test_a_wait_is_told_again_only_when_the_holders_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(slots, "POLL_S", 0.01)
+    tries = 0
+
+    class Counting(slots.MachineSlots):
+        def take(self, *args: Any) -> slots.Slot | None:
+            nonlocal tries
+            tries += 1
+            return super().take(*args)
+
+    other = slots.MachineSlots(tmp_path).take("lock", "base", 1, _named("other"))
+    assert other is not None
+    told: list[list[LockHolder]] = []
+
+    async def scenario() -> None:
+        done = asyncio.Event()
+        lock = TrackedLock(1, shared=(Counting(tmp_path), "base"))
+        waiter = asyncio.ensure_future(_take(lock, _named("a"), told.append, done))
+        await until(lambda: tries >= 4, "several tries for the slot")
+        other.release()
+        done.set()
+        await waiter
+
+    asyncio.run(scenario())
+    assert told == [[_named("other")]]
+
+
+def test_a_lock_passing_to_the_next_waiter_is_not_told_as_held_by_none() -> None:
+    told: list[list[LockHolder]] = []
+
+    async def scenario() -> None:
+        lock = TrackedLock(1)
+        done = asyncio.Event()
+        first = lock.hold(_named("a"), waiting=lambda _: None, acquired=lambda: None)
+        await first.__aenter__()
+        second = asyncio.ensure_future(_take(lock, _named("b"), lambda _: None, done))
+        await until(lambda: queued(lock) == 1, "the second waiting")
+        await first.__aexit__(None, None, None)
+        # the second has not run yet: the lock is taken and names no holder
+        assert lock.locked()
+
+        def waiting(holders: list[LockHolder]) -> None:
+            told.append(holders)
+            done.set()
+
+        async with lock.hold(_named("c"), waiting=waiting, acquired=lambda: None):
+            pass
+        await second
+
+    asyncio.run(scenario())
+    assert told == [[_named("b")]]
+
+
+def test_a_holder_that_moves_to_another_node_tells_the_ones_that_wait() -> None:
+    told: list[list[LockHolder]] = []
+
+    async def scenario() -> None:
+        lock = TrackedLock(1)
+        done = asyncio.Event()
+        async with lock.hold(_named("a"), waiting=lambda _: None, acquired=lambda: None) as held:
+            waiter = asyncio.ensure_future(_take(lock, _named("b"), told.append, done))
+            await until(lambda: bool(told), "the second waiting")
+            held.at("land/gate")
+            done.set()
+        await waiter
+
+    asyncio.run(scenario())
+    assert told == [[_named("a")], [_named("a", "land/gate")]]
+
+
+def test_a_waiter_whose_journal_fails_does_not_fail_the_holder() -> None:
+    told: list[list[LockHolder]] = []
+
+    def waiting(holders: list[LockHolder]) -> None:
+        told.append(holders)
+        if len(told) > 1:
+            raise OSError("disk full")
+
+    async def scenario() -> None:
+        lock = TrackedLock(1)
+        done = asyncio.Event()
+        async with lock.hold(_named("a"), waiting=lambda _: None, acquired=lambda: None) as held:
+            waiter = asyncio.ensure_future(_take(lock, _named("b"), waiting, done))
+            await until(lambda: bool(told), "the second waiting")
+            held.at("land/gate")
+            assert len(told) == 2
+            done.set()
+        await waiter
+
+    asyncio.run(scenario())
 
 
 # ------------------------------------------------------------------ dop status

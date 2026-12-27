@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from test_workflow_extends import (
 from typer.testing import CliRunner
 
 from dopflow.cli import app
+from dopflow.engine import StepEngine
 from dopflow.journal import EventJournal, kept_lane_tasks, run_hold
 from dopflow.wave_commands import WaveRefreshCommand, append_wave_command
 
@@ -362,6 +364,10 @@ def test_what_a_left_out_unit_run_landed_is_not_run_again_outside_the_wave(tmp_p
     _complete_outside(tmp_path, base, args, "T-2")
     (tmp_path / "inside").touch()
     before = _events_of(tmp_path, outside)
+    # the unit run is left out, but what it landed is held until the wave lands it
+    assert run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True) is not None
+    held = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / outside), resume=True)
+    assert held is not None and (held.run_id, held.overtaken) == (wave, False)
 
     result = runner.invoke(app, ["resume", *args])
 
@@ -732,3 +738,188 @@ def test_a_later_pass_on_the_kept_lane_keeps_an_overtaken_unit_run_of_an_ended_w
 
     assert hold is not None and (hold.run_id, hold.overtaken) == (later, True)
     assert _unwrapped(f"dop close {unit_run}") in _unwrapped(result.output), result.output
+
+
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_starts_no_waiting_unit_whose_other_tasks_reached_the_wave_lane(tmp_path: Path) -> None:
+    doc = _doc(tmp_path, land_per="task", concurrency=2)
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-1 && exit 0; test {{{{task.id}}}} = T-2 && exit 1; "
+        f"test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    doc["units"] = {"by": "parent"}
+    base, _child, args = _layout(tmp_path, doc, "T-1", "T-2", "T-3")
+    board = tmp_path / "repo" / "tasks.yaml"
+    _write_tasks(board, {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"}, {"id": "T-3"})
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # P lands T-1 and fails at T-2, T-3 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    tasks["tasks"][0]["status"] = "ready"  # admitted again, though it is on the wave lane
+    tasks["tasks"][1].update(status="ready", dependencies=["T-3"])
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    append_wave_command(tmp_path / "runs" / wave, WaveRefreshCommand(node_id="build/lanes"))
+    runner.invoke(app, ["resume", *args])  # takes P back, which waits for T-3
+    assert len(_run_of(tmp_path, "P")) == 1
+    (added,) = (json.loads(line) for line in _events_of(tmp_path, wave).splitlines() if "pool_unit_added" in line)
+    assert added["unit_tasks"] == ["T-1", "T-2"]
+    del tasks["tasks"][1]["dependencies"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    (later,) = _complete_outside(tmp_path, base, args, "T-2")
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert len(_run_of(tmp_path, "P")) == 1, result.output  # the later run of T-2 alone
+    end = _ends(tmp_path, wave)["P"]
+    assert (end["status"], end.get("run_id")) == ("not_started", None), result.output
+    assert f"run {later} completed T-2" in end["error"]
+
+
+_DRIVER = """
+import fcntl, json, os, pathlib, sys, time
+import yaml
+
+root, task = pathlib.Path(sys.argv[1]), sys.argv[2]
+inside = (root / "inside").exists()
+if task == "T-1":
+    sys.exit(1 if inside else 75)
+if task != "T-2":
+    sys.exit(0)
+if not inside:
+    sys.exit(75)
+board = root / "repo" / "tasks.yaml"
+
+
+def journaled(event, unit, **fields):
+    for path in (root / "runs").glob("*/events.jsonl"):
+        for line in path.read_text().splitlines(keepends=True):
+            if not line.endswith(chr(10)):
+                continue
+            found = json.loads(line)
+            if found["event"] == event and found.get("unit") == unit:
+                if all(found.get(k) == v for k, v in fields.items()):
+                    return True
+    return False
+
+
+def wait(reached):
+    end = time.monotonic() + 60
+    while not reached():
+        assert time.monotonic() < end
+        time.sleep(0.02)
+
+
+def put(task_id, status):
+    lock = os.open(board.parent, os.O_RDONLY)  # as the yaml provider locks its board
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    tasks = yaml.safe_load(board.read_text())["tasks"]
+    tasks = [t for t in tasks if t["id"] != task_id] + [{"id": task_id, "title": task_id, "status": status}]
+    swap = board.with_suffix(".new")
+    swap.write_text(yaml.safe_dump({"tasks": tasks}))
+    swap.replace(board)
+    os.close(lock)
+
+
+# while T-2 keeps the pool running: the board lets T-1 go and admits it again, and each new task the
+# pool takes in shows that it has read the board since
+wait(lambda: journaled("unit_run_ended", "T-1", status="failed"))
+put("T-3", "ready")
+wait(lambda: journaled("pool_unit_added", "T-3"))
+put("T-1", "ready")
+put("T-4", "ready")
+wait(lambda: journaled("pool_unit_added", "T-4"))
+"""
+
+
+@pytest.mark.usefixtures("pool_order")
+def test_a_refreshed_unit_that_was_left_out_comes_back_by_itself_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    init = StepEngine.__init__
+
+    def quick_intake(self: StepEngine, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        self.intake_poll_s = 0.05
+
+    monkeypatch.setattr(StepEngine, "__init__", quick_intake)
+    driver = tmp_path / "driver.py"
+    driver.write_text(_DRIVER, encoding="utf-8")
+    doc = _doc(tmp_path, intake="live", concurrency=4)
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"{sys.executable} {driver} {tmp_path} {{{{task.id}}}}",
+        "park_on_exit": 75,
+    }
+    base, _child, args = _layout(tmp_path, doc, "T-1", "T-2")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    _complete_outside(tmp_path, base, args, "T-1")  # the resume leaves T-1 out
+    append_wave_command(tmp_path / "runs" / wave, WaveRefreshCommand(node_id="build/lanes"))
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    events = [json.loads(line) for line in _events_of(tmp_path, wave).splitlines()]
+    taken = [e["source"] for e in events if e["event"] == "pool_unit_added" and e["unit"] == "T-1"]
+    assert taken == ["refresh", "intake"], result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_task_the_split_left_out_does_not_keep_its_unit_from_being_left_out(tmp_path: Path) -> None:
+    plan = {"packages": [{"tasks": ["T-1"]}], "left_out": [{"task": "T-2", "reason": "which API?"}]}
+    doc = _doc(tmp_path, split="split")
+    doc["tasks"]["transitions"]["parked"] = {"to": "blocked"}
+    doc["modules"]["split"] = {
+        "type": "exec",
+        "access": "read-only",
+        "cmd": f"echo '{json.dumps({'unit.packages': plan})}'",
+        "outputs": ["unit.packages"],
+    }
+    base, args = _grouped(tmp_path, doc)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # the split leaves T-2 out, the package of T-1 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    assert [e.task for e in EventJournal(tmp_path / "runs" / unit_run).reconstruct().left_out] == ["T-2"]
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, unit_run)
+
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True)
+    result = runner.invoke(app, ["resume", *args])
+
+    assert hold is not None and (hold.run_id, hold.overtaken) == (later, True)
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, unit_run) == before, result.output
+    assert _ends(tmp_path, wave)["P"]["status"] == "not_started", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_change_only_a_left_out_unit_run_sees_does_not_stop_the_resume(tmp_path: Path) -> None:
+    doc = _doc(tmp_path)
+    doc["resume"] = {"on_change": "stop"}
+    base, _child, args = _layout(tmp_path, doc, "T-1")
+    policy = tmp_path / "repo" / "policy.yaml"
+    args = [*args, "--policy", str(policy)]
+    policy.write_text("{}\n", encoding="utf-8")
+    runner.invoke(app, ["run", *args])  # the wave parks before its pool
+    (wave,) = _run_of(tmp_path, "wave")
+    (tmp_path / "before").touch()
+    policy.write_text("locks: {base: 1}\n", encoding="utf-8")
+    runner.invoke(app, ["resume", *args, "--accept-changes"])  # the unit run starts under this policy
+    unit_run = _unit_run(tmp_path, "T-1")
+    _complete_outside(tmp_path, base, args, "T-1")
+    policy.write_text("{}\n", encoding="utf-8")  # as the wave started: only the unit run sees a change
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert _ends(tmp_path, wave)["T-1"]["run_id"] == unit_run
