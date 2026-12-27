@@ -210,7 +210,7 @@ Module keys:
 
 A flow is a list of steps, run in order.
 A flow with a description is a mapping instead, its steps under `steps` ([Descriptions](#descriptions)).
-A run starts with the `entry` flow, whose steps use modules, run further flows or file board tasks, and the `scheduler.land` flow runs when a lane lands.
+A run starts with the `entry` flow, a unit run with the flow its pool runs; a flow's steps use modules, run further flows or file board tasks, and the `scheduler.land` flow runs when a lane lands.
 
 ```mermaid
 flowchart LR

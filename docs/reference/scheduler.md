@@ -162,7 +162,7 @@ A lane goes from its acquisition through the entry flow and the land flow to its
 flowchart TB
     A["acquire lane-&lt;task-id&gt; or wave-&lt;run-id&gt;"] --> E["entry flow<br/>(unit run: the pool's flow)"]
     E -->|"ok"| L["scheduler.land flow"]
-    E -->|"ok, wave run with no unit landed: land_skipped"| C
+    E -->|"ok, wave run with a land flow<br/>and no unit landed: land_skipped"| C
     E -->|"failed or exhausted"| K["worktree and branch stay"]
     E -->|"no scheduler.land, or --no-land"| K
     E -->|"task.park"| K
@@ -179,7 +179,7 @@ flowchart TB
 The run acquires its lane, cut from the base (a unit lane from the wave lane's head), and walks the entry flow, or a unit run its pool's flow, on it, then the `scheduler.land` flow.
 A run that parks without `task.park`, such as on an account limit or through `park_on_exit`, stays interrupted with its lane, and `dop resume` continues it at the waiting node, in whichever flow it stopped.
 A run that fails, runs out of attempts or parks its task keeps the worktree and branch, and so does a run with `--no-land` or without `scheduler.land`.
-A wave run in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
+A wave run with a land flow (`scheduler.land`, without `--no-land`) in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
 [Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
 A unit run lands on the wave lane whatever `--no-land` says.
 
