@@ -154,6 +154,35 @@ It stops when the intake admits no further task and no unit runs, or when every 
 `dop stop --now`, a second Ctrl-C or SIGTERM leaves running sessions interrupted.
 `dop run` or `dop resume` (interrupted runs only) continues them without repeating finished units.
 
+### A lane from start to release
+
+A lane goes from its acquisition through the entry flow and the land flow to its release, and stays whenever that way ends early:
+
+```mermaid
+flowchart TB
+    A["acquire lane-&lt;task-id&gt; or wave-&lt;run-id&gt;"] --> E["entry flow<br/>(unit run: the pool's flow)"]
+    E -->|"ok"| L["scheduler.land flow"]
+    E -->|"ok, wave run with no unit landed: land_skipped"| C
+    E -->|"failed or exhausted"| K["worktree and branch stay"]
+    E -->|"no scheduler.land, or --no-land"| K
+    E -->|"task.park"| K
+    E -->|"run parks"| I["run interrupted"]
+    L -->|"run parks"| I
+    I -.->|"dop resume, if it stopped here"| E
+    I -.->|"dop resume, if it stopped here"| L
+    L -->|"failed, exhausted or task.park"| K
+    L -->|"ok: landed"| C{"release_landed, and the worktree clean,<br/>on the lane branch, merged into the base?"}
+    C -->|"no"| K
+    C -->|"yes"| X["released: git worktree remove, git branch -d"]
+```
+
+The run acquires its lane, cut from the base (a unit lane from the wave lane's head), and walks the entry flow, or a unit run its pool's flow, on it, then the `scheduler.land` flow.
+A run that parks without `task.park`, such as on an account limit or through `park_on_exit`, stays interrupted with its lane, and `dop resume` continues it at the waiting node, in whichever flow it stopped.
+A run that fails, runs out of attempts or parks its task keeps the worktree and branch, and so does a run with `--no-land` or without `scheduler.land`.
+A wave run in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
+[Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
+A unit run lands on the wave lane whatever `--no-land` says.
+
 ## Accounts, quotas and limits
 
 A session that ends on an account limit (`end_kind: limit`) is no failed attempt.
@@ -351,7 +380,90 @@ The body contains:
 ### dopflow.yaml's land flow and the resolve flow
 
 dopflow.yaml's own `land` flow rebases the lane onto `{{base.ref}}` (`rebase`, whose exit code says whether it conflicts) and then merges.
-On a conflict it calls the `resolve` flow:
+
+Landing with this flow is a sequence between the engine, the lane and the checkout the lane lands on (`{{base.dir}}`):
+
+```mermaid
+sequenceDiagram
+    participant E as engine
+    participant L as lane worktree
+    participant B as base.dir
+    Note over E: unit run: holds the land lock of its target branch throughout
+    E->>L: rebase onto base.ref
+    alt conflict
+        E->>L: resolve flow
+    else rebased and rebase.moved
+        E->>L: gate (red: repair-lane flow)
+    end
+    E->>B: base-clean waits for no uncommitted edits in the way
+    E->>B: merge --ff-only lane.branch (lock: base)
+    Note over E,B: a merge that fails goes back to rebase
+    opt wave run (run.id == wave.id)
+        E->>B: base-gate (lock: base, red: repair-base flow)
+        E->>E: wave-pr pushes and opens the pull request (lock: base)
+        E->>E: close-prs
+    end
+```
+
+The steps of the `land` flow and their loops are drawn from `dop diagram dopflow.yaml --format mermaid`, with its three return edges from the `call` nodes corrected by hand: the command draws them back to the calling step, while the engine goes on at the `then` step, `base-clean`.
+
+```mermaid
+flowchart LR
+    subgraph land["Flow: land"]
+        direction LR
+        land__rebase["rebase (exec)"]
+        land__gate["gate (exec)"]
+        land__base_clean["base-clean (exec)"]
+        land__merge["merge (exec)"]
+        land__base_gate["base-gate (exec)"]
+        land__wave_pr["wave-pr (exec)"]
+        land__close_prs["close-prs (exec)"]
+        land__rebase -- "when: rebase.moved" --> land__gate
+        land__gate --> land__base_clean
+        land__base_clean --> land__merge
+        land__merge -- "when: run.id == wave.id" --> land__base_gate
+        land__base_gate -- "when: run.id == wave.id" --> land__wave_pr
+        land__wave_pr -- "when: run.id == wave.id" --> land__close_prs
+        land__call_rebase_resolve["resolve (call)"]
+        land__rebase -. "fail (max 2)" .-> land__call_rebase_resolve
+        land__call_rebase_resolve -. "then" .-> land__base_clean
+        land__call_gate_repair_lane["repair-lane (call)"]
+        land__gate -. "fail (max 2)" .-> land__call_gate_repair_lane
+        land__call_gate_repair_lane -. "then" .-> land__base_clean
+        land__merge -. "fail (max 3)" .-> land__rebase
+        land__call_base_gate_repair_base["repair-base (call)"]
+        land__base_gate -. "fail (max 2, park)" .-> land__call_base_gate_repair_base
+        land__call_base_gate_repair_base -. "then" .-> land__base_clean
+    end
+```
+
+A step with a `when:` is skipped when the condition does not hold, and the flow goes on with the next one.
+Each dotted edge is taken at most its `max` times, and `base-gate`'s `park` parks the run when that is spent.
+The `repair-lane` and `repair-base` flows are described below.
+
+The `resolve` flow, drawn the same way:
+
+```mermaid
+flowchart LR
+    subgraph resolve["Flow: resolve"]
+        direction LR
+        resolve__resolve_conflicts["resolve-conflicts (agent, worktree-write)"]
+        resolve__rebase_check["rebase-check (exec)"]
+        resolve__gate["gate (exec)"]
+        resolve__resolve_review["resolve-review (agent, read-only)"]
+        resolve__lane_commit_message["lane-commit-message (agent, read-only)"]
+        resolve__reword_last_commit["reword-last-commit (exec)"]
+        resolve__resolve_conflicts --> resolve__rebase_check
+        resolve__rebase_check --> resolve__gate
+        resolve__gate --> resolve__resolve_review
+        resolve__resolve_review -- "when: run.id != wave.id" --> resolve__lane_commit_message
+        resolve__lane_commit_message -- "when: run.id != wave.id" --> resolve__reword_last_commit
+        resolve__rebase_check -. "fail (max 2)" .-> resolve__resolve_conflicts
+        resolve__resolve_review -. "findings (max 2)" .-> resolve__resolve_conflicts
+    end
+```
+
+On a conflict `rebase` calls the `resolve` flow, at most twice:
 
 - an agent with `prompts/resolve-conflicts.md` finishes the rebase;
 - `rebase-check` confirms no rebase is open, no conflict marker is left, and no uncommitted change (outside `.backlog/`) remains;
