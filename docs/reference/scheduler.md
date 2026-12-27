@@ -433,16 +433,16 @@ flowchart LR
         land__base_tree -- "when: gate.base_due" --> land__base_gate
         land__base_gate -- "when: run.id == wave.id" --> land__wave_pr
         land__wave_pr -- "when: run.id == wave.id" --> land__close_prs
-        land__call_rebase_resolve["resolve (call)"]
-        land__rebase -. "fail (max 2)" .-> land__call_rebase_resolve
-        land__call_rebase_resolve -. "then" .-> land__base_clean
-        land__call_gate_repair_lane["repair-lane (call)"]
-        land__gate -. "fail (max 2)" .-> land__call_gate_repair_lane
-        land__call_gate_repair_lane -. "then" .-> land__base_clean
+        land__call_rebase_fail_resolve["resolve (call)"]
+        land__rebase -. "fail (max 2)" .-> land__call_rebase_fail_resolve
+        land__call_rebase_fail_resolve -. "then" .-> land__base_clean
+        land__call_gate_fail_repair_lane["repair-lane (call)"]
+        land__gate -. "fail (max 2)" .-> land__call_gate_fail_repair_lane
+        land__call_gate_fail_repair_lane -. "then" .-> land__base_clean
         land__merge -. "fail (max 3)" .-> land__rebase
-        land__call_base_gate_repair_base["repair-base (call)"]
-        land__base_gate -. "fail (max 2, park)" .-> land__call_base_gate_repair_base
-        land__call_base_gate_repair_base -. "then" .-> land__base_clean
+        land__call_base_gate_fail_repair_base["repair-base (call)"]
+        land__base_gate -. "fail (max 2, park)" .-> land__call_base_gate_fail_repair_base
+        land__call_base_gate_fail_repair_base -. "then" .-> land__base_clean
     end
 ```
 

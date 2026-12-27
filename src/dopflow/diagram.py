@@ -32,6 +32,49 @@ def _label(wf: WorkflowSpec, step: StepSpec) -> str:
     return f"{step.step_id} ({mod.type}{suffix}){optional}"
 
 
+def _edge_lines(wf: WorkflowSpec, flow_name: str) -> list[str]:
+    """The `on_fail` and `on_findings` edges of a flow; each edge has call and `then` nodes of its own."""
+    steps = wf.flows[flow_name]
+    index = {s.step_id: i for i, s in enumerate(steps)}
+    lines: list[str] = []
+
+    def then_arrow(src: str, label: str, then: str, key: str, after: int) -> None:
+        """Draws where the flow goes on from `src`; a `then` module goes on after step `after`."""
+        if then in index:
+            lines.append(f'        {src} -. "{label}" .-> {_nid(flow_name, then)}')
+            return
+        then_id = _nid(flow_name, f"then_{key}_{then}")
+        lines.append(f'        {then_id}["{then} (then)"]')
+        lines.append(f'        {src} -. "{label}" .-> {then_id}')
+        if after + 1 < len(steps):
+            lines.append(f"        {then_id} -.-> {_nid(flow_name, steps[after + 1].step_id)}")
+
+    for idx, step in enumerate(steps):
+        src = _nid(flow_name, step.step_id)
+        for kind, edge in (("fail", step.on_fail), ("findings", step.on_findings)):
+            if not edge:
+                continue
+            tag = f"{kind} (max {edge.max}{', park' if edge.park else ''})"
+            key = f"{step.step_id}_{kind}"
+            if edge.goto:
+                dst = _nid(flow_name, edge.goto)
+                lines.append(f'        {src} -. "{tag}" .-> {dst}')
+                target = index[edge.goto]
+                # the engine takes a goto's `then` only once a module step passes
+                if edge.then and steps[target].use is not None:
+                    label = f"then (after {kind} of {step.step_id})"
+                    then_arrow(dst, label, edge.then, key, target)
+            elif edge.call:
+                call_id = _nid(flow_name, f"call_{key}_{edge.call}")
+                lines.append(f'        {call_id}["{edge.call} (call)"]')
+                lines.append(f'        {src} -. "{tag}" .-> {call_id}')
+                if edge.then is None:  # the step that took the edge runs again
+                    lines.append(f"        {call_id} -.-> {src}")
+                else:
+                    then_arrow(call_id, "then", edge.then, key, idx)
+    return lines
+
+
 def to_mermaid(wf: WorkflowSpec) -> str:
     """Renders all flows of a WorkflowSpec as a Mermaid flowchart."""
     lines = ["flowchart LR"]
@@ -57,30 +100,7 @@ def to_mermaid(wf: WorkflowSpec) -> str:
                 lines.append(f'        {src} -- "when: {safe_cond}" --> {dst}')
             else:
                 lines.append(f"        {src} --> {dst}")
-        step_ids = {s.step_id for s in steps}
-        for idx, step in enumerate(steps):
-            src = _nid(flow_name, step.step_id)
-            for kind, edge in (("fail", step.on_fail), ("findings", step.on_findings)):
-                if not edge:
-                    continue
-                tag = f"{kind} (max {edge.max}{', park' if edge.park else ''})"
-                if edge.goto:
-                    dst = _nid(flow_name, edge.goto)
-                    lines.append(f'        {src} -. "{tag}" .-> {dst}')
-                elif edge.call:
-                    call_id = _nid(flow_name, f"call_{step.step_id}_{edge.call}")
-                    lines.append(f'        {call_id}["{edge.call} (call)"]')
-                    lines.append(f'        {src} -. "{tag}" .-> {call_id}')
-                    if edge.then is None:  # the step that took the edge runs again
-                        lines.append(f"        {call_id} -.-> {src}")
-                    elif edge.then in step_ids:
-                        lines.append(f'        {call_id} -. "then" .-> {_nid(flow_name, edge.then)}')
-                    else:  # a `then` module runs, and the flow goes on after the calling step
-                        then_id = _nid(flow_name, f"then_{step.step_id}_{edge.then}")
-                        lines.append(f'        {then_id}["{edge.then} (then)"]')
-                        lines.append(f'        {call_id} -. "then" .-> {then_id}')
-                        if idx + 1 < len(steps):
-                            lines.append(f"        {then_id} -.-> {_nid(flow_name, steps[idx + 1].step_id)}")
+        lines.extend(_edge_lines(wf, flow_name))
         lines.append("    end")
 
     # Link pool/subflow/switch steps to the first step of their target flows
