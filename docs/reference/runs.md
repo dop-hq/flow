@@ -28,11 +28,68 @@ A display drops what its context already names:
 
 A prompt or command reads its own attempt through placeholders ([workflow.md](workflow.md#placeholders)).
 
+## Run lifecycle
+
+A run moves between the states of `RunState.status`, and the commands and events that move it are these:
+
+```mermaid
+stateDiagram-v2
+    [*] --> running: dop run, dop run --detach (run_started)
+    running --> completed: run_completed, ok
+    running --> failed: run_completed, not ok, such as an exhausted loop
+    running --> parked: run_completed with a park (task.park)
+    running --> interrupted: node_waiting park, dop stop --now, SIGTERM, crash
+    interrupted --> running: dop resume, dop run (run_started, resumed)
+    failed --> running: wave run only, dop resume (run_started, resumed)
+    completed --> running: dop run --only --run-id (run_started)
+    interrupted --> closed: dop close (run_closed)
+    failed --> closed: wave run only, dop close (run_closed)
+    completed --> [*]
+    parked --> [*]
+    closed --> [*]
+```
+
+A run is `running` while a process owns it ([Run ownership](#run-ownership)).
+The journal records no interruption: a run whose latest `run_started` is followed by neither `run_completed` nor `run_closed` reads as `interrupted` once no process owns it.
+`dop run --detach` and `dop resume --detach` move a run as the attached commands do ([dop run --detach](#dop-run-detach)).
+
+- `completed`: the run ended ok.
+- `failed`: the run ended not ok without a park; a loop that ends exhausted with the outcome `fail`, and an `on_fail` edge that has spent its `max` without `park: true`, fail the flow ([workflow.md](workflow.md#edges-and-loops)).
+  A failed wave run stays open to `dop resume` and `dop close` ([Wave resume](#wave-resume)); any other failed run is over.
+- `parked`: a node delivered `task.park`, the run ended, and its task waits for a person.
+- `interrupted`: the run has no end, so `dop run` and `dop resume` continue it.
+  A node that parks the run journals `node_waiting` and no `run_completed`, as on an account limit that resets beyond the wait, through `park_on_exit` or through an `on_fail` edge with `park: true` ([The journal](#the-journal)).
+  A node that waits for a reset within `policy.wait_for_reset_up_to_min` journals `node_waiting` too, and the run stays `running`.
+  [`dop stop --now`](#dop-stop), a signal and a crash interrupt a run as well.
+- `closed`: a person ran [`dop close`](#dop-close), and nothing continues the run.
+
+`dop run --only <task> --run-id <id>` naming a `completed` run runs it from its first node again, in the same journal.
+Naming a run that ended `failed` or `parked` journals a `run_started` with `resumed: true` and replays the journal, where a failed node stays failed.
+[`dop move`](#dop-move) changes no run's state: it lets a waiting unit start sooner, and the start of its run spends the move.
+
 ## The run directory
 
-A run directory `<runs-dir>/<run-id>/` holds the journal `events.jsonl`, the logs under `logs/` and the files under `artifacts/`.
+A run directory `<runs-dir>/<run-id>/` holds the journal `events.jsonl`, the logs under `logs/`, the files under `artifacts/`, the output directories of the agent node attempts that declare outputs under `outputs/` and the run's `owner.lock` ([Run ownership](#run-ownership)).
+A wave run's directory also holds `wave_commands.jsonl` once [`dop wave`](#dop-wave) wrote a command.
 `<runs-dir>` is `paths.runs` of the policy, `{repo}/.dopflow/runs` unless it sets another, unless `--runs-dir` names another ([policy.md](policy.md#paths)).
 `{repo}` is the repository's main checkout, so a run started in a linked worktree writes its journal under the main checkout and removing that worktree removes no journal.
+
+The journal names the files of the run directory that belong to its events:
+
+```mermaid
+flowchart LR
+    R["run directory<br/>&lt;runs-dir&gt;/&lt;run-id&gt;/"] --> J["events.jsonl<br/>journal"]
+    R --> L["logs/<br/>agent session .jsonl<br/>exec attempt .log"]
+    R --> A["artifacts/"]
+    R --> O["outputs/<br/>one directory per<br/>agent attempt with outputs"]
+    R --> K["owner.lock"]
+    R -->|wave run| C["wave_commands.jsonl"]
+    A --> P["prompt-*.md"]
+    A --> W["workflow-&lt;sha12&gt;.yaml<br/>policy-&lt;sha12&gt;.yaml"]
+    J -.->|log_path| L
+    J -.->|prompt_path| P
+    J -.->|copy_path| W
+```
 
 The logs are:
 
