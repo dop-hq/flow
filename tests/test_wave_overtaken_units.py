@@ -20,7 +20,7 @@ from test_workflow_extends import (
 from typer.testing import CliRunner
 
 from dopflow.cli import app
-from dopflow.journal import EventJournal, run_hold
+from dopflow.journal import EventJournal, kept_lane_tasks, run_hold
 from dopflow.wave_commands import WaveRefreshCommand, append_wave_command
 
 runner = CliRunner()
@@ -515,3 +515,50 @@ def test_failure_of_a_closed_grouped_unit_run_goes_to_no_task_a_later_run_comple
 
     assert _ends(tmp_path, wave)["P"]["status"] == "closed", result.output
     assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-2": "blocked"}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("land", [True, False])
+def test_a_later_wave_leaves_what_a_left_out_unit_run_landed_alone(tmp_path: Path, land: bool) -> None:
+    doc = _doc(tmp_path, land_per="task")
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} != T-2 || test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    base, args = _grouped(tmp_path, doc)
+    wave_doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-1 lands on the wave lane, T-2 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    _complete_outside(tmp_path, base, args, "T-2")
+    (tmp_path / "inside").touch()
+    result = runner.invoke(app, ["resume", *args, *([] if land else ["--no-land"])])
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().status == "interrupted", result.output
+    assert kept_lane_tasks(tmp_path / "runs") == ({} if land else {"P": ["T-1"]})
+    board = tmp_path / "repo" / "tasks.yaml"
+    board.write_text(
+        yaml.safe_dump(
+            {
+                "tasks": [
+                    {"id": "T-1", "title": "1", "status": "blocked", "parent_id": "P"},
+                    {"id": "T-3", "title": "3", "status": "ready", "parent_id": "P"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write(base, wave_doc)
+
+    result = runner.invoke(app, ["run", *args])
+
+    assert result.exit_code == 0, result.output
+    later = _run_of(tmp_path, "P")[-1]
+    assert later != unit_run
+    carried = ["T-3"] if land else ["T-3", "T-1"]  # without a landing, T-1 is still the lane's to land
+    assert EventJournal(tmp_path / "runs" / later).reconstruct().landed_tasks == carried, result.output
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))["tasks"]
+    assert {t["id"]: t["status"] for t in tasks} == {"T-1": "blocked" if land else "done", "T-3": "done"}, result.output

@@ -182,6 +182,7 @@ The run acquires its lane, cut from the base (a unit lane from the wave lane's h
 A run that parks without `task.park`, such as on an account limit or through `park_on_exit`, stays interrupted with its lane, and `dop resume` continues it at the waiting node, in whichever flow it stopped.
 A run that fails, runs out of attempts or parks its task keeps the worktree and branch, and so does a run with `--no-land` or without `scheduler.land`.
 A wave run with a land flow (`scheduler.land`, without `--no-land`) in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
+A wave run with `--no-land` journals `land_skipped` too, once its entry flow ends ok, and keeps its wave lane.
 [Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
 A unit run lands on the wave lane whatever `--no-land` says.
 

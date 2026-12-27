@@ -356,3 +356,43 @@ def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_p
             close_run(runs, name, reason="gone")
     assert kept_lane_tasks(runs) == {"P": ["T-1"]}
     assert kept_lane_tasks(runs, exclude_run="20261201-0001-aaaa") == {}
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("wave_end", ["landed", "land skipped", "not ended"])
+def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
+    tmp_path: Path, wave_end: str, closed: bool
+) -> None:
+    from dopflow.journal import (
+        EventJournal,
+        LandSkippedEvent,
+        close_run,
+        kept_lane_met_criteria,
+        kept_lane_tasks,
+    )
+    from dopflow.journal import RunStartedEvent as Started
+
+    runs = tmp_path / "runs"
+    wave = EventJournal(runs / "20261201-0000-wave")
+    wave.append(Started(run_id=wave.run_id, workflow="w", entry="build"))
+    if wave_end == "land skipped":
+        wave.append(LandSkippedEvent(flow="land", reason="nothing landed"))
+    if wave_end != "not ended":
+        wave.append(RunCompletedEvent(run_id=wave.run_id, ok=True))
+    unit = EventJournal(runs / "20261201-0001-aaaa")
+    unit.append(Started(run_id=unit.run_id, workflow="w", entry="build", only_task="P", wave_run=wave.run_id))
+    unit.append(PassEndedEvent(task_id="T-1", landed=True, met_ac=[1]))
+    unit.append(PassEndedEvent(task_id="T-2", met_ac=[2]))
+    if closed:
+        close_run(runs, unit.run_id, reason="gone")
+
+    kept = kept_lane_tasks(runs)
+    met = kept_lane_met_criteria(runs, "P", ["T-1", "T-2"])
+
+    unlanded = [] if wave_end == "landed" else ["T-1"]
+    if closed:  # a closed unit run keeps nothing
+        assert (kept, met) == ({}, {})
+    else:
+        assert kept == {"P": [*unlanded, "T-2"]}
+        assert sorted(met) == [*unlanded, "T-2"]
