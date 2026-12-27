@@ -32,10 +32,13 @@ from dopflow.audit import (
     AuditError,
     attempt_audit,
     build_audit,
+    build_range_audit,
     find_audit_target,
+    is_range,
     parse_attempt_ref,
     render_attempt_audit,
     render_audit,
+    render_range_audit,
 )
 from dopflow.board import (
     SOCKET_ENV,
@@ -4182,7 +4185,8 @@ def audit_command(
     rev: Annotated[
         str,
         typer.Argument(
-            help="The commit (a sha or any git revision), or a node attempt `<run>/<task>/<node>#<attempt>`"
+            help="The commit (a sha or any git revision), a range `a..b`, or a node attempt "
+            "`<run>/<task>/<node>#<attempt>`"
         ),
     ],
     runs_dir: Annotated[
@@ -4199,6 +4203,13 @@ def audit_command(
     ] = None,
 ) -> None:
     """Show the run that made a commit: its report for the commit's task and that task's journal.
+
+    A range `a..b` (as `git log` reads it, merge commits included) gives the evidence of every commit
+    in it, oldest first, such as `v1.1..v1.2`: run, task, task meta, run configuration, gate and review
+    results, and journaled configuration changes and acceptances, as Markdown. `--json` prints an array
+    with one object per commit: the keys of a single commit plus `subject`, or `{commit, subject,
+    reason}` for a commit whose run journal is not found, which does not change the exit code.
+    An empty range exits 0; `a...b` is refused.
 
     The task and run come from the commit's `Dopflow:` trailer, `Dopflow: <task id> | <run id> | …`.
     A commit without it is looked up in the journals: the oldest run with a node that moved
@@ -4224,6 +4235,14 @@ def audit_command(
         typer.echo(json.dumps(shown, ensure_ascii=False, indent=2) if as_json else render_attempt_audit(shown))
         return
     try:
+        if is_range(repo, rev):
+            audits = build_range_audit(
+                repo, rev, runs_dir=runs_dir, feedback=_read_feedback(feedback_file, repo=repo)
+            )
+            typer.echo(
+                json.dumps(audits, ensure_ascii=False, indent=2) if as_json else render_range_audit(rev, audits)
+            )
+            return
         target = find_audit_target(repo, rev, runs_dir)
     except AuditError as exc:
         err_console.print(f"[yellow]{escape(str(exc))}[/yellow]", soft_wrap=True)

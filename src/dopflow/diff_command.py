@@ -42,7 +42,7 @@ def _printable(text: str) -> str:
     return _UNPRINTABLE.sub("", text)
 
 
-def _span(text: str) -> str:
+def code_span(text: str) -> str:
     """`text` as a code span on one line, whatever backticks or line breaks it holds."""
     text = _printable(text).replace("\n", "�").replace("\t", " ")
     fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
@@ -111,14 +111,14 @@ def run_diff(runs_dir: Path, run_id: str, provider: WorkspaceProvider) -> tuple[
     if landed is None or state.status != "completed":
         owner = _later_owner(runs_dir, run_id, lane, starts[-1].ts)
         if owner is None and (diff := lane_diff(lane, starts[0].base_commit, starts[0].base_name)) is not None:
-            return f"{_span(run_id)} · lane {_span(lane)} against {_span(diff.base[:12])}", diff
+            return f"{code_span(run_id)} · lane {code_span(lane)} against {code_span(diff.base[:12])}", diff
     gone = f"no lane {lane}" + (f" of its own (run {owner} took it over)" if owner else "")
     if landed is None:
         raise NothingToShow(f"run {run_id} has {gone} and no landed commit")
     diff = commit_diff(landed)
     if diff is None:
         raise NothingToShow(f"run {run_id} has {gone}, and its landed commit {landed[:12]} is not in the repository")
-    return f"{_span(run_id)} · landed commit {_span(landed[:12])} {_span(diff.subject)}", diff
+    return f"{code_span(run_id)} · landed commit {code_span(landed[:12])} {code_span(diff.subject)}", diff
 
 
 # ------------------------------------------------------------------ rendering
@@ -150,7 +150,7 @@ def _cut(patch: str) -> tuple[list[str], int, int]:
 
 def _file_line(path: str, added: int | None, deleted: int | None) -> str:
     counts = "binary" if added is None or deleted is None else f"+{added} −{deleted}"
-    return f"- {_span(path)} {counts}"
+    return f"- {code_span(path)} {counts}"
 
 
 def render(heading: str, diff: LaneDiff) -> str:

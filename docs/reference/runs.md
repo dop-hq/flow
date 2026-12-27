@@ -772,6 +772,39 @@ A commit whose run is not under `--runs-dir`, or that no run made, exits with co
 `--json` prints `{commit, run_id, task, found_by, report, events}`, with `found_by` `trailer` or `journal`.
 With a feedback file ([dop feedback](#dop-feedback)), the report block shows the task's current human verdicts; `--feedback` names the file as for `dop report`.
 
+### Revision ranges
+
+`dop audit <a>..<b>` gives the evidence of every commit in a range, such as the change set of a baseline: `dop audit v1.1..v1.2`.
+The range means what it means to `git log`: the commits `<b>` holds and `<a>` does not, merge commits included, with an omitted side read as `HEAD`.
+The commits come oldest first by commit date, parents before children.
+Each commit's run is found as for a single commit.
+
+```mermaid
+flowchart LR
+  range["a..b"] --> commit["each commit"]
+  commit --> found{"run journal found?"}
+  found -- yes --> evidence["run, task, configuration, results, changes"]
+  found -- no --> reason["sha, subject, reason"]
+```
+
+The default output is Markdown with one section per commit:
+
+- the run, the wave run it belongs to, and how it was found (`trailer` or `journal`);
+- the task and its `meta` as `run_started` journaled it, unchanged; a task whose text no `run_started` holds, such as a later task of a unit of several, reads `not journaled`;
+- the run configuration of each start of the run that differs: workflow name, workflow and policy file with their sha256, `dopflow` version and commit;
+- gate and review results: every finished `exec` attempt with its exit code and command, every `exec` attempt that parked on its exit code (`park_on_exit`, a spent `retry_on_exit`) with its reason, every attempt that failed or delivered findings or `review.criteria`, each skipped node and each loop that ran out;
+- every configuration change the run journaled and every acceptance.
+
+Commit subjects, task `meta`, findings and other outside text print as code spans on one line, without control characters.
+
+With `--json` the output is an array with one object per commit.
+A commit with a run has the keys of a single commit's audit (`commit`, `run_id`, `wave_run`, `task`, `tasks`, `found_by`, `report`, `events`) and `subject`.
+A commit whose run journal is not found, or cannot be read, is listed as `{commit, subject, reason}`, and as `No run journal:` in the Markdown; it does not change the exit code.
+
+An empty range prints that it holds no commit (`[]` with `--json`) and exits 0.
+A range git cannot read, such as one with an unknown revision, exits 1 with git's reason, and `a...b` is refused.
+A revision that holds `..` but names one commit, such as `HEAD^{/a..b}`, is audited as a single commit.
+
 `dop audit` also accepts an [attempt reference](#attempt-references) in place of a git revision: `<run>/<task>/<node>#<attempt>`, or `<run>/<node>#<attempt>` for a task-less run.
 Any argument that does not match that form with a valid run id and numeric attempt is resolved as a git revision.
 This form prints the declared outputs that the finished node attempt delivered, read from its terminal journal event (`node_completed` or `node_failed`), including for a parked, failed or uncommitted run without a commit.
