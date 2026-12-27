@@ -49,8 +49,12 @@ def _alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     # a zombie still answers kill 0; it no longer runs
-    stat = Path(f"/proc/{pid}/stat")
-    return not (stat.is_file() and stat.read_text().split(")")[-1].split()[0] == "Z")
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        # gone since the signal; a system without /proc has only the signal to go by
+        return not Path("/proc").is_dir()
+    return stat.split(")")[-1].split()[0] != "Z"
 
 
 def _wait(cond: Any, timeout: float = 60) -> bool:
@@ -60,6 +64,18 @@ def _wait(cond: Any, timeout: float = 60) -> bool:
             return True
         time.sleep(0.1)
     return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads /proc")
+@pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])
+def test_a_process_that_ends_before_its_stat_is_read_is_not_alive(
+    monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    def ended(self: Path, *args: Any, **kwargs: Any) -> str:
+        raise error
+
+    monkeypatch.setattr(Path, "read_text", ended)
+    assert not _alive(os.getpid())
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")

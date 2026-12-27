@@ -872,3 +872,17 @@ def test_close_returns_the_exit_code_of_a_failed_pr_view(tmp_path: Path) -> None
 
     assert rc == 4
     assert "gh pr view #42 failed: not authenticated" in msg
+
+
+def test_close_returns_the_exit_code_of_a_failed_pr_close(tmp_path: Path) -> None:
+    mod = _module()
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if "view" in argv:
+            return _proc(stdout=json.dumps({"state": "OPEN", "headRefOid": "aaa111"}))
+        return _proc(stderr="not permitted", rc=4)
+
+    rc, msg = mod.close_pr(pr_number=42, head_sha="aaa111", wave_id="wave-1", commit="", cwd=tmp_path, runner=runner)
+
+    assert rc == 4
+    assert "gh pr close #42 failed: not permitted" in msg
