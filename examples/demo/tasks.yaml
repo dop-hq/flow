@@ -1,0 +1,8 @@
+tasks:
+  - id: TASK-1
+    title: Greet the world when the name is blank
+    description: >-
+      `greet` in greet.py ignores surrounding whitespace in the name, and greets "world"
+      when nothing is left. `python3 -m unittest` checks it.
+    status: ready
+    tier: standard

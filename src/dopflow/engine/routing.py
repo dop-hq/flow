@@ -12,7 +12,7 @@ from dopflow.engine.host import EngineHost
 from dopflow.journal import EventJournal, NodeWaitingEvent, RouteFallbackEvent, StickyRoute
 from dopflow.live_usage import split_session_cost
 from dopflow.protocols import RouteDecision, RouteRequest, SessionResult, Task, Workspace
-from dopflow.routing import RESET_MARGIN_SECONDS
+from dopflow.routing import RESET_MARGIN_SECONDS, UNKNOWN_HARNESS_MODEL
 
 log = logging.getLogger(__name__)
 
@@ -285,7 +285,8 @@ class RoutingMixin(EngineHost):
     ) -> StickyRoute:
         if self.router is None:
             harness = self.default_harness()
-            return StickyRoute(account=None, harness=harness, model="default")
+            model = getattr(self._get_harness(harness), "default_model", None) or UNKNOWN_HARNESS_MODEL
+            return StickyRoute(account=None, harness=harness, model=model)
 
         max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
         announced_busy = False

@@ -294,6 +294,8 @@ Once an account is picked, the node's model is the first that applies of:
 2. `models[<kind>][<tier>]` of the account, for the node's kind and tier;
 3. the default model the harness's adapter declares (`default_model`): `opus` for `claude`, `gemini-4-neon-medium` for `agy`; `default` for a harness whose adapter is not installed or declares none.
 
+A run without a policy has no account: every agent node runs on its one harness with the model of rule 3.
+
 There is no fallback from one tier or kind to another.
 An account whose `models[<kind>]` is a single model name instead of a tier map runs that model for every tier of the kind and for a node without tier; a tier map has no model for a node without tier.
 

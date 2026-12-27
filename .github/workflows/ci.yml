@@ -28,4 +28,5 @@ jobs:
         run: |
           uv run dop validate dopflow.yaml --policy examples/policy.yaml
           uv run dop validate examples/build.yaml --policy examples/policy.yaml
+          uv run dop validate examples/demo/workflow.yaml --policy examples/policy.yaml
           uv run dop validate examples/recipes/pr_land.yaml --policy examples/policy.yaml

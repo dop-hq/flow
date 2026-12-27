@@ -51,15 +51,33 @@ To work on dopflow itself, `uv sync` in a clone installs the core and all six ad
 
 ## Quickstart
 
-In a repository of your own, `dop init` writes a starter workflow under `.dopflow/` and the runs and worktrees paths to your policy; `dop validate .dopflow/workflow.yaml` checks it.
+Run the demo first: `examples/demo/` holds a workflow, a board with one task and the code the task changes.
+An agent implements the task, a test gate sends a failure back to it, and the commit lands.
+**A run calls a paid agent**: it uses the account your harness CLI (`claude` or `agy`) is logged in to.
+The demo needs no policy file and runs in a scratch repository, so your clone stays as it is.
 In a clone of dopflow:
 
 ```bash
-uv run dop validate dopflow.yaml --policy examples/policy.yaml
-uv run dop diagram dopflow.yaml --format mermaid
+uv sync
+clone="$PWD" && demo="$(mktemp -d)" &&
+  cp -r examples/demo/. "$demo" && cd "$demo" &&
+  git init -q && git add -A && git commit -qm demo &&
+  uv run --project "$clone" dop run workflow.yaml --harness claude --log &&
+  git log --oneline
+cd "$clone"
+```
+
+A clone installs both harness adapters, so `--harness claude` or `--harness agy` picks one; with a single adapter installed the option can be left out.
+
+To look at the demo without calling an agent, and to run the tests of dopflow:
+
+```bash
+uv run dop validate examples/demo/workflow.yaml
+uv run dop diagram examples/demo/workflow.yaml --format mermaid
 uv run pytest
 ```
 
+In a repository of your own, `dop init` writes a starter workflow under `.dopflow/` and the runs and worktrees paths to your policy; `dop validate .dopflow/workflow.yaml` checks it.
 `dop run <workflow.yaml> --only <task-id>` runs one task in its own lane; `dop run <workflow.yaml>` works through the board.
 <!-- --8<-- [end:quickstart] -->
 
