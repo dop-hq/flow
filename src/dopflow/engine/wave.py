@@ -92,11 +92,14 @@ from dopflow.journal import (
     RunCompletedEvent,
     RunStartedEvent,
     RunState,
+    UnitFinish,
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
     extends_run_file,
+    finished_note,
     kept_lane_tasks,
+    landed_passes,
     list_run_journals,
     new_run_id,
     open_unit_runs,
@@ -105,6 +108,8 @@ from dopflow.journal import (
     run_of_workflow,
     run_segments_ms,
     scheduler_alive,
+    unit_finish,
+    unit_run_finish,
     utc_now_iso,
 )
 from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
@@ -514,6 +519,8 @@ class WaveMixin(EngineHost):
                     unit_events = unit_journal.read_events()
                     if unit_journal.reconstruct().status != "interrupted":
                         continue
+                    if unit_run_finish(self.runs_dir, unit_journal, wave_events).overtaken:
+                        continue  # the pool does not continue it
                     first_task_id = (prior.unit_tasks.get(unit_id) or [unit_id])[0]
                     task: Task | None = None
                     if self.tasks is not None:
@@ -1099,6 +1106,52 @@ class WaveMixin(EngineHost):
                 end(result)
 
         resume_runs: dict[str, str] = {}  # interrupted unit runs the pool continues, by unit
+        # units left out as later runs of the workflow file completed them: only a refresh takes them back
+        overtaken: set[str] = set()
+        # when the pool took in each unit added after its start: only runs since then count for it
+        added_at = {
+            ev.unit: ev.ts
+            for ev in run.journal.read_events()
+            if isinstance(ev, PoolUnitAddedEvent) and ev.node_id == nid
+        }
+
+        def finish_of(unit_id: str, unit_run: str | None) -> UnitFinish:
+            """What later runs completed of the unit: of its unit run `unit_run`, else of a unit
+            that started none, since the wave run started."""
+            if unit_run is not None:
+                unit_journal = EventJournal(self.runs_dir / unit_run)
+                return unit_run_finish(self.runs_dir, unit_journal, run.journal.read_events())
+            ids = unit_tasks.get(unit_id, [unit_id])
+            return unit_finish(self.runs_dir, run.journal, ids, landed=wave.landed_tasks, since=added_at.get(unit_id))
+
+        def leave_out(unit_id: str, unit_run: str | None, finish: UnitFinish) -> None:
+            """End a unit of a continued wave without running it, as later runs completed it; an
+            interrupted unit run stays open, and what it landed on the wave lane stays landed."""
+            overtaken.add(unit_id)
+            note = finished_note(finish.by)
+            landed_tasks: list[str] = []
+            met: dict[str, MetCriteria] = {}
+            if unit_run is None:
+                why = f"not started: {note} after the wave run started"
+            else:
+                why = f"unit run {unit_run} is not continued: {note} after it; close it with dop close {unit_run}"
+                unit_journal = EventJournal(self.runs_dir / unit_run)
+                landed_tasks = landed_passes(unit_journal)
+                reported = unit_journal.reconstruct().met_criteria
+                met = {t: m for t, m in reported.items() if t in landed_tasks}
+            end(
+                UnitEnd(
+                    unit_id=unit_id,
+                    pool=step.step_id,
+                    run_id=unit_run,
+                    landed=False,
+                    status="not_started",
+                    error=why,
+                    landed_tasks=landed_tasks,
+                    met_criteria=met,
+                )
+            )
+
         if prior is not None:
             for earlier in prior.earlier_ends:
                 keep_landed(
@@ -1107,6 +1160,8 @@ class WaveMixin(EngineHost):
             pending = []
             for unit_id in units:
                 if (journaled := prior.unit_ends.get(unit_id)) is not None:
+                    if journaled.status == "not_started" and finish_of(unit_id, journaled.run_id).overtaken:
+                        overtaken.add(unit_id)
                     settle(
                         UnitEnd(
                             unit_id=unit_id,
@@ -1129,6 +1184,17 @@ class WaveMixin(EngineHost):
                     resume_runs[unit_id] = unit_run
             pending = [*resume_runs, *pending]
             released.update(not_landed)  # the board may have changed while no one watched
+        if not run.fresh:
+            for unit_id in list(pending):
+                finish = finish_of(unit_id, resume_runs.get(unit_id))
+                if finish.overtaken:
+                    pending.remove(unit_id)
+                    leave_out(unit_id, resume_runs.pop(unit_id, None), finish)
+                elif finish.by:
+                    log.warning(
+                        "pool '%s' runs unit %s, though %s: %s not completed",
+                        step.step_id, unit_id, finished_note(finish.by), ", ".join(finish.left),
+                    )
         # unit runs an earlier start of the wave set aside: continued after every other unit
         set_aside = set(prior.set_aside) if prior is not None else set()
 
@@ -1286,6 +1352,8 @@ class WaveMixin(EngineHost):
             ended = {u: unit_tasks.get(u, [u]) for u in units if u in not_landed}
             # a unit that comes back by itself needs a board change since it ended; "" is no task
             waits = {u: "" for u in stopped if source == "intake" and u not in released}
+            if source == "intake":  # the board may still admit what a later run completed
+                waits.update(dict.fromkeys(overtaken, ""))
             found = units_to_take_back(
                 ended,
                 formed,
@@ -1313,6 +1381,7 @@ class WaveMixin(EngineHost):
                     self._wave_units_ended[:] = [r for r in self._wave_units_ended if r.unit_id != unit_id]
                 stopped.pop(unit_id, None)
                 released.discard(unit_id)
+                overtaken.discard(unit_id)
                 waited.pop(unit_id, None)
                 unit_tasks.pop(unit_id, None)
                 tids = [t.id for t in unit]

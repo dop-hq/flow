@@ -492,10 +492,7 @@ class StepEngine(
                         # `dop close` takes no run that already ended
                         interrupted = state_before.status == "interrupted"
                         close = f"; close it with dop close {run_id}" if interrupted else ""
-                        raise RuntimeError(
-                            f"run {run_id} is not continued, as run {hold.run_id} completed "
-                            f"{state_before.only_task} after it{close}"
-                        )
+                        raise RuntimeError(f"run {run_id} is not continued, as {hold.note} after it{close}")
                     resumed = True
                     replay = journal.replay_log()
         elif unit is None:

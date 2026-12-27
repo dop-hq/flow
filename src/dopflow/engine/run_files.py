@@ -132,6 +132,23 @@ def unfinished_extends_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[E
     return found
 
 
+def overtaken_unit_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[EventJournal, RunState]]:
+    """The interrupted unit runs started from `workflow_path` with `extends` that no wave continues,
+    as later runs completed what they had left to do (`run_hold`), oldest first. Each stays open
+    until `dop close`."""
+    target = str(workflow_path.resolve())
+    found: list[tuple[EventJournal, RunState]] = []
+    for journal in list_run_journals(runs_dir):
+        state = journal.reconstruct()
+        if state.wave_run is None or state.status != "interrupted":
+            continue
+        if extends_run_file(journal.read_events()) != target:
+            continue
+        if run_hold(runs_dir, journal, resume=True) is not None:
+            found.append((journal, state))
+    return found
+
+
 def unfinished_merged_workflow(
     runs_dir: Path, workflow_path: Path, *, wave: bool, waiting: bool = False
 ) -> tuple[str, WorkflowSpec] | None:

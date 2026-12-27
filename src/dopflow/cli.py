@@ -68,6 +68,7 @@ from dopflow.engine import (
     WaveRefused,
     build_plan,
     journaled_spec,
+    overtaken_unit_runs,
     runs_left_to_resume,
     unfinished_extends_runs,
     unfinished_merged_workflow,
@@ -1983,7 +1984,8 @@ def _stopped_softly(runs_dir: Path) -> bool:
 @contextlib.contextmanager
 def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
     """When the block ends, name every unfinished run the workflow file started with `extends` that
-    the block did not continue and no other process runs."""
+    the block did not continue and no other process runs, unit runs only when later runs completed
+    what they had left to do."""
 
     def starts(journal: EventJournal) -> int:
         return sum(isinstance(ev, RunStartedEvent) for ev in journal.read_events())
@@ -2004,20 +2006,30 @@ def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
                 if hold is None:
                     why = f"was not continued; a later dop resume tries it again, dop close {run_id} closes it"
                 elif hold.overtaken:
-                    why = (
-                        f"is not run again, as run {hold.run_id} completed {state.only_task} after it; "
-                        f"close it with dop close {run_id}"
-                    )
+                    why = f"is not run again, as {hold.note} after it; close it with dop close {run_id}"
                 else:
                     why = (
                         f"waits for wave run {hold.run_id}, which has a unit run of {state.only_task}; "
                         f"dop close {run_id} closes it"
                     )
-                err_console.print(
-                    f"[yellow]warning:[/yellow] {escape(named)} is still unfinished and {escape(why)}",
-                    highlight=False,
-                    soft_wrap=True,
+                _warn_unfinished(named, why)
+            for journal, state in overtaken_unit_runs(runs_dir, workflow):
+                run_id = journal.run_id
+                hold = run_hold(runs_dir, journal, resume=True)
+                if hold is None or run_owned(runs_dir, run_id):
+                    continue
+                _warn_unfinished(
+                    f"unit run {run_id} of {state.only_task}",
+                    f"is not run again, as {hold.note} after it; close it with dop close {run_id}",
                 )
+
+
+def _warn_unfinished(named: str, why: str) -> None:
+    err_console.print(
+        f"[yellow]warning:[/yellow] {escape(named)} is still unfinished and {escape(why)}",
+        highlight=False,
+        soft_wrap=True,
+    )
 
 
 def _note_runs_left_to_resume(runs_dir: Path, workflow: Path, *, continued: str | None) -> None:

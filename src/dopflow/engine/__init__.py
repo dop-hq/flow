@@ -37,6 +37,7 @@ from dopflow.engine.routing import HarnessSwitchMode, SleepFn
 from dopflow.engine.run_files import (
     code_checkout,
     journaled_spec,
+    overtaken_unit_runs,
     runs_left_to_resume,
     unfinished_extends_runs,
     unfinished_merged_workflow,
@@ -86,6 +87,7 @@ __all__ = [
     "interrupted_waves",
     "journaled_spec",
     "module_fingerprint",
+    "overtaken_unit_runs",
     "parse_requires",
     "path_matches",
     "render_template",

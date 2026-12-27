@@ -1,0 +1,399 @@
+"""`dop resume` of a wave whose unit a later run of the same workflow file completed."""
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from test_workflow_extends import (
+    _events_of,
+    _layout,
+    _pool_doc,
+    _run_of,
+    _runs,
+    _single_doc,
+    _unwrapped,
+    _write,
+)
+from typer.testing import CliRunner
+
+from dopflow.cli import app
+from dopflow.journal import EventJournal, run_hold
+from dopflow.wave_commands import WaveRefreshCommand, append_wave_command
+
+runner = CliRunner()
+
+
+def _doc(tmp_path: Path, **lanes: Any) -> dict[str, Any]:
+    """`_pool_doc` with the keys `lanes` on its pool step."""
+    doc = _pool_doc(tmp_path)
+    doc["flows"]["build"][1].update(lanes)
+    return doc
+
+
+def _unit_run(tmp_path: Path, unit: str) -> str:
+    (run_id,) = _run_of(tmp_path, unit)
+    return run_id
+
+
+def _complete_outside(tmp_path: Path, base: Path, args: list[str], *tasks: str) -> list[str]:
+    """Replace the base by a workflow without a pool and complete `tasks` in later runs of the
+    file; the ids of those runs. A person then sets the tasks ready again, so the intake admits
+    them and only the later runs keep the wave from running them."""
+    single = _single_doc(tmp_path)
+    single["tasks"] = {"provider": "yaml"}
+    single["modules"]["inside"] = {"type": "exec", "cmd": "true"}
+    _write(base, single)
+    done: list[str] = []
+    for task in tasks:
+        _set_ready(tmp_path)
+        before = set(_runs(tmp_path))
+        result = runner.invoke(app, ["run", *args, "--only", task])
+        assert result.exit_code == 0, result.output
+        (new,) = set(_runs(tmp_path)) - before
+        assert _runs(tmp_path)[new] == "completed", result.output
+        done.append(new.split("@")[1])
+    _set_ready(tmp_path)
+    return done
+
+
+def _set_ready(tmp_path: Path) -> None:
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["status"] = "ready"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+
+
+def _ends(tmp_path: Path, wave: str) -> dict[str, dict[str, Any]]:
+    """How each unit of the wave run `wave` ended, as its journal records it."""
+    events = [json.loads(line) for line in _events_of(tmp_path, wave).splitlines()]
+    return {e["unit"]: e for e in events if e["event"] == "unit_run_ended"}
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("intake", ["fixed", "live"])
+def test_dop_resume_leaves_out_an_interrupted_unit_run_a_later_run_completed(tmp_path: Path, intake: str) -> None:
+    base, _child, args = _layout(tmp_path, _doc(tmp_path, intake=intake), "T-1", "T-2")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # both unit runs park
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run, other = _unit_run(tmp_path, "T-1"), _unit_run(tmp_path, "T-2")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, unit_run)
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True)
+    assert hold is not None and (hold.run_id, hold.overtaken) == (later, True)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, unit_run) == before, result.output
+    assert _run_of(tmp_path, "T-1") == [unit_run, later], result.output
+    assert EventJournal(tmp_path / "runs" / other).reconstruct().status == "completed", result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    ends = _ends(tmp_path, wave)
+    assert (ends["T-1"]["status"], ends["T-1"]["landed"], ends["T-1"]["run_id"]) == ("not_started", False, unit_run)
+    assert ends["T-2"]["landed"] is True
+    output = _unwrapped(result.output)
+    assert _unwrapped(f"run {later} completed T-1") in output, result.output
+    assert _unwrapped(f"dop close {unit_run}") in output, result.output
+
+    again = runner.invoke(app, ["resume", *args])  # the wave is over, the unit run stays open
+
+    assert _events_of(tmp_path, unit_run) == before, again.output
+    assert _unwrapped(f"dop close {unit_run}") in _unwrapped(again.output), again.output
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+    quiet = runner.invoke(app, ["resume", *args])
+    assert unit_run not in quiet.output, quiet.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_wave_parked_again_keeps_the_overtaken_unit_left_out(tmp_path: Path) -> None:
+    doc = _doc(tmp_path, intake="live")
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-1 && exit 75; test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    base, _child, args = _layout(tmp_path, doc, "T-1", "T-2")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run, other = _unit_run(tmp_path, "T-1"), _unit_run(tmp_path, "T-2")
+    _complete_outside(tmp_path, base, args, "T-1")
+    before = _events_of(tmp_path, unit_run)
+    runner.invoke(app, ["resume", *args])  # T-2 parks again, so does the wave
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert EventJournal(tmp_path / "runs" / other).reconstruct().status == "completed", result.output
+    assert _events_of(tmp_path, unit_run) == before, result.output
+    assert len(_run_of(tmp_path, "T-1")) == 2, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_starts_no_unit_of_a_pool_not_yet_started_that_a_later_run_completed(tmp_path: Path) -> None:
+    base, _child, args = _layout(tmp_path, _doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args])  # parks before the pool
+    (wave,) = _run_of(tmp_path, "wave")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "before").touch()
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _run_of(tmp_path, "T-1") == [later], result.output
+    assert EventJournal(tmp_path / "runs" / _unit_run(tmp_path, "T-2")).reconstruct().status == "completed"
+    ends = _ends(tmp_path, wave)
+    assert (ends["T-1"]["status"], ends["T-1"].get("run_id")) == ("not_started", None)
+    assert _unwrapped(f"run {later} completed T-1") in _unwrapped(result.output), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_starts_no_waiting_unit_that_a_later_run_completed(tmp_path: Path) -> None:
+    base, _child, args = _layout(tmp_path, _doc(tmp_path), "T-1", "T-2")
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    tasks["tasks"][0]["dependencies"] = ["T-2"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-2 parks, T-1 waits for it
+    (wave,) = _run_of(tmp_path, "wave")
+    assert _run_of(tmp_path, "T-1") == []
+    del tasks["tasks"][0]["dependencies"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _run_of(tmp_path, "T-1") == [later], result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert _ends(tmp_path, wave)["T-2"]["landed"] is True
+
+
+def _grouped(tmp_path: Path, doc: dict[str, Any]) -> tuple[Path, list[str]]:
+    """`T-1` and `T-2` as the one unit `P` of the wave of `doc`."""
+    doc["units"] = {"by": "parent"}
+    base, _child, args = _layout(tmp_path, doc, "T-1", "T-2")
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["parent_id"] = "P"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    return base, args
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_leaves_out_a_grouped_unit_once_later_runs_completed_all_its_tasks(tmp_path: Path) -> None:
+    base, args = _grouped(tmp_path, _doc(tmp_path))
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    first, second = _complete_outside(tmp_path, base, args, "T-1", "T-2")
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, unit_run)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, unit_run) == before, result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    output = _unwrapped(result.output)
+    assert _unwrapped(f"run {first} completed T-1") in output, result.output
+    assert _unwrapped(f"run {second} completed T-2") in output, result.output
+    assert _unwrapped(f"dop close {unit_run}") in output, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_runs_a_grouped_unit_with_a_task_left_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    base, args = _grouped(tmp_path, _doc(tmp_path))
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "inside").touch()
+    assert run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True) is None
+
+    with caplog.at_level(logging.WARNING, logger="dopflow"):
+        result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    state = EventJournal(tmp_path / "runs" / unit_run).reconstruct()
+    assert (state.status, state.passed_tasks) == ("completed", ["T-1", "T-2"]), result.output
+    assert _ends(tmp_path, wave)["P"]["landed"] is True
+    assert f"run {later} completed T-1" in caplog.text
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_lands_what_a_left_out_unit_run_had_landed(tmp_path: Path) -> None:
+    doc = _doc(tmp_path, land_per="task")
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-1 || test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    base, args = _grouped(tmp_path, doc)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-1 lands, T-2 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().passed_tasks == ["T-1"]
+    _complete_outside(tmp_path, base, args, "T-2")
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, unit_run)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, unit_run) == before, result.output
+    assert _ends(tmp_path, wave)["P"]["landed_tasks"] == ["T-1"]
+    assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+    board = yaml.safe_load((tmp_path / "repo" / "tasks.yaml").read_text(encoding="utf-8"))
+    assert {t["id"]: t["status"] for t in board["tasks"]}["T-1"] == "done", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_left_out_unit_run_holds_no_later_run_of_its_task(tmp_path: Path) -> None:
+    base, _child, args = _layout(tmp_path, _doc(tmp_path), "T-1", "T-2")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    unit_run = _unit_run(tmp_path, "T-1")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    doc["modules"]["inside"] = {"type": "exec", "cmd": f"test -e {tmp_path}/again || exit 75", "park_on_exit": 75}
+    _write(base, doc)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    newest = _run_of(tmp_path, "T-1")[-1]
+    assert newest not in (unit_run, later)
+
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / newest), resume=True)
+
+    assert hold is None
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_unit_the_wave_took_in_after_the_later_run_is_not_left_out(tmp_path: Path) -> None:
+    base, _child, args = _layout(tmp_path, _doc(tmp_path, intake="live"), "T-1", "T-2")
+    board = tmp_path / "repo" / "tasks.yaml"
+    board.write_text(
+        yaml.safe_dump({"tasks": [{"id": "T-1", "title": "1", "status": "blocked"}, {"id": "T-2", "title": "2", "status": "ready"}]}),
+        encoding="utf-8",
+    )
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # the wave holds T-2 alone
+    (wave,) = _run_of(tmp_path, "wave")
+    _complete_outside(tmp_path, base, args, "T-1")
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    tasks["tasks"][0]["dependencies"] = ["T-2"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    runner.invoke(app, ["resume", *args])  # takes the reopened T-1 in, which waits for T-2
+    assert "pool_unit_added" in _events_of(tmp_path, wave)
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _ends(tmp_path, wave)["T-1"]["landed"] is True, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_what_a_left_out_unit_run_landed_is_not_run_again_outside_the_wave(tmp_path: Path) -> None:
+    single = _single_doc(tmp_path)
+    single["tasks"]["transitions"] = {}
+    base, _child, args = _layout(tmp_path, single, "T-1", "T-2")
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["parent_id"] = "P"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # parks outside any wave
+    outside = _unit_run(tmp_path, "T-1")
+    _set_ready(tmp_path)
+    doc = _doc(tmp_path, land_per="task")
+    doc["units"] = {"by": "parent"}
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-1 || test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    _write(base, doc)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # the unit run lands T-1 on the wave lane, T-2 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    _complete_outside(tmp_path, base, args, "T-2")
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, outside)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert _events_of(tmp_path, outside) == before, result.output
+    output = _unwrapped(result.output)
+    assert _unwrapped(f"run {unit_run} completed T-1 after it") in output, result.output
+    assert _unwrapped(f"dop close {outside}") in output, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_left_out_unit_run_of_one_task_stays_named_after_its_unit_takes_another(tmp_path: Path) -> None:
+    doc = _doc(tmp_path)
+    doc["units"] = {"by": "parent"}
+    base, _child, args = _layout(tmp_path, doc, "T-1")
+    board = tmp_path / "repo" / "tasks.yaml"
+    board.write_text(
+        yaml.safe_dump({"tasks": [{"id": "T-1", "title": "1", "status": "ready", "parent_id": "P"}]}),
+        encoding="utf-8",
+    )
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    board.write_text(
+        yaml.safe_dump(
+            {
+                "tasks": [
+                    {"id": "T-1", "title": "1", "status": "done", "parent_id": "P"},
+                    {"id": "T-3", "title": "3", "status": "ready", "parent_id": "P"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    append_wave_command(tmp_path / "runs" / wave, WaveRefreshCommand(node_id="build/lanes"))
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert len(_run_of(tmp_path, "P")) == 2, result.output  # the refreshed unit ran T-3
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True)
+    assert hold is not None and (hold.run_id, hold.note) == (later, f"run {later} completed T-1"), result.output
+    again = runner.invoke(app, ["resume", *args])
+    assert _unwrapped(f"dop close {unit_run}") in _unwrapped(again.output), again.output
