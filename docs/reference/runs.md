@@ -390,10 +390,15 @@ A scheduler runs one run of a task at a time, so with two unfinished runs of one
 
 Two rules hold a run of a workflow with `extends` back:
 
-- A run that a later run of the same task, started from the same file, overtook by completing is not continued (a unit run counts once its wave run completed too).
+- A run whose task a later run, started from the same file, completed is not continued.
+  A unit run, also of `units.by: parent` or `label`, completes each task it landed, also from a kept lane and also when it failed or parked a task afterwards (`land_per: task`).
+  Once it completed, it also completes each task whose pass ended ok, so never one its `split` left out.
+  It counts once its wave run completed.
+  A unit run you closed completes the tasks whose pass landed (`land_per: task`), unless its wave run also skipped its land flow (`land_skipped`), as no unit had landed.
   `dop run` starts a new run of the task instead, `dop run --only <task> --run-id <run-id>` refuses the overtaken one, `dop plan` previews no resume of it and `dop resume` takes no settings from it.
-- A run outside a wave and a unit run of its task work on the same lane.
-  `dop resume` therefore does not continue the run outside the wave while an unfinished wave run of the same file has a unit run of its task, open or completed, and takes no settings from it.
+- A unit run of an unfinished wave may yet complete the task of a run outside the wave.
+  `dop resume` therefore does not continue that run while an unfinished wave run of the same file has a unit run that holds its task, and takes no settings from it.
+  An open or completed unit run holds the tasks of its unit, without those its `split` left out, and those on its unit's kept lane; a failed or parked one holds what it landed, and a closed one the tasks whose pass landed.
   The run waits until that wave run completes or is closed, and is continued then unless the unit run overtook it.
   This rule is one of `dop resume` alone: while the file declares the name the run started with and no pool, `dop run` continues the run and `dop plan` previews that, also while the wave run is unfinished.
 

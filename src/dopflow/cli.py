@@ -2002,7 +2002,7 @@ def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
                     why = f"was not continued; a later dop resume tries it again, dop close {run_id} closes it"
                 elif hold.overtaken:
                     why = (
-                        f"is not run again, as run {hold.run_id} of {state.only_task} completed after it; "
+                        f"is not run again, as run {hold.run_id} completed {state.only_task} after it; "
                         f"close it with dop close {run_id}"
                     )
                 else:

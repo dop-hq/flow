@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import re
@@ -3025,10 +3026,15 @@ def awaits_resume(state: RunState) -> bool:
 
 
 def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
-    """The id of a run of the same task that started from the same workflow file after the run of
-    `journal` and completed, so that `dop resume` does not continue that one; None when there is
-    none. A unit run counts once its wave run completed too. Runs of a single-file workflow are
-    never overtaken."""
+    """The id of a run that started from the same workflow file after the run of `journal` and
+    completed its task, so that `dop resume` does not continue that one; None when there is none.
+
+    A run outside a wave that completed has completed its own task. A unit run completes tasks,
+    whatever the id of its unit: those it landed, also from a kept lane and also when it failed or
+    parked afterwards, and once it completed those whose pass ended ok, so never a task its `split` left
+    out. It counts once its wave run completed. A unit run a person closed completes the tasks
+    whose pass landed, unless its wave run also skipped its land flow (`land_skipped`), so that
+    they never reached the base. Runs of a single-file workflow are never overtaken."""
     task = journal.reconstruct().only_task
     path = extends_run_file(journal.read_events())
     if task is None or path is None:
@@ -3037,11 +3043,30 @@ def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
     index = next((i for i, j in enumerate(journals) if j.run_id == journal.run_id), len(journals))
     for later in journals[index + 1 :]:
         state = later.reconstruct()
-        if state.status != "completed" or state.only_task != task or extends_run_file(later.read_events()) != path:
+        closed = state.wave_run is not None and state.status == "closed"
+        if state.wave_run is None:
+            completed = [state.only_task] if state.status == "completed" else []
+        else:
+            passed = state.passed_tasks if state.status == "completed" else []
+            completed = [*state.landed_tasks, *passed, *(_landed_passes(later) if closed else [])]
+        if task not in completed or extends_run_file(later.read_events()) != path:
             continue
-        if state.wave_run is None or EventJournal(runs_dir / state.wave_run).reconstruct().status == "completed":
+        if state.wave_run is None:
             return later.run_id
+        wave = EventJournal(runs_dir / state.wave_run)
+        if wave.reconstruct().status != "completed":
+            continue
+        # a closed unit run reports nothing as landed to its wave run, which therefore lands its
+        # lane only along with another unit
+        if closed and any(isinstance(ev, LandSkippedEvent) for ev in wave.read_events()):
+            continue
+        return later.run_id
     return None
+
+
+def _landed_passes(journal: EventJournal) -> list[str]:
+    """The tasks whose pass the run of `journal` landed, also when it wrote no `run_completed`."""
+    return [ev.task_id for ev in journal.read_events() if isinstance(ev, PassEndedEvent) and ev.landed]
 
 
 class RunHold(NamedTuple):
@@ -3057,9 +3082,9 @@ def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold 
 
     A run that a later one overtook (`overtaking_run`) is never continued. With `resume`, as for
     `dop resume`, which continues wave runs and runs outside a wave in one go, a run outside a wave
-    also waits while an unfinished wave run of the same workflow file has a unit run of its task,
-    open or completed: both runs work on the lane of that task. Wave runs, unit runs and runs of a
-    single-file workflow are never held."""
+    also waits while an unfinished wave run of the same workflow file has a unit run that holds its
+    task (`_held_by_unit_run`): that unit run may yet complete it. Wave runs, unit runs and runs of
+    a single-file workflow are never held."""
     state = journal.reconstruct()
     task = state.only_task
     path = extends_run_file(journal.read_events())
@@ -3070,19 +3095,61 @@ def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold 
         return RunHold(later, overtaken=True)
     if not resume:
         return None
+    # each reads many journals, so once per call and only when asked for
+    kept = functools.cache(lambda: kept_lane_tasks(runs_dir))
+
+    @functools.cache
+    def unfinished_wave(run_id: str) -> list[JournalEvent] | None:
+        wave = EventJournal(runs_dir / run_id)
+        wave_state = wave.reconstruct()
+        if wave_state.wave_units is None or not awaits_resume(wave_state):
+            return None
+        events = wave.read_events()
+        return events if extends_run_file(events) == path else None
+
     for other in reversed(list_run_journals(runs_dir)):
         unit = other.reconstruct()
-        if unit.wave_run is None or unit.only_task != task or unit.status not in ("interrupted", "completed"):
+        if unit.wave_run is None:
             continue
-        wave = EventJournal(runs_dir / unit.wave_run)
-        wave_state = wave.reconstruct()
-        if (
-            wave_state.wave_units is not None
-            and awaits_resume(wave_state)
-            and extends_run_file(wave.read_events()) == path
-        ):
+        wave_events = unfinished_wave(unit.wave_run)
+        if wave_events is not None and _held_by_unit_run(task, wave_events, other, unit, kept):
             return RunHold(unit.wave_run, overtaken=False)
     return None
+
+
+def _held_by_unit_run(
+    task: str,
+    wave_events: list[JournalEvent],
+    journal: EventJournal,
+    unit: RunState,
+    kept: Callable[[], dict[str, list[str]]],
+) -> bool:
+    """Whether the unit run of `journal`, in state `unit`, of the wave of `wave_events` holds `task`.
+
+    Open or completed, it holds the tasks of its unit without those its `split` left out, and the
+    ones its unit's kept lane carries, which `kept` (`kept_lane_tasks`) lists. Failed or parked
+    (`task.park`), it holds what it landed; closed, the tasks whose pass landed."""
+    unit_id = unit.only_task
+    if unit_id is None:
+        return False
+    if unit.status == "closed":
+        return task in _landed_passes(journal)
+    if unit.status in ("failed", "parked"):
+        return task in unit.landed_tasks
+    if unit.status not in ("interrupted", "completed"):
+        return False
+    if task in unit.passed_tasks or task in unit.landed_tasks:
+        return True
+    tasks = set(unit.unit_tasks or [])
+    if not tasks:
+        # a unit run of one task does not name it: its pool does, when the unit has another id
+        pools = dict.fromkeys(ev.node_id for ev in wave_events if isinstance(ev, PoolStartedEvent))
+        tasks = {
+            t for nid in pools for p in pool_passes(wave_events, nid) for t in p.unit_tasks.get(unit_id, [])
+        } or {unit_id}
+    if task in tasks and task not in {entry.task for entry in unit.left_out}:
+        return True
+    return task in kept().get(unit_id, [])
 
 
 def resumable_runs(
