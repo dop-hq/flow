@@ -161,7 +161,7 @@ Every `run_started` (the first start and each resume) carries:
 
 A wave run's `run_started` carries `wave_units`, the units of the wave as the intake admitted them, `wave_unit_tasks`, the task IDs of each unit that is not its own one task, and no task.
 A unit run's `run_started` carries its task (the first of a unit of several), `unit_tasks`, the task IDs of a unit of several tasks in the order of their passes, `wave_run`, the id of the wave run that started it, and `wave_outputs`, the outputs of the wave steps that ended before its pool, which it reads as its own.
-The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run) or `not_started` (the pool does not run it; with a `run_id`, its interrupted unit run stays open, see [Units that later runs completed](#units-that-later-runs-completed)), and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
+The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run, which later runs did not overtake) or `not_started` (the pool does not run it; a `run_id` then names the unit run that later runs overtook, which stays open unless a person closed it, see [Units that later runs completed](#units-that-later-runs-completed)), and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
 When a unit run parks on an account limit or through an `exec` module's `park_on_exit`, the wave run journals `unit_run_parked`: `node_id`, `unit`, `run_id`, `account`, `until` (when the account frees up, epoch seconds), `wait_seconds`, `reason` (for a non-quota park) and `waits`.
 `waits: true` means the pool waits for that reset and then continues the unit run, which journals another `unit_run_started` with the same `run_id`.
 `waits: false` with an `account` or `until` means the reset lies beyond `policy.wait_for_reset_up_to_min`, so the pool holds the unit and starts no further one; without both, the pool sets the unit aside and goes on with its other units ([scheduler.md](scheduler.md#waves)).
@@ -514,8 +514,8 @@ flowchart TB
     E -->|yes| K["skipped, result from the wave journal"]
     E -->|no| R{"its unit run's own journal"}
     R -->|"completed, failed, parked"| K2["skipped, result from that journal"]
-    R -->|closed| C["not landed, task gets failure"]
-    R -->|interrupted| L{"later runs completed all its tasks?"}
+    R -->|"closed or interrupted"| L{"later runs completed all its tasks?"}
+    L -->|"no, unit run closed"| C["not landed, task gets failure"]
     R -->|"no unit run started"| L
     L -->|yes| O["left out, not_started"]
     L -->|"no, unit run open"| I["continues with its sessions"]
@@ -529,7 +529,8 @@ Per unit of a pool that had started:
 
 - A unit with a `unit_run_ended` in the wave journal is skipped with that result.
 - A unit run that ended without it, because the wave stopped first, is read from its own journal: `completed` lands on the wave lane, `failed` and `parked` (its task parked) do not.
-- A unit run you closed with `dop close <unit run id>` counts as not landed, its unit ends with status `closed`, and its task gets the `failure` transition.
+- A unit run you closed with `dop close <unit run id>` counts as not landed, its unit ends with status `closed`, and the task it stopped at gets the `failure` transition, unless later runs completed all its unit had left to do ([Units that later runs completed](#units-that-later-runs-completed)).
+  In a unit of several tasks, a task that a later run completed gets no `failure`.
 - An interrupted unit run continues with its sessions (P6), as `dop resume` continues any interrupted run, and counts in the pool's `concurrency`; its unit starts before the units that had not started.
   It keeps the packages its journal recorded (`unit_planned`), whatever the board says now, and runs no split again; a unit run that began its passes before it had a plan runs one package per task ([workflow.md](workflow.md#packages)).
 - A unit that had not started starts under the start rule, and a unit whose dependency did not land does not start.
@@ -537,12 +538,13 @@ Per unit of a pool that had started:
 
 ### Units that later runs completed
 
-A resume of a wave run of a workflow with `extends` leaves a unit out when later runs, started from the same file, completed all it had left to do, whether its unit run is interrupted or it never started one, also in a pool that had not started.
+A resume of a wave run of a workflow with `extends` leaves a unit out when later runs, started from the same file, completed all it had left to do, whether its unit run is interrupted, you closed it or it never started one, also in a pool that had not started.
 A later run completes a task as under [Resuming a workflow with `extends`](#resuming-a-workflow-with-extends).
-For an interrupted unit run, the runs since it started count; for a unit without one, the runs since the wave run started, and for a unit the pool took in later (`pool_unit_added`), only the runs since then.
+For an interrupted or closed unit run, the runs since it started count; for a unit without one, the runs since the wave run started, and for a unit the pool took in later (`pool_unit_added`), only the runs since then.
 
 - The unit ends `not_started`, and its `error` names each run that completed its tasks.
 - Its interrupted unit run stays open: the `error` names `dop close <unit run id>`, and so does the end of every `dop resume` until you close it.
+  You may close it at any time, also before the wave is resumed: the unit ends the same way, and its tasks get no `failure`.
 - The tasks its unit run had landed on the wave lane (`land_per: task`) stay landed, and the wave lands them.
 - The other units go on.
   A unit that depends on a task of the unit that did not land on the wave lane does not start.

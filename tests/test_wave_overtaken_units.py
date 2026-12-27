@@ -67,6 +67,18 @@ def _set_ready(tmp_path: Path) -> None:
     board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
 
 
+def _set_status(tmp_path: Path, task_id: str, status: str) -> None:
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    next(t for t in tasks["tasks"] if t["id"] == task_id)["status"] = status
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+
+
+def _statuses_on_board(tmp_path: Path) -> dict[str, str]:
+    board = yaml.safe_load((tmp_path / "repo" / "tasks.yaml").read_text(encoding="utf-8"))
+    return {t["id"]: t["status"] for t in board["tasks"]}
+
+
 def _ends(tmp_path: Path, wave: str) -> dict[str, dict[str, Any]]:
     """How each unit of the wave run `wave` ended, as its journal records it."""
     events = [json.loads(line) for line in _events_of(tmp_path, wave).splitlines()]
@@ -397,3 +409,109 @@ def test_a_left_out_unit_run_of_one_task_stays_named_after_its_unit_takes_anothe
     assert hold is not None and (hold.run_id, hold.note) == (later, f"run {later} completed T-1"), result.output
     again = runner.invoke(app, ["resume", *args])
     assert _unwrapped(f"dop close {unit_run}") in _unwrapped(again.output), again.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_closing_the_overtaken_unit_run_named_by_a_resume_stopped_before_its_pool_fails_no_task(
+    tmp_path: Path,
+) -> None:
+    doc = _doc(tmp_path)
+    doc["resume"] = {"on_change": "stop"}
+    policy = tmp_path / "repo" / "policy.yaml"
+    base, _child, args = _layout(tmp_path, doc, "T-1", "T-2")
+    policy.write_text("{}\n", encoding="utf-8")
+    args = [*args, "--policy", str(policy)]
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # both unit runs park
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "T-1")
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    _set_status(tmp_path, "T-1", "done")
+    (tmp_path / "inside").touch()
+    policy.write_text("locks: {base: 1}\n", encoding="utf-8")
+
+    stopped = runner.invoke(app, ["resume", *args])
+
+    assert stopped.exit_code == 1, stopped.output
+    assert "unit_run_ended" not in _events_of(tmp_path, wave)
+    assert _unwrapped(f"dop close {unit_run}") in _unwrapped(stopped.output), stopped.output
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+
+    result = runner.invoke(app, ["resume", *args, "--accept-changes"])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    end = _ends(tmp_path, wave)["T-1"]
+    assert (end["status"], end["landed"], end["run_id"]) == ("not_started", False, unit_run)
+    assert f"run {later} completed T-1" in end["error"]
+    assert "dop close" not in end["error"]
+    assert _statuses_on_board(tmp_path)["T-1"] == "done", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_overtaken_unit_run_still_lands_what_it_had_landed(tmp_path: Path) -> None:
+    doc = _doc(tmp_path, land_per="task")
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-1 || test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    base, args = _grouped(tmp_path, doc)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-1 lands, T-2 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    _complete_outside(tmp_path, base, args, "T-2")
+    _set_status(tmp_path, "T-2", "done")
+    (tmp_path / "inside").touch()
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    end = _ends(tmp_path, wave)["P"]
+    assert (end["status"], end["landed_tasks"]) == ("not_started", ["T-1"])
+    assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-2": "done"}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_unit_run_that_no_later_run_overtook_ends_closed_with_failure(tmp_path: Path) -> None:
+    _base, _child, args = _layout(tmp_path, _doc(tmp_path), "T-1", "T-2")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "T-1")
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _ends(tmp_path, wave)["T-1"]["status"] == "closed", result.output
+    assert _statuses_on_board(tmp_path)["T-1"] == "blocked", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_failure_of_a_closed_grouped_unit_run_goes_to_no_task_a_later_run_completed(tmp_path: Path) -> None:
+    base, args = _grouped(tmp_path, _doc(tmp_path))
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    _complete_outside(tmp_path, base, args, "T-1")
+    _set_status(tmp_path, "T-1", "done")
+    (tmp_path / "inside").touch()
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _ends(tmp_path, wave)["P"]["status"] == "closed", result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-2": "blocked"}, result.output

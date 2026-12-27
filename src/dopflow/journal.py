@@ -361,8 +361,8 @@ class UnitRunEndedEvent(_BaseEvent):
     """A pool's unit ended: `landed` tells whether it landed on the wave lane; `status` is `ok`,
     `failed`, `parked` (its task parked), `closed` (a person closed its unit run) or `not_started`
     (the pool does not run it; `error` says why). A continued wave ends a unit `not_started` when
-    later runs completed it (`unit_finish`); `run_id` then names its interrupted unit run, which
-    stays open. A unit run parked on an account limit has not ended: it journals
+    later runs completed it (`unit_finish`); `run_id` then names its interrupted or closed unit
+    run, and an interrupted one stays open until `dop close`. A unit run parked on an account limit has not ended: it journals
     `UnitRunParkedEvent` instead."""
 
     event: Literal["unit_run_ended"] = "unit_run_ended"
@@ -3121,8 +3121,9 @@ def unit_finish(
 
 
 def unit_run_finish(runs_dir: Path, journal: EventJournal, wave_events: list[JournalEvent]) -> UnitFinish:
-    """`unit_finish` for the interrupted unit run of `journal` of the wave of `wave_events`: of the
-    tasks of its unit, without those its `split` left out, since it started."""
+    """`unit_finish` for the interrupted or closed unit run of `journal` of the wave of
+    `wave_events`, an interrupted one staying open until `dop close`: of the tasks of its unit,
+    without those its `split` left out, since it started."""
     state = journal.reconstruct()
     out = {entry.task for entry in state.left_out}
     tasks = [t for t in _unit_run_tasks(wave_events, journal, state) if t not in out]

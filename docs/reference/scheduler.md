@@ -94,7 +94,7 @@ A unit run that parks without an account limit, through an `exec` module's `park
 - Once nothing else can run, the wave run parks, naming each unit set aside with the reason.
 - A resume continues a unit run set aside after the pool's other units.
   When it parks again, the pool sets it aside again.
-- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`.
+- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`, unless later runs completed all its unit had left to do ([Units that later runs completed](runs.md#units-that-later-runs-completed)).
 
 A unit run that parks on an account limit ([Accounts, quotas and limits](#accounts-quotas-and-limits)) is resumable, and its pool decides what follows:
 
