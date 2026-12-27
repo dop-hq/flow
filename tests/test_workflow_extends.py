@@ -3,6 +3,8 @@ board paths, the files its errors name, and resuming on the merged workflow the 
 
 import asyncio
 import hashlib
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +23,16 @@ from typer.testing import CliRunner
 
 from dopflow.cli import _wave_workflow, app
 from dopflow.engine import ExecResult, StepEngine, WaveRefused, build_plan
-from dopflow.journal import EventJournal, NodeStartedEvent, RunStartedEvent, WorkflowChangedEvent
+from dopflow.journal import (
+    EventJournal,
+    NodeStartedEvent,
+    RunStartedEvent,
+    WorkflowChangedEvent,
+    list_run_journals,
+)
 from dopflow.json_schema import json_schema
+from dopflow.ownership import run_lock
+from dopflow.protocols import Task
 from dopflow.run_read import read_journaled_workflow, read_workflow
 from dopflow.schema import load_workflow
 from dopflow.validation import validate_workflow
@@ -697,3 +707,455 @@ def test_the_published_schema_declares_extends_and_asks_nothing_else_of_such_a_f
     assert schema["if"] == {"required": ["extends"]}
     assert schema["else"] == {"required": ["name", "modules", "flows"]}
     assert "required" not in schema
+
+
+# ------------------------------------------------------------------ unfinished runs of an edited file
+
+
+def _park_until(flag: Path) -> dict[str, Any]:
+    """An exec module that parks its run until `flag` exists, and fails it while `<flag>-fail` does."""
+    return {"type": "exec", "cmd": f"test ! -e {flag}-fail && {{ test -e {flag} || exit 75; }}", "park_on_exit": 75}
+
+
+def _pool_doc(tmp_path: Path, name: str = "w") -> dict[str, Any]:
+    """A wave workflow that parks before its pool until `before` exists and in each unit until
+    `inside` does."""
+    return {
+        "name": name,
+        "entry": "build",
+        "scheduler": {"land": "land"},
+        "tasks": {"provider": "yaml", "transitions": {"landed": {"to": "done"}, "failure": {"to": "blocked"}}},
+        "modules": {
+            "before": _park_until(tmp_path / "before"),
+            "inside": _park_until(tmp_path / "inside"),
+            "merge": {"type": "exec", "access": "base-write", "lock": "base", "cmd": "true"},
+        },
+        "flows": {
+            "build": [{"use": "before"}, {"id": "lanes", "type": "pool", "items": "wave.units", "run": "unit"}],
+            "unit": [{"use": "inside"}],
+            "land": [{"use": "merge"}],
+        },
+    }
+
+
+def _single_doc(tmp_path: Path) -> dict[str, Any]:
+    return {
+        "name": "w",
+        "entry": "build",
+        "tasks": {"provider": "yaml", "transitions": {"success": {"to": "done"}}},
+        "modules": {"inside": _park_until(tmp_path / "inside")},
+        "flows": {"build": [{"use": "inside"}]},
+    }
+
+
+def _edit(path: Path, change: str) -> None:
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if change in ("rename", "rename+pool", "rename-pool"):
+        doc["name"] = "w2"
+    if change in ("remove pool", "rename-pool"):
+        doc["flows"]["build"] = [s for s in doc["flows"]["build"] if s.get("type") != "pool"]
+        del doc["flows"]["unit"]
+    if change in ("add pool", "rename+pool"):
+        doc["scheduler"] = {"land": "land"}
+        doc["modules"]["merge"] = {"type": "exec", "access": "base-write", "lock": "base", "cmd": "true"}
+        doc["flows"]["land"] = [{"use": "merge"}]
+        doc["flows"]["unit"] = [{"use": "inside"}]
+        doc["flows"]["build"] = [{"id": "lanes", "type": "pool", "items": "wave.units", "run": "unit"}]
+    _write(path, doc)
+
+
+def _layout(tmp_path: Path, doc: dict[str, Any], *ids: str) -> tuple[Path, Path, list[str]]:
+    """A base holding `doc`, the run file extending it, and the options of `dop run` and `resume`."""
+    base = _write(tmp_path / "root" / "base.yaml", doc)
+    child = _write(tmp_path / "repo" / "dopflow.yaml", {"extends": "../root/base.yaml"})
+    _write_tasks(tmp_path / "repo" / "tasks.yaml", *({"id": i} for i in ids or ("T-1",)))
+    repo = tmp_path / "repo"
+    return base, child, [str(child), "--repo", str(repo), "--runs-dir", str(tmp_path / "runs")]
+
+
+def _runs(tmp_path: Path) -> dict[str, str]:
+    """Status of every run, by its task, `wave` for a wave run."""
+    found: dict[str, str] = {}
+    for run_dir in sorted((tmp_path / "runs").iterdir()):
+        if (run_dir / "events.jsonl").is_file():
+            state = EventJournal(run_dir).reconstruct()
+            found[f"{'wave' if state.wave_units is not None else state.only_task}@{run_dir.name}"] = state.status
+    return found
+
+
+def _statuses(tmp_path: Path) -> list[tuple[str, str]]:
+    return sorted((key.split("@")[0], status) for key, status in _runs(tmp_path).items())
+
+
+def _events_of(tmp_path: Path, run_id: str) -> str:
+    return (tmp_path / "runs" / run_id / "events.jsonl").read_text(encoding="utf-8")
+
+
+def _run_of(tmp_path: Path, key: str) -> list[str]:
+    """Ids of the runs of the task `key`, or of the wave runs for `wave`, in the order they started."""
+    return [j.run_id for j in list_run_journals(tmp_path / "runs") if f"{key}@{j.run_id}" in _runs(tmp_path)]
+
+
+def _open(tmp_path: Path) -> None:
+    (tmp_path / "before").touch()
+    (tmp_path / "inside").touch()
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("change", ["remove pool", "rename", "rename-pool"])
+@pytest.mark.parametrize("stopped", ["before the pool", "inside the pool"])
+def test_dop_resume_continues_an_interrupted_wave_of_an_edited_file_as_a_wave(
+    tmp_path: Path, change: str, stopped: str
+) -> None:
+    base, _child, args = _layout(tmp_path, _pool_doc(tmp_path))
+    if stopped == "inside the pool":
+        (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    started = _runs(tmp_path)
+    assert set(started.values()) == {"interrupted"}, started
+    _edit(base, change)
+    _open(tmp_path)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    # the wave and its unit run go on; no run is new, and none ran outside the wave
+    assert set(_runs(tmp_path)) >= set(started)
+    assert _statuses(tmp_path) == [("T-1", "completed"), ("wave", "completed")], result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("change", ["remove pool", "rename", "rename-pool"])
+def test_dop_resume_continues_a_failed_wave_of_an_edited_file(tmp_path: Path, change: str) -> None:
+    base, _child, args = _layout(tmp_path, _pool_doc(tmp_path))
+    (tmp_path / "before-fail").touch()
+    runner.invoke(app, ["run", *args])
+    assert _statuses(tmp_path) == [("wave", "failed")]
+    _edit(base, change)
+    (tmp_path / "before-fail").unlink()
+    _open(tmp_path)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _statuses(tmp_path) == [("T-1", "completed"), ("wave", "completed")], result.output
+
+
+@pytest.mark.parametrize("change", ["rename", "add pool", "rename+pool"])
+@pytest.mark.parametrize("only", [["--only", "T-1"], []], ids=["single", "scheduler"])
+def test_dop_resume_continues_an_interrupted_run_of_an_edited_file(
+    tmp_path: Path, change: str, only: list[str]
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path))
+    runner.invoke(app, ["run", *args, *only])
+    started = _runs(tmp_path)
+    assert list(started.values()) == ["interrupted"], started
+    _edit(base, change)
+    _open(tmp_path)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _runs(tmp_path) == {key: "completed" for key in started}, result.output
+
+
+@pytest.mark.parametrize("opened", [False, True], ids=["parks", "passes"])
+@pytest.mark.parametrize("only", [["--only", "T-2"], []], ids=["single", "scheduler"])
+def test_dop_run_on_a_renamed_file_starts_a_new_run_and_dop_resume_continues_all(
+    tmp_path: Path, only: list[str], opened: bool
+) -> None:
+    base, child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (first,) = _runs(tmp_path)
+    run_id = first.split("@")[1]
+    _edit(base, "rename")
+    if opened:
+        _open(tmp_path)
+    before = _events_of(tmp_path, run_id)
+
+    result = runner.invoke(app, ["run", *args, *only])
+
+    assert _unwrapped(f"run {run_id}") in _unwrapped(result.output)
+    assert _unwrapped(f"dop resume {child} continues it") in _unwrapped(result.output), result.output
+    assert ("T-2", "completed" if opened else "interrupted") in _statuses(tmp_path)
+    assert _events_of(tmp_path, run_id) == before  # left to dop resume
+    _open(tmp_path)
+
+    resumed = runner.invoke(app, ["resume", *args])
+
+    assert resumed.exit_code == 0, resumed.output
+    assert set(_runs(tmp_path).values()) == {"completed"}, resumed.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_run_with_a_pool_added_starts_a_wave_and_says_that_a_run_waits(tmp_path: Path) -> None:
+    base, child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (first,) = _runs(tmp_path)
+    _edit(base, "add pool")
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["run", *args, "--only", "T-2"])
+
+    assert result.exit_code == 0, result.output
+    assert _unwrapped(f"dop resume {child} continues it") in _unwrapped(result.output), result.output
+    assert _runs(tmp_path)[first] == "interrupted"
+    assert ("wave", "completed") in _statuses(tmp_path)
+
+    resumed = runner.invoke(app, ["resume", *args])
+    assert resumed.exit_code == 0, resumed.output
+    assert _runs(tmp_path)[first] == "completed", resumed.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_run_with_the_pool_removed_leaves_the_wave_and_its_unit_runs_to_dop_resume(tmp_path: Path) -> None:
+    base, child, args = _layout(tmp_path, _pool_doc(tmp_path), "T-1")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    started = _runs(tmp_path)
+    _edit(base, "remove pool")
+    _open(tmp_path)
+
+    result = runner.invoke(app, ["run", *args])
+
+    assert _unwrapped(f"dop resume {child} continues it") in _unwrapped(result.output), result.output
+    assert {key: _runs(tmp_path)[key] for key in started} == started, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("failed", [False, True], ids=["interrupted", "failed"])
+def test_dop_run_on_a_renamed_wave_file_refuses_and_names_dop_resume(tmp_path: Path, failed: bool) -> None:
+    base, _child, args = _layout(tmp_path, _pool_doc(tmp_path))
+    if failed:
+        (tmp_path / "before-fail").touch()
+    runner.invoke(app, ["run", *args])
+    started = _runs(tmp_path)
+    _edit(base, "rename")
+
+    result = runner.invoke(app, ["run", *args])
+
+    assert result.exit_code == 1, result.output
+    assert "dopresume" in _unwrapped(result.output), result.output
+    assert "onlythatworkflow" not in _unwrapped(result.output)
+    assert _runs(tmp_path) == started
+
+
+def test_another_file_of_the_same_name_does_not_continue_a_run_of_an_extends_file(tmp_path: Path) -> None:
+    _base, child, args = _layout(tmp_path, _single_doc(tmp_path))
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    started = _runs(tmp_path)
+    other = _write(child.parent / "other.yaml", {"extends": "../root/base.yaml"})
+    _open(tmp_path)
+
+    result = runner.invoke(app, ["resume", str(other), *args[1:]])
+
+    assert result.exit_code == 0, result.output
+    assert _runs(tmp_path) == started, result.output
+
+
+def _planned(tmp_path: Path, child: Path) -> Any:
+    return build_plan(
+        load_workflow(child),
+        task=Task(id="T-1", title="T-1"),
+        runs_dir=tmp_path / "runs",
+        workflow_dir=child.parent,
+        workflow_path=child,
+    )
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_plan_previews_no_unit_run_once_the_pool_is_removed(tmp_path: Path) -> None:
+    base, child, args = _layout(tmp_path, _pool_doc(tmp_path))
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    assert _statuses(tmp_path) == [("T-1", "interrupted"), ("wave", "interrupted")]
+    _edit(base, "remove pool")
+
+    plan = _planned(tmp_path, child)
+
+    assert plan.resume_run_id is None  # the unit run is its wave's to continue
+    assert [s.step_id for s in plan.steps] == ["before", "merge"]  # the file as it is now: no pool
+
+
+def test_dop_plan_previews_no_run_outside_a_wave_once_a_pool_is_added(tmp_path: Path) -> None:
+    base, child, args = _layout(tmp_path, _single_doc(tmp_path))
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    assert _statuses(tmp_path) == [("T-1", "interrupted")]
+    _edit(base, "add pool")
+
+    plan = _planned(tmp_path, child)
+
+    assert plan.resume_run_id is None  # dop run starts a wave and leaves the run to dop resume
+    assert "lanes" in [s.step_id for s in plan.steps]
+
+
+# ------------------------------------------------------------------ unfinished runs of both modes
+
+
+def _single_run_then_pool(tmp_path: Path, *, before: str | None = None) -> tuple[Path, list[str], str]:
+    """A parked run of T-1 outside a wave, then the pool added to the base; units of the wave park
+    until `inside2` exists, the run of T-1 until `inside` does."""
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (single,) = _run_of(tmp_path, "T-1")
+    pool = _pool_doc(tmp_path)
+    pool["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    if before is not None:
+        pool["modules"]["before"]["cmd"] = before
+    _write(base, pool)
+    return base, args, single
+
+
+def _repair(tmp_path: Path) -> None:
+    (tmp_path / "before-fail").unlink(missing_ok=True)
+    (tmp_path / "before").touch()
+    (tmp_path / "inside2").touch()
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("wave", ["interrupted", "failed"])
+def test_dop_resume_continues_the_wave_and_then_the_run_outside_it(tmp_path: Path, wave: str) -> None:
+    _base, args, single = _single_run_then_pool(tmp_path)
+    if wave == "failed":
+        (tmp_path / "before-fail").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    assert ("wave", wave) in _statuses(tmp_path)
+    _repair(tmp_path)
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert set(_runs(tmp_path).values()) == {"completed"}, result.output
+    assert result.output.index("wave run") < result.output.index(f"run {single}"), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_run_that_parks_again_does_not_keep_dop_resume_from_the_wave(tmp_path: Path) -> None:
+    _base, args, _single = _single_run_then_pool(tmp_path)
+    (tmp_path / "before-fail").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    _repair(tmp_path)
+
+    result = runner.invoke(app, ["resume", *args, "--order", "board"])
+
+    assert _statuses(tmp_path) == [("T-1", "interrupted"), ("T-2", "completed"), ("wave", "completed")], result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_wave_that_parks_again_does_not_keep_dop_resume_from_the_run_outside_it(tmp_path: Path) -> None:
+    _base, args, _single = _single_run_then_pool(tmp_path)
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 1, result.output  # the wave parked
+    assert _statuses(tmp_path) == [("T-1", "completed"), ("wave", "interrupted")], result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_soft_stop_during_the_wave_leaves_the_runs_outside_it_and_names_them(tmp_path: Path) -> None:
+    # the step before the pool asks for a soft stop, as `dop stop` does, while the flag `stop` exists
+    stop = f"{sys.executable} -m dopflow stop --runs-dir {tmp_path / 'runs'}"
+    cmd = f"test -e {tmp_path}/before || exit 75; test ! -e {tmp_path}/stop || {stop}"
+    _base, args, single = _single_run_then_pool(tmp_path, before=cmd)
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    _repair(tmp_path)
+    (tmp_path / "inside").touch()
+    (tmp_path / "stop").touch()
+    before = _events_of(tmp_path, single)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert ("wave", "completed") in _statuses(tmp_path), result.output
+    assert _events_of(tmp_path, single) == before, result.output
+    assert _unwrapped(f"run {single} of T-1 is still unfinished") in _unwrapped(result.output), result.output
+
+
+# ------------------------------------------------------------------ runs dop resume leaves
+
+
+@pytest.mark.parametrize("damaged", [["T-2"], ["T-1", "T-2"]], ids=["one", "all"])
+def test_a_damaged_copy_of_one_run_leaves_the_others_to_dop_resume(tmp_path: Path, damaged: list[str]) -> None:
+    _base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    broken = {task: _run_of(tmp_path, task)[0] for task in damaged}
+    for run_id in broken.values():
+        shutil.rmtree(tmp_path / "runs" / run_id / "artifacts")
+    _open(tmp_path)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 1, result.output
+    assert _statuses(tmp_path) == [
+        (task, "interrupted" if task in damaged else "completed") for task in ("T-1", "T-2")
+    ], result.output
+    for run_id in broken.values():
+        assert _unwrapped(f"dop close {run_id}") in _unwrapped(result.output), result.output
+
+
+def test_dop_run_says_nothing_of_a_run_another_process_runs(tmp_path: Path) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (live,) = _run_of(tmp_path, "T-1")
+    _edit(base, "rename")
+    _open(tmp_path)
+
+    with run_lock(tmp_path / "runs", live):
+        result = runner.invoke(app, ["run", *args, "--only", "T-2"])
+
+    assert result.exit_code == 0, result.output
+    assert live not in _unwrapped(result.output), result.output
+
+
+def test_dop_resume_names_an_older_run_of_a_task_and_never_runs_it_after_a_later_one_completed(
+    tmp_path: Path,
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (old,) = _run_of(tmp_path, "T-1")
+    _edit(base, "rename")
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    _old, new = _run_of(tmp_path, "T-1")
+    _open(tmp_path)
+    before = _events_of(tmp_path, old)
+
+    first = runner.invoke(app, ["resume", *args])
+    second = runner.invoke(app, ["resume", *args])
+
+    for result in (first, second):
+        assert result.exit_code == 0, result.output
+        assert _unwrapped(f"run {new} of T-1 completed after it") in _unwrapped(result.output), result.output
+        assert _unwrapped(f"dop close {old}") in _unwrapped(result.output), result.output
+    assert _events_of(tmp_path, old) == before
+    assert EventJournal(tmp_path / "runs" / new).reconstruct().status == "completed"
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_dop_resume_does_not_run_a_task_again_that_a_later_wave_completed(tmp_path: Path) -> None:
+    _base, args, single = _single_run_then_pool(tmp_path)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    _repair(tmp_path)
+    runner.invoke(app, ["run", *args])
+    assert ("wave", "completed") in _statuses(tmp_path)
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, single)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _events_of(tmp_path, single) == before, result.output
+    assert _unwrapped(f"dop close {single}") in _unwrapped(result.output), result.output

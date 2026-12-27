@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -2911,16 +2911,70 @@ def current_node(state: RunState) -> str | None:
     return records[-1].node_id if records else None
 
 
+def extends_run_file(events: Sequence[JournalEvent]) -> str | None:
+    """The path of the workflow file the run of `events` started from, when that file had `extends`;
+    None for a run of a single-file workflow."""
+    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    source = first.workflow_file if first is not None else None
+    return source.path if source is not None and source.extends is not None else None
+
+
+def run_of_workflow(
+    journal: EventJournal, state: RunState, *, workflow: str, path: Path | None, any_name: bool = False
+) -> bool:
+    """Whether the run of `journal` is one of the workflow named `workflow` in the file at `path`.
+
+    A run started with `extends` belongs to the file it started from, any other to its workflow
+    name. With `any_name`, as for `dop resume`, a run of the file counts whatever name it started
+    under; else it must have that name too. Without a `path`, the name alone decides."""
+    started_from = extends_run_file(journal.read_events()) if path is not None else None
+    if path is None or started_from is None:
+        return state.workflow == workflow
+    return started_from == str(path.resolve()) and (any_name or state.workflow == workflow)
+
+
+def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
+    """The id of a run of the same task that started from the same workflow file after the run of
+    `journal` and completed, so that `dop resume` does not continue that one; None when there is
+    none. A unit run counts once its wave run completed too. Runs of a single-file workflow are
+    never overtaken."""
+    task = journal.reconstruct().only_task
+    path = extends_run_file(journal.read_events())
+    if task is None or path is None:
+        return None
+    journals = list_run_journals(runs_dir)
+    index = next((i for i, j in enumerate(journals) if j.run_id == journal.run_id), len(journals))
+    for later in journals[index + 1 :]:
+        state = later.reconstruct()
+        if state.status != "completed" or state.only_task != task or extends_run_file(later.read_events()) != path:
+            continue
+        if state.wave_run is None or EventJournal(runs_dir / state.wave_run).reconstruct().status == "completed":
+            return later.run_id
+    return None
+
+
 def find_resumable_run(
-    runs_dir: Path, *, workflow: str, only_task: str | None
+    runs_dir: Path,
+    *,
+    workflow: str,
+    only_task: str | None,
+    workflow_path: Path | None = None,
+    resume: bool = False,
+    in_wave: bool = False,
 ) -> EventJournal | None:
-    """The newest interrupted run of the same `(workflow, only_task)`."""
+    """The newest interrupted run of `only_task` that belongs to the workflow (`run_of_workflow`).
+    With `resume`, as for `dop resume`, it may have started under another name of its file, and a
+    run that a later one overtook (`overtaking_run`) is none. It is a run outside a wave, or with
+    `in_wave`, for the preview of a workflow with a pool, a wave run or a unit run, which only its
+    wave run continues."""
     for journal in reversed(list_run_journals(runs_dir)):
         state = journal.reconstruct()
         if (
             state.status == "interrupted"
-            and state.workflow == workflow
+            and (state.wave_run is not None or state.wave_units is not None) == in_wave
             and state.only_task == only_task
+            and run_of_workflow(journal, state, workflow=workflow, path=workflow_path, any_name=resume)
+            and not (resume and overtaking_run(runs_dir, journal) is not None)
         ):
             return journal
     return None

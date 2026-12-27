@@ -348,11 +348,38 @@ A later resume under the same already-accepted changes goes on without asking ag
 ### Resuming a workflow with `extends`
 
 A run of a workflow with `extends` resumes on the merged workflow it started with, read from the copy under `artifacts/`, also under `dop run` and in each unit run of a wave.
+Such a run belongs to the workflow file it started from, so another file of the same workflow name does not continue it, and a moved file does not find it.
+A run of a single-file workflow belongs to its workflow name.
+`dop resume` takes the workflow name and whether there is a pool from the merged workflow of the unfinished run, so it continues the run after either changed in the files.
+`dop run` continues such a run only while the file declares the name it started with and, as before, a pool or none.
+Else it starts a new run as usual and names the unfinished run that waits for `dop resume`, unless another process runs that one.
+A wave run that waits keeps a file that still has a pool from starting a new wave, so under a new name `dop run` refuses and names `dop resume`.
+
+One file can have unfinished runs of both kinds, after its pool was added or removed.
+One `dop resume` then continues both: the wave run first, then the runs outside a wave.
+
+```mermaid
+flowchart TB
+    R["dop resume"] --> W{"unfinished wave run of the file?"}
+    W -->|yes| V["continue the wave run"]
+    V --> S{"signal or soft stop?"}
+    S -->|yes| N["name the runs left unfinished"]
+    S -->|no| L{"interrupted runs outside a wave?"}
+    W -->|no| L
+    L -->|yes| C["continue them in lanes"]
+    C --> N
+    L -->|no| N
+```
+
+The exit code is that of the last part that did not end ok.
+`dop resume` does not continue a run that a later run of the same task, started from the same file, overtook by completing (a unit run counts once its wave run completed too).
+At its end it names every unfinished run of the file that it did not continue, with `dop close` for one that was overtaken.
+A scheduler runs one run of a task at a time, so with two unfinished runs of one task it continues the latest and names the other.
 Changes to the file being run or to a base apply to new runs: the resume journals `workflow_changed` and makes no `workflow` change that `resume.on_change` acts on.
 Prompt files are not part of the copy: they are read from their directories as they are now, and a changed one is a `node:<key>` change.
-`dop resume` needs no base: when the workflow file no longer loads, it continues with the merged workflow of the latest unfinished run of that file and says so.
+`dop resume` needs no base: when the workflow file no longer loads, it continues with the merged workflow of that run and says so.
 `dop run` picks new tasks too, so it needs the files to load.
-A copy that is missing, changed or no longer valid stops the resume; `dop close` closes such a run.
+A copy that is missing, changed or no longer valid stops the resume of its run, and `dop close` closes such a run; the other runs continue.
 To apply a corrected file to an unfinished run, close the run and start a new one.
 `dop plan` previews the merged workflow of the run it would resume, and `dop wave add` and `dop wave refresh` use that of the running wave.
 
@@ -440,6 +467,8 @@ A wave run resumes from its journal, in the same run directory and on the same w
 `dop run` starts no new wave while a failed wave run is neither landed nor closed: it names the run and offers `dop resume` and `dop close <run-id>`.
 `dop run --only` starts a new wave, so it refuses while a wave run waits to be continued.
 A wave run of another workflow, interrupted or failed, is not continued: it blocks `dop run` and `dop resume` until you close it.
+For a wave run of a workflow with `extends`, another workflow means another workflow file ([Resuming a workflow with `extends`](#resuming-a-workflow-with-extends)).
+A unit run is continued only by its wave run: neither a scheduler nor `dop run --only` takes it up.
 
 A resume appends a `run_started` with `resumed: true` and the wave's units to the wave journal.
 The wave's steps replay from the journal as any run's do: a step that ended returns its journaled outputs and runs nothing, and an interrupted one continues with its session.

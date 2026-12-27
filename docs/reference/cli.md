@@ -152,7 +152,7 @@ dop run [OPTIONS] [workflow]
 
 ## `dop resume`
 
-Continue every interrupted run of the workflow in parallel lanes, without picking new tasks. A wave workflow continues its interrupted wave run, or else its failed wave run once you repaired the wave lane, from the journal; it starts no new wave. A run another process has in progress is refused.
+Continue every interrupted run of the workflow in parallel lanes, without picking new tasks. A wave workflow continues its interrupted wave run, or else its failed wave run once you repaired the wave lane, from the journal; it starts no new wave. A workflow file with extends continues the unfinished runs it started, as what they started as: the wave run, then the runs outside a wave. A run another process has in progress is refused.
 
 ```text
 dop resume [OPTIONS] [workflow]

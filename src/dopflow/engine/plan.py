@@ -250,8 +250,13 @@ def build_plan(
     locks: dict[str, int] | None = None,
     check_tasks: list[Task] | None = None,
     workflow_dir: Path | None = None,
+    workflow_path: Path | None = None,
 ) -> PlanReport:
     """Build a strictly read-only execution plan for `dop plan`.
+
+    `workflow_path` is the file `workflow` was read from; with it, the run the plan previews a
+    resume of is one that file would continue (`run_of_workflow`): a run outside a wave for a
+    workflow without a pool, else a wave run, or for a task the unit run its wave continues.
 
     `sandbox` is the provider policy.yaml selects under `enforcement.sandbox`; None (`none`)
     marks every access level as not enforced. `withheld` lists the credential variables isolated
@@ -262,8 +267,15 @@ def build_plan(
     `check_tasks` are the tasks whose agent nodes the report checks for a route (`problems`); the
     planned task is always one of them.
     """
+    in_wave = workflow.is_wave  # of the file: the journaled workflow of a run may replace `workflow`
     if runs_dir is not None:
-        resumable = find_resumable_run(runs_dir, workflow=workflow.name, only_task=task.id if task else None)
+        resumable = find_resumable_run(
+            runs_dir,
+            workflow=workflow.name,
+            only_task=task.id if task else None,
+            workflow_path=workflow_path,
+            in_wave=in_wave,
+        )
         if resumable is not None:  # a resume runs the merged workflow the run started with
             started_with = journaled_spec(resumable.run_dir, resumable.read_events())
             if started_with is not None:
@@ -537,7 +549,11 @@ def build_plan(
     left_out: list[str] = []
     if runs_dir is not None:
         resumable = find_resumable_run(
-            runs_dir, workflow=workflow.name, only_task=task.id if task else None
+            runs_dir,
+            workflow=workflow.name,
+            only_task=task.id if task else None,
+            workflow_path=workflow_path,
+            in_wave=in_wave,
         )
         if resumable is not None:
             resume_run_id = resumable.run_id

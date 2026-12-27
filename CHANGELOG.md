@@ -15,6 +15,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   `CONTRACT_VERSION` is `4.7` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.6` keep loading.
 - A workflow file may name a base with `extends` and state only what differs: mappings merge key by key, every other value replaces the base's.
   A run journals the merged workflow (`workflow_file.extends` names the bases) and resumes on it.
+  `dop resume` finds such a run by the workflow file it started from, takes its name and pool from the journaled workflow, continues a wave run and then the runs outside a wave, and names each run of the file it left unfinished.
   Migration: none; a workflow without `extends` loads as before, apart from the variable expansion below.
 
 ### Breaking
@@ -49,6 +50,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.
 
 ### Fixed
+
+- A scheduler and `dop run --only` leave an interrupted unit run of a wave to its wave run, where they took it up outside the wave.
+  Migration: none for workflows and journals.
 
 - `dop resume` of a run parked by `on_fail` `park: true` takes up every attempt the park left behind as it passes the failed step, so later `after` routes see the accounts of the called flow's agents, and a `goto` edge's `session` wins also for its target's first attempt since the resume.
   Migration: none for workflows and journals.

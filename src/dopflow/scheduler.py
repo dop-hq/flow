@@ -52,6 +52,7 @@ from dopflow.journal import (
     find_resumable_run,
     list_run_journals,
     read_state,
+    run_of_workflow,
     scheduler_alive,
     utc_now_iso,
     waiting_reason,
@@ -276,14 +277,37 @@ class Scheduler:
                 return
 
     def _interrupted_units(self) -> list[str]:
-        """Units with an interrupted run of this workflow, oldest run first."""
+        """Units with an interrupted run of this workflow (`run_of_workflow`), oldest run first.
+        A unit run of a wave is left to its wave run."""
         found: list[str] = []
         for journal in list_run_journals(self.engine.runs_dir):
             state = journal.reconstruct()
             unit = state.only_task
-            if state.status == "interrupted" and state.workflow == self.workflow.name and unit and unit not in found:
+            if (
+                state.status == "interrupted"
+                and state.wave_run is None
+                and unit
+                and unit not in found
+                and run_of_workflow(
+                    journal,
+                    state,
+                    workflow=self.workflow.name,
+                    path=self.engine.workflow_path,
+                    any_name=not self.pick_new,
+                )
+            ):
                 found.append(unit)
         return found
+
+    def _still_resumable(self, unit_id: str) -> bool:
+        found = find_resumable_run(
+            self.engine.runs_dir,
+            workflow=self.workflow.name,
+            only_task=unit_id,
+            workflow_path=self.engine.workflow_path,
+            resume=not self.pick_new,
+        )
+        return found is not None
 
     async def _next_unit(self) -> str | None:
         """The next unit to start (an interrupted one first), or None when none may start now."""
@@ -293,11 +317,7 @@ class Scheduler:
             return None
         while self._resumable:
             unit_id = self._resumable.pop(0)
-            if (
-                unit_id not in self._attempted
-                and unit_id not in self._running
-                and find_resumable_run(self.engine.runs_dir, workflow=self.workflow.name, only_task=unit_id) is not None
-            ):
+            if unit_id not in self._attempted and unit_id not in self._running and self._still_resumable(unit_id):
                 return unit_id
         starting = self._refresh_waiting()
         if not starting:
@@ -418,7 +438,7 @@ class Scheduler:
         result: UnitResult | None = None
         try:
             try:
-                outcome = await self.engine.run(only_task=unit_id)
+                outcome = await self.engine.run(only_task=unit_id, resume=not self.pick_new)
             except OwnedElsewhere as exc:  # another process runs this unit
                 result = UnitResult(unit_id=unit_id, ok=False, error=str(exc))
             except Exception as exc:  # noqa: BLE001 - one failing unit must not stop the others

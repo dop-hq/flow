@@ -95,12 +95,14 @@ from dopflow.journal import (
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
+    extends_run_file,
     kept_lane_tasks,
     list_run_journals,
     new_run_id,
     open_unit_runs,
     pool_passes,
     read_state,
+    run_of_workflow,
     run_segments_ms,
     scheduler_alive,
     utc_now_iso,
@@ -255,26 +257,44 @@ def _open_units_note(runs_dir: Path, wave_run: str) -> str:
     )
 
 
+def _owner_of(journal: EventJournal) -> tuple[str, str]:
+    """The workflow that started the wave run of `journal`, and what alone continues the run: that
+    workflow, or for a run of a workflow with `extends` the file it started from."""
+    named = f"workflow '{journal.reconstruct().workflow}'"
+    path = extends_run_file(journal.read_events())
+    return (named, "that workflow") if path is None else (f"{named} from {path}", "that file")
+
+
 def interrupted_wave_message(runs_dir: Path, journal: EventJournal) -> str:
     """Why this workflow cannot continue the interrupted wave run of `journal`: another workflow
     started it. Names `dop close`, the open unit runs it closes too, and their tasks' board status."""
-    workflow = journal.reconstruct().workflow
+    started_by, owner = _owner_of(journal)
     return (
-        f"wave run {journal.run_id} of workflow '{workflow}' is interrupted, and only that workflow "
+        f"wave run {journal.run_id} of {started_by} is interrupted, and only {owner} "
         f"continues it; close it with dop close {journal.run_id} to start a new wave"
         + _open_units_note(runs_dir, journal.run_id)
     )
 
 
-def failed_wave_message(runs_dir: Path, journal: EventJournal, *, workflow: str | None = None) -> str:
+def renamed_wave_message(runs_dir: Path, journal: EventJournal, *, workflow: str) -> str:
+    """Why `dop run` starts no wave beside the interrupted wave run of `journal`, which this
+    workflow file started before it was renamed to `workflow`: `dop resume` continues it."""
+    return (
+        f"wave run {journal.run_id} of this workflow file is interrupted and started as workflow "
+        f"'{journal.reconstruct().workflow}', not '{workflow}'; continue it with dop resume, or close it "
+        f"with dop close {journal.run_id} to start a new wave" + _open_units_note(runs_dir, journal.run_id)
+    )
+
+
+def failed_wave_message(runs_dir: Path, journal: EventJournal, *, foreign: bool = False) -> str:
     """Why no wave starts while the wave run of `journal` is failed: repair its wave lane and
-    continue it with `dop resume`, or close it with `dop close`. When another workflow than
-    `workflow` started it, only that workflow continues it, so the message names `dop close`."""
-    started_by = journal.reconstruct().workflow
-    if workflow is not None and started_by != workflow:
+    continue it with `dop resume`, or close it with `dop close`. A `foreign` one, which another
+    workflow started, only that workflow continues, so the message names `dop close`."""
+    if foreign:
+        started_by, owner = _owner_of(journal)
         return (
-            f"wave run {journal.run_id} of workflow '{started_by}' failed and is neither landed nor closed, "
-            f"and only that workflow continues it; close it with dop close {journal.run_id} to start a new wave"
+            f"wave run {journal.run_id} of {started_by} failed and is neither landed nor closed, "
+            f"and only {owner} continues it; close it with dop close {journal.run_id} to start a new wave"
             + _open_units_note(runs_dir, journal.run_id)
         )
     return (
@@ -411,26 +431,37 @@ class WaveMixin(EngineHost):
         if problems:
             raise WaveRefused(f"{problems[0]} (dop validate lists every such read)")
 
+    def _owns(self, journal: EventJournal) -> bool:
+        """Whether the wave run of `journal` is one of this workflow, whatever name its file had when
+        it started (`run_of_workflow`)."""
+        return run_of_workflow(
+            journal, journal.reconstruct(), workflow=self.workflow.name, path=self.workflow_path, any_name=True
+        )
+
     def wave_to_continue(self, *, resume: bool) -> EventJournal | None:
         """The wave run `run_wave` continues instead of starting a wave, or None to start one.
 
         The interrupted wave run of the runs directory comes first. A failed one blocks a new wave;
-        only `resume` continues it, and only one of this workflow (the latest). Raises `WaveRefused`
-        for a wave run that blocks a new wave and that this call does not continue, including a
-        failed one of another workflow that `resume` finds no wave run of its own beside."""
+        only `resume` continues it, and only one of this workflow (the latest). Without `resume`,
+        a wave run this workflow file started under another name is not continued either. Raises
+        `WaveRefused` for a wave run that blocks a new wave and that this call does not continue,
+        including a failed one of another workflow that `resume` finds no wave run of its own
+        beside."""
         waiting = interrupted_waves(self.runs_dir)
         if waiting:
-            if waiting[-1].reconstruct().workflow != self.workflow.name:
+            if not self._owns(waiting[-1]):
                 raise WaveRefused(interrupted_wave_message(self.runs_dir, waiting[-1]))
+            if not resume and waiting[-1].reconstruct().workflow != self.workflow.name:
+                raise WaveRefused(renamed_wave_message(self.runs_dir, waiting[-1], workflow=self.workflow.name))
             return waiting[-1]
         failed = failed_waves(self.runs_dir)
         if not failed:
             return None
         if resume:
-            ours = [j for j in failed if j.reconstruct().workflow == self.workflow.name]
+            ours = [j for j in failed if self._owns(j)]
             if ours:
                 return ours[-1]
-        raise WaveRefused(failed_wave_message(self.runs_dir, failed[-1], workflow=self.workflow.name))
+        raise WaveRefused(failed_wave_message(self.runs_dir, failed[-1], foreign=not self._owns(failed[-1])))
 
     def wave_units(self, only_task: str | None = None) -> list[Unit]:
         """The units of a wave that starts now: the unit holding `only_task`, which the intake must

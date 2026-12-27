@@ -235,7 +235,7 @@ class EngineHost:
         ) -> None: ...
 
         async def run(
-            self, *, only_task: str, run_id: str | None = None, unit: UnitLink | None = None
+            self, *, only_task: str, run_id: str | None = None, unit: UnitLink | None = None, resume: bool = False
         ) -> RunOutcome: ...
 
         def _apply_task_transition(

@@ -396,8 +396,10 @@ class StepEngine(
         only_task: str,
         run_id: str | None = None,
         unit: UnitLink | None = None,
+        resume: bool = False,
     ) -> RunOutcome:
-        """Run `only_task` through the entry flow and the land flow, or resume its interrupted run.
+        """Run `only_task` through the entry flow and the land flow, or resume its interrupted run
+        (`find_resumable_run`, which `resume` turns to the rules of `dop resume`).
 
         `only_task` is any spelling of the id the board knows: the lane, the journal and every board
         write name it as the board spells it, and an id the board does not know raises `KeyError`
@@ -422,7 +424,7 @@ class StepEngine(
                 lane_owner.note(run_id=owned_run)
 
             try:
-                outcome = await self._run(only_task=only_task, run_id=run_id, unit=unit, own=own)
+                outcome = await self._run(only_task=only_task, run_id=run_id, unit=unit, resume=resume, own=own)
                 reason = f"dopflow run {outcome.run_id}"
                 return outcome
             finally:
@@ -445,7 +447,13 @@ class StepEngine(
             logger.warning("the board writes of the %s stay uncommitted: %s", reason, exc)
 
     async def _run(
-        self, *, only_task: str, run_id: str | None, unit: UnitLink | None, own: Callable[[str], None]
+        self,
+        *,
+        only_task: str,
+        run_id: str | None,
+        unit: UnitLink | None,
+        resume: bool = False,
+        own: Callable[[str], None],
     ) -> RunOutcome:
         """`run` without the board commit at its end; `own` takes the ownership of a run, before
         its journal is read."""
@@ -481,7 +489,11 @@ class StepEngine(
                     replay = journal.replay_log()
         elif unit is None:
             existing = find_resumable_run(
-                self.runs_dir, workflow=self.workflow.name, only_task=task.id
+                self.runs_dir,
+                workflow=self.workflow.name,
+                only_task=task.id,
+                workflow_path=self.workflow_path,
+                resume=resume,
             )
             if existing is not None:
                 own(existing.run_id)
