@@ -1,7 +1,8 @@
 """Compact terminal status views for `dop status`.
 
-Reads only files under `runs_dir` (journals, `scheduler.json`, and optional session log tails
-through each harness's registered `LogDecoder`); writes nothing.
+Reads files under `runs_dir` (journals, `scheduler.json`, and optional session log tails
+through each harness's registered `LogDecoder`) and the machine's slot files (`dopflow.slots`);
+writes nothing.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from dopflow.journal import (
     estimate_text,
     find_unfinished_runs,
     format_duration,
+    holders_text,
     runner_label,
     scheduler_alive,
     waiting_reason,
@@ -47,6 +49,7 @@ from dopflow.journal import (
 from dopflow.live_usage import load_journaled_policy, read_live_session_stats, split_session_cost
 from dopflow.ownership import run_owned
 from dopflow.protocols import TokenUsage
+from dopflow.slots import MachineSlots, SlotUse, slots_dir
 from dopflow.stops import stop_requested
 from dopflow.tail import QUIET_SECONDS, LineDecoder, session_log_path
 from dopflow.unit_plan import describe as describe_packages
@@ -365,6 +368,35 @@ def _last_session_line(
 def live_lock_wait(runs_dir: Path, run_id: str, state: RunState) -> LockWait | None:
     """The lock the run `run_id` waits for, or None: a wait lasts only while a process owns the run."""
     return state.lock_wait if state.lock_wait is not None and run_owned(runs_dir, run_id) else None
+
+
+def slots_in_use() -> list[SlotUse]:
+    """The slots held on this machine, by all runs of every process; reads only."""
+    try:
+        return MachineSlots(slots_dir()).usage()
+    except RuntimeError:  # no home directory
+        return []
+
+
+def live_accounts(accounts: list[Any]) -> list[Any]:
+    """The accounts of a scheduler or wave state with `active` as the machine's slot files say now,
+    for each the state marks as `shared`."""
+    try:
+        machine = MachineSlots(slots_dir())
+    except RuntimeError:  # no home directory
+        return accounts
+    return [
+        {**a, "active": machine.held("account", str(a.get("name")))} if a.get("shared") else a for a in accounts
+    ]
+
+
+def slots_text(used: list[SlotUse]) -> Text:
+    """One line per account or lock with a held slot: how many, and the runs that hold them."""
+    text = Text("Slots in use by all runs", style="bold")
+    for use in used:
+        text.append(f"\n  {use.kind} {use.name}", style="cyan")
+        text.append(f": {use.in_use} in use · {holders_text(use.holders)}")
+    return text
 
 
 def silent_step_warnings(run_dir: Path, state: RunState) -> list[str]:
@@ -879,7 +911,7 @@ def render_status(
         parts.append(lanes_text_block)
 
     # 4. Accounts with visual quota bars
-    accounts = state.get("accounts") or []
+    accounts = live_accounts(state.get("accounts") or [])
     if accounts:
         updated_ts: float | None = None
         if isinstance(raw_updated := state.get("updated_at"), str):
@@ -902,6 +934,9 @@ def render_status(
                 _account_state(acc, updated_at=updated_ts, now=now),
             )
         parts.append(table)
+
+    if used := slots_in_use():
+        parts.append(slots_text(used))
 
     # 5. Waiting queue
     if waiting:

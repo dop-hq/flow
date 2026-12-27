@@ -54,6 +54,7 @@ from dopflow.sandboxes import (
     workspace_name,
 )
 from dopflow.schema import ModuleSpec
+from dopflow.slots import RUN_ENV
 
 EXEC_META_FILE_ENV = "DOP_EXEC_META_FILE"
 
@@ -315,7 +316,11 @@ class NodeMixin(EngineHost):
         if lock_name:
             named = self._locks.get(lock_name)
             if named is None:
-                named = TrackedLock(self.lock_counts.get(lock_name, 1))
+                # a lock the policy lists counts over every process; any other belongs to this one
+                shared = None
+                if self.slots is not None and lock_name in self.lock_counts:
+                    shared = (self.slots, lock_name)
+                named = TrackedLock(self.lock_counts.get(lock_name, 1), shared=shared)
                 self._locks[lock_name] = named
             held: Any = self._holding(named, run, kind="lock", name=lock_name, node_id=nid)
         else:
@@ -678,6 +683,7 @@ class NodeMixin(EngineHost):
                     "DOP_TASK_ID": task.id,
                     "DOP_TASK_IDS": self._pass_task_ids(journal, task),
                     "DOP_LANE": ws.lane,
+                    RUN_ENV: journal.run_id,
                     "TMPDIR": str(tmp_dir),
                     **_deprecated_env(task.id),
                 }

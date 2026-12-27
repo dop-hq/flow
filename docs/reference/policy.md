@@ -22,7 +22,7 @@ Each account takes:
 - `harness`: the runner adapter it runs on, such as `claude` or `agy`.
 - `opt_in`: with `true`, an automatic route takes the account only in a run that allows its harness with `--allow-harness` (default `false`; see [Opt-in accounts](#opt-in-accounts)).
 - `models`: a map from route kind to tier to model, `models[<kind>][<tier>]`; a model is a name or `{model, effort}` (see [Model and effort](#model-and-effort)).
-- `max_concurrent`: how many nodes may run on it at once (at least 1; default unlimited).
+- `max_concurrent`: how many nodes may run on it at once on this machine, over every `dop` process (at least 1; default unlimited; see [Limits across runs](#limits-across-runs)).
 - `stop_at: {five_hour, seven_day}`: the quota utilisation at which the router stops picking it (default 0.92 each; a value above 1 reads as a percentage).
 - `quota_bucket`: the bucket of agy's usage report the router reads the account's live utilisation from (default none).
 - `billing`: `api` (the default) or `subscription`; on `subscription`, any dollar figure — runner-reported or price-estimated — is journaled as `cost_usd_estimated` (see [Billing and prices](#billing-and-prices)).
@@ -175,7 +175,7 @@ The preference applies to the first choice of an account for a session.
 A node that resumes its session keeps its account and model, and so does an experiment arm; a node with a fresh session (`session: fresh`) chooses again by the route's preference among the free accounts, even when its unit ran earlier nodes on other accounts.
 `node_started` journals the key of the route that chose the account as `route` and the preference as `prefer`, and `dop plan` shows each route's preference and each node's.
 
-When every account is at `max_concurrent`, the node waits until a slot is released.
+When every account is at `max_concurrent`, the node waits until this run or another one releases a slot.
 When every account is blocked, the node waits for the soonest reset ([scheduler.md](scheduler.md) describes the limits of that wait).
 
 `dop run --harness <name>` overrides routing: the router considers only the accounts whose harness is `<name>`, those in the route list first, then the others in declaration order.
@@ -395,7 +395,7 @@ An experiment here and an `experiment.<name>` output of the same name fail `dop 
 
 ## Locks
 
-`locks` maps a lock name to how many nodes holding that lock may run at once on this machine (an integer of at least 1):
+`locks` maps a lock name to how many nodes holding that lock may run at once on this machine, over every `dop` process (an integer of at least 1):
 
 ```yaml
 locks:
@@ -403,9 +403,40 @@ locks:
 ```
 
 A workflow declares which lock a node needs with `lock: <name>` ([workflow.md](workflow.md)), and `policy.yaml` says how many of it this machine fits.
-The engine holds one semaphore of that count per lock name, shared by every lane of the process.
-A lock not listed under `locks` counts 1.
+A listed lock counts across runs ([Limits across runs](#limits-across-runs)).
+A lock not listed under `locks` counts 1 within one `dop` process, shared by its lanes: a name such as `base` belongs to one repository.
 `dop plan` shows each node's lock and its count.
+
+## Limits across runs
+
+`max_concurrent` of an account and the counts under `locks` describe the machine, so runs started side by side share them, also runs of different repositories.
+A process holds one slot for each node it runs on a capped account, and one for each node that holds a listed lock.
+
+```mermaid
+flowchart LR
+    A["dop run<br/>repository A"] -->|"holds slots"| S[("slots directory<br/>one locked file per slot")]
+    B["dop run<br/>repository B"] -->|"holds slots"| S
+    D["dop status"] -->|reads| S
+```
+
+- A slot is a file held by `flock` under `$XDG_STATE_HOME/dopflow/slots`, else `~/.local/state/dopflow/slots`, a directory of mode `0700`; no policy key moves it.
+  Processes share slots when they see the same directory, so the runs of another user, or with another `XDG_STATE_HOME`, count apart.
+- Accounts are the same when their names are equal, and so are locks, whatever policy file names them.
+- With different counts in two policies, each process admits against its own count over the slots all processes hold: with 3 slots held by runs under `max_concurrent: 3`, a run under `max_concurrent: 2` starts no node until fewer than 2 are held.
+- Only a process whose policy sets a count holds slots for that name.
+  An account without `max_concurrent` stays unlimited, and its sessions are not counted against another policy's cap.
+- A slot of a process that died is free at once, also after `SIGKILL` or a reboot: there is nothing to clean up.
+  Processes the holder started do not hold it.
+- Processes take no turns: a waiting one tries again about once a second, and a run with more nodes queued can take a freed slot again before another run does.
+  Within one process, waiting nodes take slots in the order they came.
+- A `dop` process started inside a step of a run (the step's environment sets `DOP_RUN_ID`) counts its limits within itself, because the run that started it may hold the slot it would wait for.
+- When the slots directory cannot be written, `dop` warns once and counts within its process; the run goes on.
+- A dopflow version without slots holds none, so its sessions are not counted.
+- `stop_at` reserves nothing: each run reads the usage when it starts a session, so runs started side by side can both start a session just below the threshold.
+
+While a node waits for a slot, the quota windows are read in worker threads, so a runner's usage probe does not stall the other lanes.
+
+A node that waits for a slot journals the runs that hold it ([runs.md](runs.md#the-journal)), and `dop status` lists the slots in use by all runs ([runs.md](runs.md#dop-status)).
 
 ## Paths
 

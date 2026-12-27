@@ -22,6 +22,7 @@ from dopflow.engine.run_state import LiveRun
 from dopflow.findings import settle_or_error
 from dopflow.journal import (
     ExecutionRecord,
+    LockHolder,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
@@ -46,6 +47,7 @@ from dopflow.protocols import (
 from dopflow.routing import impl_model_of
 from dopflow.sandboxes import confining, withheld_credentials
 from dopflow.schema import ModuleSpec
+from dopflow.slots import RUN_ENV
 
 HarnessFactory = Callable[[str], RunnerAdapter]
 
@@ -299,6 +301,7 @@ class AgentMixin(EngineHost):
             "DOP_TASK_ID": task.id,
             "DOP_TASK_IDS": self._pass_task_ids(journal, task),
             "DOP_LANE": ws.lane,
+            RUN_ENV: journal.run_id,
             **_deprecated_env(task.id),
         }
         output_dir = _output_dir(journal.run_dir, nid, task.id, attempt) if mod.outputs else None
@@ -497,7 +500,9 @@ class AgentMixin(EngineHost):
                     return False, {}, err
                 finally:
                     if self.router is not None and route.account:
-                        self.router.release(route.account)
+                        self.router.release(
+                            route.account, holder=LockHolder(run_id=journal.run_id, task_id=task.id, node_id=nid)
+                        )
 
                 if res.session_id and live_sessions.get(nkey) != res.session_id:
                     live_sessions[nkey] = res.session_id

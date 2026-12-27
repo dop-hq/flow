@@ -174,7 +174,7 @@ Module keys:
   `dop plan` shows the level per node; [policy.md](policy.md) describes how it is enforced.
 - `requires`: what the node asks the router for, such as `llm(task:{{task.tier}})` or `llm(review:{{task.tier}})` ([policy.md](policy.md)).
 - `outputs`: the outputs the node declares (see [Outputs](#outputs)).
-- `lock: <name>`: the node holds a named lock while it runs, bounding how many nodes with that lock run at once across all lanes of one scheduler process.
+- `lock: <name>`: the node holds a named lock while it runs, bounding how many nodes with that lock run at once: across all lanes of one `dop` process, and for a lock `policy.yaml` lists under `locks`, across every run on the machine ([policy.md](policy.md#limits-across-runs)).
   The count comes from `locks:` in `policy.yaml` ([policy.md](policy.md#locks)) and defaults to 1.
   A step's `lock` wins over its module's, and `dop plan` shows each node's lock and its count.
   A node that has to wait journals the wait, and `dop status` shows the lock and who holds it ([runs.md](runs.md#dop-status)).
@@ -692,7 +692,7 @@ In `exec` commands every `{{placeholder}}` is shell-quoted automatically.
 Don't wrap placeholders in quotes yourself (`echo {{task.title}}`, not `echo '{{task.title}}'`).
 
 Templates reach the task as `{{task.*}}` (`id`, `title`, `tier`, `description`, `criteria`, `dod`, …), its unit as `{{unit.id}}` and `{{unit.tasks}}` (the task IDs of the unit; one for a unit of one task), and its package as `{{package.*}}` ([Packages](#packages)).
-Agent sessions and exec nodes get the task id as `$DOP_TASK_ID`, and the IDs of the tasks of their package, comma-separated, as `$DOP_TASK_IDS`, and agent sessions also get `$DOP_SOCKET` for `dop board` ([tasks.md](tasks.md#agent-board-channel)).
+Agent sessions and exec nodes get the run id as `$DOP_RUN_ID` (a `dop` started with it counts its limits within its own process, [policy.md](policy.md#limits-across-runs)), the task id as `$DOP_TASK_ID`, and the IDs of the tasks of their package, comma-separated, as `$DOP_TASK_IDS`, and agent sessions also get `$DOP_SOCKET` for `dop board` ([tasks.md](tasks.md#agent-board-channel)).
 Exec nodes also get `$DOP_EXEC_META_FILE`, a path inside `$TMPDIR` where an external runner such as `dop-burst` may write `{"cost_usd": <number>}` so the journal and `dop report` include remote compute cost.
 They also get `$TMPDIR`, a private directory for each node attempt under the OS temp directory (`<tempdir>/dopflow/<run-id>/<flow>_<node>-<attempt>`), outside the repository and workspace tree, created before the node starts and removed when it ends.
 Parallel lanes never share scratch files in `/tmp`, and tools run inside `$TMPDIR` do not walk up into the repository.

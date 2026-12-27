@@ -51,7 +51,8 @@ async def cancel_when(job: Coroutine[Any, Any, Any], reached: Callable[[], objec
 def queued(lock: asyncio.Lock | asyncio.Semaphore) -> int:
     """How many tasks wait to acquire `lock`. A test reads this where it needs the waiter
     queued, not only journaled."""
-    return len(getattr(lock, "_waiters", None) or ())
+    turn = getattr(lock, "_turn", None)  # where the waiters of a shared `TrackedLock` line up
+    return len(getattr(lock, "_waiters", None) or ()) + (queued(turn) if turn is not None else 0)
 
 
 class BoardReads:

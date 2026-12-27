@@ -95,6 +95,10 @@ The append-only event log of a run; the source of truth for resume and audit.
 
 **Lock**:
 A name a node holds while it runs; nodes holding the same lock never run at the same time, across all lanes.
+The policy can count a lock above 1, and a lock it counts holds across every run on the machine.
+
+**Slot**:
+One of the places an account's `max_concurrent` or a counted lock has on a machine; every `dop` process on it shares them.
 
 **Attempt**:
 One execution of a node within a run: the index into that run's journal that replay, per-attempt

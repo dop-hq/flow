@@ -314,8 +314,8 @@ class ModuleSpec(BaseModel):
     """Outputs declared with `record: true`: measurements `dop report --json` lists per task."""
     lock: str | None = None
     """Name of a lock the node holds while it runs: nodes holding the same lock run at most as many
-    at once, across the lanes of one scheduler process, as `policy.yaml` `locks:` counts for it (1
-    when it does not list the lock)."""
+    at once as `policy.yaml` `locks:` counts for it, across every run on the machine; a lock it does
+    not list counts 1 across the lanes of one `dop` process."""
     interactive: bool = False
     """An exec module only: when `dop run` is attached to a terminal, the command gets its stdin,
     stdout and stderr, one interactive node at a time; without a terminal it runs with stdin closed

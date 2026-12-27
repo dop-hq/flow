@@ -21,6 +21,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   `dop resume` finds such a run by the workflow file it started from, takes its name and pool from the journaled workflow, continues a wave run and then the runs outside a wave, and names each run of the file it left unfinished.
   No command continues a run whose task a later run of the file completed, and `dop resume` holds a run outside a wave while an unfinished wave run of the file has a unit run that holds its task.
   Migration: none; a workflow without `extends` loads as before, apart from the variable expansion below.
+- `max_concurrent` of an account and the counts under `locks` hold across every `dop` process of a machine, through one locked file per slot under `$XDG_STATE_HOME/dopflow/slots`, and `dop status` lists the slots in use by all runs.
+  `lock_waiting` and `lock_acquired` take the `kind` `account`, `dop status --json` gains `slots` and `accounts[].shared`, and the steps of a run get `DOP_RUN_ID`.
+  Migration: none; runs started side by side wait for each other where their counts were kept apart.
 
 ### Breaking
 

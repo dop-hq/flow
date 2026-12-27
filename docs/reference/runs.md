@@ -200,11 +200,14 @@ A node that replaced its start HEAD, such as a rebase, records no `commit_size`,
 An `exec` module with `park_on_exit` that exits with that code journals `node_waiting` with the command's stderr or stdout as `reason` and ends the run interrupted with no `run_completed` and no task transition, posting the reason as a board comment when the task provider declares `can_comment`.
 An `exec` module with `retry_on_exit` runs its command again within the same attempt while it exits with a listed code, and parks the run the same way once the reruns are spent ([workflow.md](workflow.md)).
 An `on_fail` edge with `park: true` parks the same way, with `parks_step: true` on the `node_waiting` of the failed step ([workflow.md](workflow.md#parking-on-a-failed-step)).
-A node whose `lock:` is not free at once, and a unit run that has to wait for its turn to land on its target branch, journal `lock_waiting` before the wait: `node_id` (for a landing, the land flow), `task_id`, `kind` (`lock` or `land`), `lock` (the lock's name, for `land` the target branch) and `holders`, each with `run_id`, `task_id` and `node_id`.
+A node whose `lock:` is not free at once, a unit run that has to wait for its turn to land on its target branch, and an agent node whose accounts are all at `max_concurrent` journal `lock_waiting` before the wait: `node_id` (for a landing, the land flow), `task_id`, `kind` (`lock`, `land` or `account`), `lock` (the lock's name, for `land` the target branch, for `account` the full accounts joined by commas) and `holders`, each with `run_id`, `task_id` and `node_id`.
 A lock with a count above 1 names every holder.
+A holder of a listed lock or of an account can be a run of another `dop` process and another runs directory ([policy.md](policy.md#limits-across-runs)).
+`holders` is empty when another process holds the slot and its slot file names no run.
+A wait for an account is journaled only where the machine's slots count it, and follows the `node_waiting` that names the accounts.
 `lock_waiting` is journaled again when the holders change while the wait goes on, also when a landing run moves to another node, so the last one names the current holders.
 A holder that has its turn to land and runs no node yet has no `node_id`.
-`lock_acquired` (`node_id`, `task_id`, `kind`, `lock`) ends the wait, and a lock that is free at once journals neither.
+`lock_acquired` (`node_id`, `task_id`, `kind`, `lock`; for `account`, the account the node got a slot of) ends the wait, and a lock or slot that is free at once journals neither.
 The wait comes before `node_started`, so it is no part of the node's duration.
 
 An `interactive: true` module with `on_detached: skip` that runs without an attached terminal journals `node_skipped` (`node_id`, `flow`, `step_id`, `module`, `task_id`, `reason`) instead of `node_started`, and the run goes on as if the node had completed ([workflow.md](workflow.md#modules)).
@@ -288,8 +291,10 @@ The quota probes of the ten-second write run off the scheduler's event loop, and
 It redraws every two seconds on a terminal and prints once otherwise.
 On a terminal, a footer lists the active toggles and scroll controls: arrows, PgUp/PgDn, Home/End or `j`/`k` scroll a tall frame, `d` toggles completed wave units, `u` toggles unfinished runs outside the scheduler, `t` toggles the last decoded session line per lane, `e` toggles recent events, `s` requests a soft stop as [`dop stop`](#dop-stop) does and pressed again undoes it, and `q` or Ctrl-C leaves the view and prints the last frame once.
 A window whose reset time is unknown or has passed shows none.
+The `Active` column of an account with `max_concurrent` counts the sessions of every `dop` process on the machine.
+Below the accounts, and after the latest run when no scheduler runs, `Slots in use by all runs` lists each account and listed lock with a held slot, how many, and the runs, tasks and nodes that hold them ([policy.md](policy.md#limits-across-runs)).
 While a [silent step](#silent-steps) stays silent, `dop status` shows its report as a warning, in the scheduler view and for the latest run; the warning goes when the log is written again, the step ends, or no process owns the run.
-A run that waits for a lock shows it in its lane row, such as `waiting for lock 'base' held by run 20261227-1614-5c97 (TASK-2, land/gated-merge)` or `waiting to land on 'dop/wave' held by …`, every holder of a counted lock included.
+A run that waits for a lock or an account's slot shows it in its lane row, such as `waiting for lock 'base' held by run 20261227-1614-5c97 (TASK-2, land/gated-merge)`, `waiting for a slot of account 'claude-sub' held by …` or `waiting to land on 'dop/wave' held by …`, every holder of a counted one included.
 In place of the step time, the row shows how long the wait has lasted, and it shows no session activity or log line until the wait ends.
 Without a running scheduler, the latest run shows the same text on a `Waiting:` line.
 A wait shows only while a process owns the run and ends with the run or its resume.
@@ -306,6 +311,7 @@ A pool the flow runs more than once shows its latest run.
 Without a running scheduler, `dop status` shows the latest run, with status `parked` and the park's kind and reason when a node parked its task, or status `interrupted` and the parked reason when a node parked the run (on quota or through `park_on_exit`).
 When unfinished runs exist (runs without `run_completed`), `dop status` lists them and whether each is interrupted (with its parked reason when one is journaled) or closed.
 `dop status` writes nothing.
+Besides the runs directory it reads the machine's slots directory.
 
 ### dop status --json
 
@@ -319,13 +325,14 @@ Its keys:
 - `stop_reason`: why it stopped, `null` while it runs;
 - `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began;
 - `waiting`: the tasks that wait to start, each with `id`, `title` and `reason`;
-- `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, utilization and reset time of each window, `blocked`, `reason`, …); `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown.
+- `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, `shared`, utilization and reset time of each window, `blocked`, `reason`, …); with `shared: true`, `active` counts the sessions of every `dop` process on the machine; `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown;
+- `slots`: only while a run on the machine holds one, each account and listed lock with a held slot: `kind` (`account` or `lock`), `name`, `in_use` and `holders`, each with `run_id`, `task_id` and `node_id`.
 
 While a scheduler runs, `units` are its units with its unit status (`running`, `ok`, `failed`, `parked`, `interrupted`).
 A wave's unit also reads `waiting` while its pool waits for its account's reset, and `interrupted` while the pool holds it beyond the wait.
 Without a live scheduler the object describes the latest run with `live: false`: one unit, the run's task, with the run's status (`completed`, `failed`, `parked`, `interrupted`, `running`, `closed`), `stopped_at` the end of its latest segment (`null` while it runs or after an interruption), `stop_reason` its close reason, task park or waiting reason, and empty `waiting` and `accounts`.
 For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
-With no runs it prints the same keys with `null` values and empty lists, and exits 0.
+With no runs it prints the same keys with `null` values and empty lists, and exits 0; `slots` is there too while a run of another runs directory holds one.
 
 [examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail, [`dop diff <run_id>`](#dop-diff) on the key `D` and the [outline](#dop-session-outline) on the key `L`), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since` (the outline on `L` too), and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
 Its `[context]` header reads `dop status --json --context` for pipeline stages, scheduler counts, optional burst profile and spend, and host load.

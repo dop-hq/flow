@@ -96,6 +96,7 @@ from dopflow.resets import spend_reset
 from dopflow.routing import PolicyRouter
 from dopflow.rules import PoolIntake, PoolOrder, Rules
 from dopflow.schema import EdgeSpec, ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
+from dopflow.slots import machine_slots
 from dopflow.terminal import Terminal
 from dopflow.unit_plan import PLAN_KEY, LeftOut, PlanRefused, check_plan, parse_plan
 
@@ -258,6 +259,8 @@ class StepEngine(
             if isinstance(count, bool) or count < 1:
                 raise ValueError(f"locks['{lock_name}'] must be at least 1, got {count!r}")
         self.lock_counts: dict[str, int] = dict(raw_locks)
+        # the slots the dop processes of this machine share, for the locks `locks:` lists
+        self.slots = machine_slots()
         # named semaphores of `lock:`, shared by every lane this engine runs
         self._locks: dict[str, TrackedLock] = {}
         # per-target-branch locks serialising concurrent unit `scheduler.land` runs in a wave

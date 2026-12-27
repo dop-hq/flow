@@ -24,6 +24,13 @@ def _no_user_policy(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.Te
 
 
 @pytest.fixture(autouse=True)
+def _no_machine_slots(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """A test never uses the real state directory: the slots of the machine's runs would count for
+    the test's sessions, and the test's for them."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
+@pytest.fixture(autouse=True)
 def _no_repo_feedback(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     """A test reads no feedback file unless it names one: the default `docs/evaluations/feedback.jsonl`
     of the current directory is the repository's own, and its verdicts would change every report."""

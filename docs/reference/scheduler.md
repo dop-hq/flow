@@ -146,6 +146,7 @@ With `dop run --route '*=<accounts>'`, only the accounts the `*` route names, th
 Every lane's unit run, and a wave run's unit runs, apply the same `--prefer`, `--route` and `--allow-harness`.
 
 All lanes share one router, so a node whose accounts are all at `max_concurrent` waits until a slot is released.
+The count covers every `dop` process on the machine, so the slot can be held by another run ([policy.md](policy.md#limits-across-runs)).
 A failing unit applies its `failure` or `exhausted` transition and the others go on.
 A unit whose task parks applies its `parked` transition and the others go on as well ([tasks.md](tasks.md#parking-a-task)).
 `units` other than `by: task` stop the scheduler with that reason.

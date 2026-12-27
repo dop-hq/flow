@@ -247,6 +247,8 @@ from dopflow.status_view import (
     live_footer,
     live_lock_wait,
     silent_step_warnings,
+    slots_in_use,
+    slots_text,
     soft_stop_state,
 )
 from dopflow.stops import request_stop, stop_requested
@@ -3435,12 +3437,15 @@ def status(
     breadcrumbs and recent session activity, accounts with quota bars, waiting tasks, recent events
     and unfinished runs, redrawn every two seconds on a terminal (scroll with arrows/PgUp/PgDn/Home/End/j/k,
     toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes
-    it, `q` leaves) and printed once otherwise. `--json`
+    it, `q` leaves) and printed once otherwise. Either view lists the account and lock slots in use by
+    every run on the machine. `--json`
     prints one object once, also on a terminal: workflow, live, started_at, updated_at,
-    stopped_at, stop_reason, units, waiting and accounts; without a live scheduler it describes
-    the latest run with `live: false`, and with no runs the empty object. `--json --context` prints
-    `{stages, next}` including optional burst profile/cost state and host load. Reads only files
-    under the runs directory, and only `s` writes one.
+    stopped_at, stop_reason, units, waiting and accounts, and slots while a run on the machine
+    holds one; without a live scheduler it describes the latest run with `live: false`, and with no
+    runs the empty object, apart from slots. `--json --context` prints `{stages, next}` including
+    optional burst profile/cost state and host load. Reads the files under the runs directory and
+    of the machine's slots directory (`$XDG_STATE_HOME/dopflow/slots`, else
+    `~/.local/state/dopflow/slots`), and only `s` writes one, under the runs directory.
     """
     runs_dir = _default_runs_dir(runs_dir)
     if as_json and context:
@@ -3505,6 +3510,8 @@ def status(
         return
     journal = find_latest_run(runs_dir)
     if journal is None:
+        if used := slots_in_use():
+            console.print(slots_text(used))
         err_console.print(f"[yellow]no runs found in[/yellow] {escape(str(runs_dir))}")
         raise typer.Exit(code=1)
 
@@ -3596,6 +3603,8 @@ def status(
             str(rec.denials),
         )
     console.print(table)
+    if used := slots_in_use():
+        console.print(slots_text(used))
     unfinished = find_unfinished_runs(runs_dir)
     if unfinished:
         console.print(unfinished_runs_table(unfinished))

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
 from pydantic import BaseModel
 
+from dopflow import slots
 from dopflow.harnesses import adapter_for, available_harnesses
+from dopflow.journal import LockHolder
 from dopflow.protocols import RateWindow, RouteDecision, RouteRequest, RunnerAdapter
 from dopflow.schema import (
     ALL_ROUTES,
@@ -97,6 +100,12 @@ class _BlockInfo:
     reason: str | None = None
 
 
+class BusyDecision(RouteDecision):
+    """A decision to wait for a free slot; `full` names the accounts at their `max_concurrent`."""
+
+    full: tuple[str, ...] = ()
+
+
 class AccountStatus(BaseModel):
     """Read-only snapshot of one configured account for `dop plan`."""
 
@@ -105,6 +114,8 @@ class AccountStatus(BaseModel):
     quota_bucket: str | None = None
     active: int = 0
     max_concurrent: int | None = None
+    shared: bool = False
+    """Whether `active` and `max_concurrent` cover every dop process of the machine."""
     five_hour_util: float | None = None
     five_hour_resets_at: int | None = None
     seven_day_util: float | None = None
@@ -213,6 +224,10 @@ class PolicyRouter:
             account_name: _AccountRuntimeState() for account_name in spec.accounts
         }
         self._release_waiters: list[asyncio.Future[None]] = []
+        # the slots of the machine this process holds for its sessions, per account
+        self._slots = slots.machine_slots()
+        self._held: dict[str, list[tuple[LockHolder | None, slots.Slot]]] = {}
+        self._poller: asyncio.Task[None] | None = None  # wakes the waiters for slots others can free
 
     def routes_automatically(self, account: AccountSpec) -> bool:
         """Whether an automatic route may take `account`: every account but an `opt_in` one whose
@@ -538,8 +553,10 @@ class PolicyRouter:
             return f"harness '{account.harness}' adapter cannot be built: no live quota"
         return f"harness '{account.harness}' not installed: no live quota"
 
-    def _block_of(self, account_name: str, now_s: float, *, allow_opt_in: bool = False) -> _BlockInfo:
-        return self._block_and_rate(account_name, now_s, allow_opt_in=allow_opt_in)[0]
+    def _block_of(
+        self, account_name: str, now_s: float, *, allow_opt_in: bool = False, probe: bool = True
+    ) -> _BlockInfo:
+        return self._block_and_rate(account_name, now_s, allow_opt_in=allow_opt_in, probe=probe)[0]
 
     def _block_and_rate(
         self, account_name: str, now_s: float, *, allow_opt_in: bool = False, probe: bool = True
@@ -603,9 +620,10 @@ class PolicyRouter:
             if exp.enabled and exp.applies_to in {composite, req.kind}
         ]
 
-    def pick(self, req: RouteRequest) -> RouteDecision:
-        """Pick and reserve an account according to experiments, quotas, caps, and spreading."""
-        return self._pick_internal(req, reserve=True, harness_override=None)
+    def pick(self, req: RouteRequest, *, holder: LockHolder | None = None) -> RouteDecision:
+        """Pick and reserve an account according to experiments, quotas, caps, and spreading. `holder`
+        names the run and node of the reservation to the processes that wait for the account."""
+        return self._pick_internal(req, reserve=True, harness_override=None, holder=holder)
 
     def preview(
         self,
@@ -622,9 +640,14 @@ class PolicyRouter:
         harness_override: str | None,
         *,
         reserve: bool = True,
+        holder: LockHolder | None = None,
+        probe: bool = True,
     ) -> RouteDecision:
-        """Pick a route, honoring an explicit CLI `--harness` override (its `opt_in` accounts included)."""
-        return self._pick_internal(req, reserve=reserve, harness_override=harness_override)
+        """Pick a route, honoring an explicit CLI `--harness` override (its `opt_in` accounts included).
+        Without `probe` no adapter is asked for a quota window (`rate_of`)."""
+        return self._pick_internal(
+            req, reserve=reserve, harness_override=harness_override, holder=holder, probe=probe
+        )
 
     def _pick_internal(
         self,
@@ -632,6 +655,8 @@ class PolicyRouter:
         *,
         reserve: bool,
         harness_override: str | None,
+        holder: LockHolder | None = None,
+        probe: bool = True,
     ) -> RouteDecision:
         now_s = self._clock()
 
@@ -641,6 +666,8 @@ class PolicyRouter:
                 harness_override=harness_override,
                 now_s=now_s,
                 reserve=reserve,
+                holder=holder,
+                probe=probe,
             )
 
         # 1. Check active A/B experiment first
@@ -649,13 +676,15 @@ class PolicyRouter:
             exp_name, arm_name, arm, on_limit = exp_match
             account = self.spec.accounts[arm.account]
             st = self._state[arm.account]
-            block = self._block_of(arm.account, now_s, allow_opt_in=False)
+            block = self._block_of(arm.account, now_s, allow_opt_in=False, probe=probe)
             if not block.blocked:
                 model = self.model_for(arm.account, req, arm_model=arm.model)
                 effort = self.effort_for(arm.account, req, arm_model=arm.model)
                 model, effort = self.session_model(account.harness, model, req, effort)
-                if account.max_concurrent is not None and st.active >= account.max_concurrent:
-                    return RouteDecision(
+                full = account.max_concurrent is not None and st.active >= account.max_concurrent
+                if full or (reserve and not self._reserve(arm.account, holder)):
+                    return BusyDecision(
+                        full=(arm.account,),
                         account=arm.account,
                         harness=account.harness,
                         model=model,
@@ -666,8 +695,6 @@ class PolicyRouter:
                         busy=True,
                         reason=f"{arm.account}: max_concurrent ({account.max_concurrent}) reached",
                     )
-                if reserve:
-                    st.active += 1
                 return RouteDecision(
                     account=arm.account,
                     harness=account.harness,
@@ -726,6 +753,8 @@ class PolicyRouter:
             allow_opt_in=False,
             prefer=prefer,
             route=route,
+            holder=holder,
+            probe=probe,
         )
         if primary.account is not None and not primary.busy and primary.wait_seconds is None:
             return primary
@@ -738,11 +767,15 @@ class PolicyRouter:
                 allow_opt_in=False,
                 prefer=prefer,
                 route=route,
+                holder=holder,
+                probe=probe,
             )
             if fb.account is not None and not fb.busy and fb.wait_seconds is None:
                 return fb.model_copy(update={"fallback": True, "reason": primary.reason})
             if not primary.busy and fb.busy:
                 return fb
+            if isinstance(primary, BusyDecision) and isinstance(fb, BusyDecision):
+                return primary.model_copy(update={"full": (*primary.full, *fb.full)})
             if (
                 primary.wait_seconds is not None
                 and fb.wait_seconds is not None
@@ -758,6 +791,8 @@ class PolicyRouter:
         harness_override: str,
         now_s: float,
         reserve: bool,
+        holder: LockHolder | None,
+        probe: bool,
     ) -> RouteDecision:
         matching_accounts = [
             name
@@ -780,6 +815,8 @@ class PolicyRouter:
                 allow_opt_in=True,
                 prefer=prefer,
                 route=route,
+                holder=holder,
+                probe=probe,
             )
 
         # Direct CLI harness override with no account entry in policy.yaml
@@ -803,6 +840,8 @@ class PolicyRouter:
         allow_opt_in: bool,
         prefer: Prefer,
         route: str | None = None,
+        holder: LockHolder | None = None,
+        probe: bool = True,
     ) -> RouteDecision:
         """Choose among the candidates that are neither blocked nor full by `prefer`, ties by
         candidate order; an account whose utilization is unknown counts as full headroom under
@@ -814,7 +853,7 @@ class PolicyRouter:
         for idx, name in enumerate(candidates):
             account = self.spec.accounts[name]
             st = self._state[name]
-            block, rate = self._block_and_rate(name, now_s, allow_opt_in=allow_opt_in)
+            block, rate = self._block_and_rate(name, now_s, allow_opt_in=allow_opt_in, probe=probe)
             if block.blocked:
                 blocked_accounts.append((block.until, name, block.reason or "blocked"))
                 continue
@@ -823,7 +862,7 @@ class PolicyRouter:
                 continue
             rank: float = 0.0
             if prefer == "least-busy":
-                rank = st.active
+                rank = self._in_use(name)
             elif prefer in ("least-headroom", "most-headroom"):
                 room = headroom_of(rate, account, now_s)
                 if prefer == "least-headroom":
@@ -832,14 +871,14 @@ class PolicyRouter:
                     rank = -(min(account.stop_at.five_hour, account.stop_at.seven_day) if room is None else room)
             eligible.append((rank, idx, name))
 
-        if eligible:
-            eligible.sort(key=lambda item: (item[0], item[1]))
-            chosen = eligible[0][2]
+        for _, _, chosen in sorted(eligible):
             account = self.spec.accounts[chosen]
             model = self.model_for(chosen, req)
             model, effort = self.session_model(account.harness, model, req, self.effort_for(chosen, req))
-            if reserve:
-                self._state[chosen].active += 1
+            # other processes may hold every slot of an account this one has room on
+            if reserve and not self._reserve(chosen, holder):
+                busy_accounts.append(chosen)
+                continue
             return RouteDecision(
                 account=chosen,
                 harness=account.harness,
@@ -850,9 +889,11 @@ class PolicyRouter:
             )
 
         if busy_accounts:
-            return RouteDecision(
+            busy_accounts.sort(key=candidates.index)
+            return BusyDecision(
                 busy=True,
                 reason=f"accounts at max_concurrent: {', '.join(busy_accounts)}",
+                full=tuple(busy_accounts),
             )
 
         if blocked_accounts:
@@ -878,40 +919,105 @@ class PolicyRouter:
         """Whether the policy defines `account_name`."""
         return account_name in self.spec.accounts
 
-    def block_of(self, account_name: str) -> tuple[bool, int | None, str | None]:
-        """`(blocked, wait_seconds, reason)` of one account right now (cooldown or quota)."""
+    def block_of(self, account_name: str, *, probe: bool = True) -> tuple[bool, int | None, str | None]:
+        """`(blocked, wait_seconds, reason)` of one account right now (cooldown or quota); without
+        `probe`, judged by the window already known."""
         now_s = self._clock()
-        block = self._block_of(account_name, now_s, allow_opt_in=True)
+        block = self._block_of(account_name, now_s, allow_opt_in=True, probe=probe)
         if not block.blocked:
             return False, None, None
         return True, max(0, math.ceil(block.until - now_s)), block.reason
 
-    def try_reserve(self, account_name: str) -> bool:
+    def try_reserve(self, account_name: str, *, holder: LockHolder | None = None) -> bool:
         """Reserve a slot on a sticky account (a resumed node never re-routes); False while the account is
         at `max_concurrent`. Checking and reserving is one step, so two lanes never take one slot."""
-        account = self.spec.accounts.get(account_name)
-        st = self._state.get(account_name)
-        if account is None or st is None:
+        if account_name not in self.spec.accounts:
             return True
-        if account.max_concurrent is not None and st.active >= account.max_concurrent:
-            return False
+        return self._reserve(account_name, holder)
+
+    def _reserve(self, account_name: str, holder: LockHolder | None) -> bool:
+        """Count one more session on the account, while this process and, with a `max_concurrent`,
+        every dop process of the machine together stay within it."""
+        cap = self.spec.accounts[account_name].max_concurrent
+        st = self._state[account_name]
+        if cap is not None:
+            if st.active >= cap:
+                return False
+            if self._slots is not None:
+                slot = self._slots.take("account", account_name, cap, holder)
+                if slot is None:
+                    return False
+                self._held.setdefault(account_name, []).append((holder, slot))
         st.active += 1
         return True
 
-    def release(self, account: str) -> None:
+    def release(self, account: str, *, holder: LockHolder | None = None) -> None:
+        """End the reservation `holder` made on `account`."""
         st = self._state.get(account)
         if st is not None and st.active > 0:
             st.active -= 1
+        if held := self._held.get(account):
+            index = next((i for i, (by, _) in enumerate(held) if by == holder), len(held) - 1)
+            held.pop(index)[1].release()
+        self._wake()
+
+    def _wake(self) -> None:
         waiters, self._release_waiters = self._release_waiters, []
         for fut in waiters:
             if not fut.done():
                 fut.set_result(None)
 
-    async def wait_for_release(self) -> None:
-        """Wait until some lane releases a slot (`release`); the caller then picks again."""
-        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    async def wait_for_release(self) -> bool:
+        """Wait until some lane releases a slot (`release`) or, with slots other processes can free,
+        until it is time to try again; the caller then picks again.
+
+        Returns:
+            Whether that pick reads the quota windows itself (`probe`). With slots of the machine it
+            does not: it would run a runner's blocking probe on the event loop at every try. The
+            windows are then read in worker threads while anyone waits.
+        """
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
         self._release_waiters.append(fut)
+        poller = self._poller
+        if self._slots is not None and (poller is None or poller.done() or poller.get_loop() is not loop):
+            self._poller = loop.create_task(self._poll())
         await fut
+        return self._slots is None
+
+    async def _poll(self) -> None:
+        """While lanes wait, every `slots.POLL_S`: read the quota windows off the event loop, then
+        wake them all, so they try again in the order they came."""
+        while self._release_waiters:
+            await asyncio.sleep(slots.POLL_S)
+            if self._release_waiters:
+                with contextlib.suppress(Exception):  # the waiters wake whatever a read does
+                    await self.refresh_windows()
+                self._wake()
+
+    def slot_holders(self, names: Sequence[str]) -> list[LockHolder] | None:
+        """The runs that hold the machine's slots of the accounts `names`; None when no slot of them
+        is held on the machine, so a wait for one counts within this process."""
+        machine = self._slots
+        if machine is None:
+            return None
+        shared = [n for n in names if self.spec.accounts[n].max_concurrent is not None and machine.held("account", n)]
+        if not shared:
+            return None
+        return [h for name in shared for h in machine.holders("account", name)]
+
+    def _shared(self, account_name: str) -> slots.MachineSlots | None:
+        """The machine's slots when they count the account's sessions."""
+        if self._slots is None or self._slots.failed or self.spec.accounts[account_name].max_concurrent is None:
+            return None
+        return self._slots
+
+    def _in_use(self, account_name: str) -> int:
+        """The sessions on the account: this process's and, where the slots count them, those of every
+        dop process of the machine."""
+        active = self._state[account_name].active
+        machine = self._shared(account_name)
+        return active if machine is None else max(active, machine.held("account", account_name))
 
     def report_rate(self, account: str, window: RateWindow) -> None:
         st = self._state.get(account)
@@ -949,7 +1055,6 @@ class PolicyRouter:
         now_s = self._clock()
         statuses: list[AccountStatus] = []
         for name, account in self.spec.accounts.items():
-            st = self._state[name]
             block = self._block_and_rate(name, now_s, allow_opt_in=True, probe=probe)[0]
             rate = self.rate_of(name, probe=probe)
             wait_s = max(0, math.ceil(block.until - now_s)) if block.blocked else None
@@ -959,8 +1064,9 @@ class PolicyRouter:
                     name=name,
                     harness=account.harness,
                     quota_bucket=account.quota_bucket,
-                    active=st.active,
+                    active=self._in_use(name),
                     max_concurrent=account.max_concurrent,
+                    shared=self._shared(name) is not None,
                     five_hour_util=rate.five_hour_util if rate else None,
                     five_hour_resets_at=rate.five_hour_resets_at if rate else None,
                     seven_day_util=rate.seven_day_util if rate else None,

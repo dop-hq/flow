@@ -573,13 +573,14 @@ class NodeWaitingEvent(_BaseEvent):
     exit_code: int | None = None  # exit code of an exec attempt
 
 
-LockKind = Literal["lock", "land"]
+LockKind = Literal["lock", "land", "account"]
 """`lock`: a named `lock:`; `land`: the turn of a unit run to land on its target branch."""
 
 
 class LockHolder(BaseModel):
-    """A run that holds a lock, with its task and the node it is at; `node_id` is None for a unit run
-    that took its turn to land and runs no node yet."""
+    """A run that holds a lock or a slot of an account, with its task and the node it is at; `node_id`
+    is None for a unit run that took its turn to land and runs no node yet. The run can be another
+    process's, of another runs directory."""
 
     run_id: str
     task_id: str | None = None
@@ -588,7 +589,9 @@ class LockHolder(BaseModel):
 
 class LockWaitingEvent(_BaseEvent):
     """A node, or a landing (`node_id` is then the land flow), waits for the lock `lock`, held by
-    `holders`; journaled again when the holders change. The wait comes before `node_started`."""
+    `holders`; journaled again when the holders change. With `kind` `account`, the node waits for a
+    slot of the account `lock` (several are joined by commas). `holders` is empty when another
+    process holds it and names no run. The wait comes before `node_started`."""
 
     event: Literal["lock_waiting"] = "lock_waiting"
     node_id: str
@@ -600,7 +603,8 @@ class LockWaitingEvent(_BaseEvent):
 
 
 class LockAcquiredEvent(_BaseEvent):
-    """The wait of the last `lock_waiting` ended: the node or landing holds the lock."""
+    """The wait of the last `lock_waiting` ended: the node or landing holds the lock, or the node a
+    slot of the account `lock`."""
 
     event: Literal["lock_acquired"] = "lock_acquired"
     node_id: str
@@ -1384,7 +1388,12 @@ def format_event(
         case LockWaitingEvent():
             what = f"{ev.node_id} {lock_wait_text(ev.kind, ev.lock, ev.holders)}"
         case LockAcquiredEvent():
-            what = f"{ev.node_id} " + (f"lands on '{ev.lock}'" if ev.kind == "land" else f"holds lock '{ev.lock}'")
+            holds = {
+                "land": f"lands on '{ev.lock}'",
+                "lock": f"holds lock '{ev.lock}'",
+                "account": f"holds a slot of account '{ev.lock}'",
+            }
+            what = f"{ev.node_id} {holds[ev.kind]}"
         case NodeCompletedEvent():
             what = f"{ev.node_id} · {_usage(ev.tokens, ev.cost_usd, ev.duration_ms, ev.denials, ev.cost_usd_estimated)}"
             if ev.exit_code is not None:
@@ -1626,19 +1635,29 @@ def waiting_reason(state: RunState) -> str | None:
     return None
 
 
-def lock_wait_text(kind: LockKind, lock: str, holders: Sequence[LockHolder]) -> str:
-    """What a wait for a lock shows: the lock and each run that holds it."""
+def holders_text(holders: Sequence[LockHolder]) -> str:
+    """Each holding run with its task and node; `another process` when none is named."""
     named = []
     for holder in holders:
         task = holder.task_id if holder.task_id != holder.run_id else None
         detail = ", ".join(part for part in (task, holder.node_id) if part)
         named.append(f"run {holder.run_id} ({detail})" if detail else f"run {holder.run_id}")
-    what = f"waiting to land on '{lock}'" if kind == "land" else f"waiting for lock '{lock}'"
-    return f"{what} held by {'; '.join(named)}"
+    return "; ".join(named) or "another process"
+
+
+def lock_wait_text(kind: LockKind, lock: str, holders: Sequence[LockHolder]) -> str:
+    """What a wait for a lock or a slot shows: what it waits for and each run that holds it."""
+    waits = {
+        "land": f"waiting to land on '{lock}'",
+        "lock": f"waiting for lock '{lock}'",
+        "account": f"waiting for a slot of account '{lock}'",
+    }
+    return f"{waits[kind]} held by {holders_text(holders)}"
 
 
 class LockWait(BaseModel):
-    """The lock a run waits for now; `since` is when this wait began, whoever held the lock then."""
+    """The lock or account slot a run waits for now; `since` is when this wait began, whoever held it
+    then."""
 
     kind: LockKind
     lock: str
@@ -1967,6 +1986,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 rec.denials += 1
 
         elif isinstance(ev, NodeWaitingEvent):
+            state.lock_wait = None  # it waits for something else now; a wait for a slot is journaled after
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
                 rec.status = "waiting"

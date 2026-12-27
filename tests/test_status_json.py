@@ -60,7 +60,10 @@ def _scheduler_run(tmp_path: Path, runs_dir: Path) -> dict[str, Any]:
 def test_status_json_prints_the_live_scheduler(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     live = _scheduler_run(tmp_path, runs_dir)
-    assert set(live) == STATUS_KEYS
+    assert set(live) == STATUS_KEYS | {"slots"}  # the session holds a slot of its capped account
+    [slot] = live["slots"]
+    assert (slot["kind"], slot["name"], slot["in_use"]) == ("account", "acct", 1)
+    assert [h["task_id"] for h in slot["holders"]] == ["T-1"]
     assert live["live"] is True and live["workflow"] == "sched-demo"
     assert live["started_at"] and live["updated_at"] and live["stopped_at"] is None and live["stop_reason"] is None
     assert [set(u) for u in live["units"]] == [UNIT_KEYS]

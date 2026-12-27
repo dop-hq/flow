@@ -5,7 +5,8 @@ in parallel lanes. A workflow whose entry flow reaches a pool runs as one wave r
 One unit per lane, one run per unit. The scheduler first continues interrupted runs of this
 workflow, then picks tasks the intake admits and the start rule lets start, forms units, and runs
 each unit's `StepEngine.run` concurrently, at most `lanes()` at once. Every lane shares the
-engine's one `PolicyRouter`, so account concurrency and quotas are counted once per process.
+engine's one `PolicyRouter`, so quotas are counted once per process; account concurrency counts
+over every `dop` process of the machine (`dopflow.slots`).
 
 A unit lands as part of its run: `StepEngine.run` runs the `scheduler.land` flow after the entry
 flow, and a node with `lock: <name>` holds that lock across all lanes. The scheduler stops when the
@@ -46,6 +47,8 @@ from dopflow.journal import (
     BoardTransitionEvent,
     EventJournal,
     JournalEvent,
+    LockAcquiredEvent,
+    LockWaitingEvent,
     RunStartedEvent,
     RunState,
     current_node,
@@ -476,7 +479,9 @@ class Scheduler:
                 self._refresh_waiting()
         if self._outer_listener is not None:
             self._outer_listener(ev)
-        self._write_state()
+        # a wait is journaled again whenever another process's holders change: no quota probe there,
+        # which would block the event loop
+        self._write_state(probe=not isinstance(ev, LockWaitingEvent | LockAcquiredEvent))
 
     def _claim_state(self) -> None:
         other = read_state(self.engine.runs_dir)
@@ -484,8 +489,9 @@ class Scheduler:
             raise SchedulerRefused(f"another scheduler (pid {other.get('pid')}) is running on {self.engine.runs_dir}")
         self._write_state()
 
-    def _write_state(self, *, stopped: bool = False) -> None:
-        accounts = [p.model_dump() for p in self.router.account_statuses()] if self.router is not None else []
+    def _write_state(self, *, stopped: bool = False, probe: bool = True) -> None:
+        router = self.router
+        accounts = [p.model_dump() for p in router.account_statuses(probe=probe)] if router is not None else []
         payload = {
             "pid": os.getpid(),
             "process": process_identity(os.getpid()),
@@ -583,16 +589,31 @@ def _lock_wait_json(runs_dir: Path, run_id: str, state: RunState) -> dict[str, A
 
 def status_json(runs_dir: Path) -> dict[str, Any]:
     """`dop status --json`: the live scheduler, else the latest run in the same shape, else the
-    empty shape; `live` tells which. Reads the files under `runs_dir`; writes nothing.
+    empty shape; `live` tells which. Reads the files under `runs_dir` and of the machine's slots
+    directory (`dopflow.slots`); writes nothing.
 
     Keys: workflow, live, started_at, updated_at, stopped_at, stop_reason, units (id, title,
-    status, lane, run_id, current_node, error, and `lock_wait` while its run waits for a lock), waiting (id, title, reason) and accounts; for a
+    status, lane, run_id, current_node, error, and `lock_wait` while its run waits for a lock), waiting (id, title, reason) and accounts (`active`
+    of a `shared` one counts every dop process of the machine); `slots` while any run on the machine holds
+    one (kind, name, in_use, holders); for a
     running or the latest wave also `wave`: run_id, workflow, status, live, step and pools (node_id,
     units with id, order, run_id, status and lane, and the waiting unit ids in start order).
     """
     sched = read_state(runs_dir)
     wave_journal, wave_live = running_or_latest_wave(runs_dir)
-    wave = {"wave": build_wave_view(runs_dir, wave_journal, live=wave_live)} if wave_journal is not None else {}
+    wave: dict[str, Any] = {}
+    if wave_journal is not None:
+        wave["wave"] = build_wave_view(runs_dir, wave_journal, live=wave_live)
+    if used := _status_view.slots_in_use():
+        wave["slots"] = [
+            {
+                "kind": use.kind,
+                "name": use.name,
+                "in_use": use.in_use,
+                "holders": [holder.model_dump() for holder in use.holders],
+            }
+            for use in used
+        ]
     if sched is not None and scheduler_alive(sched):
         units = sched.get("units")
         if not isinstance(units, dict):
@@ -610,7 +631,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
                 for w in sched.get("waiting") or []
                 if isinstance(w, dict)
             ],
-            "accounts": list(sched.get("accounts") or []),
+            "accounts": _status_view.live_accounts(list(sched.get("accounts") or [])),
             **wave,
         }
     empty: dict[str, Any] = {
@@ -626,7 +647,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
     }
     journal = find_latest_run(runs_dir)
     if journal is None:
-        return empty
+        return {**empty, **wave}  # `slots` of other runs directories' runs
     events = journal.read_events()
     state = journal.reconstruct()
     title = next(

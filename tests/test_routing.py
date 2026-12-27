@@ -125,6 +125,8 @@ def test_an_opt_in_account_runs_automatically_only_where_the_run_allows_its_harn
     explicit = PolicyRouter(pol).pick_with_override(req, "metered")
     assert (explicit.harness, explicit.account) == ("metered", "mt")
 
+    router.release("cl")  # the slot of the machine is free for the next router
+
     # `--allow-harness metered` puts it in its place in the route
     allowed = PolicyRouter(pol, route_override=RouteOverride.parse(pol, allow_harnesses=["metered"]))
     assert allowed.candidates_for(req) == ["cl", "mt"]

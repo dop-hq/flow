@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from dopflow.routing import PolicyRouter
     from dopflow.rules import PoolIntake, PoolOrder, Rules
     from dopflow.schema import ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
+    from dopflow.slots import MachineSlots
     from dopflow.terminal import Terminal
 
 
@@ -81,6 +82,7 @@ class EngineHost:
         _harnesses: dict[str, RunnerAdapter]
         accept_changes: bool
         lock_counts: dict[str, int]
+        slots: MachineSlots | None
         _locks: dict[str, TrackedLock]
         _land_locks: dict[tuple[Path | None, str], TrackedLock]
         _board_lock: threading.Lock
