@@ -651,3 +651,27 @@ def test_drop_commits_leaves_the_lane_alone_when_it_cannot(tmp_path: Path, case:
         provider.drop_commits(ws, [foreign], "run-lane")
 
     assert provider.head(ws) == head and _state(ws.path) == state
+
+
+def test_lane_and_commit_diffs_run_no_diff_driver_of_the_git_configuration(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    for name in ("external", "textconv"):
+        driver = tmp_path / name
+        driver.write_text(f"#!/bin/sh\necho {name} >> '{ran}'\n", encoding="utf-8")
+        driver.chmod(0o755)
+    _git(repo, "config", "diff.external", str(tmp_path / "external"))
+    _git(repo, "config", "diff.conv.textconv", str(tmp_path / "textconv"))
+    (ws.path / ".gitattributes").write_text("*.txt diff=conv\n", encoding="utf-8")
+    (ws.path / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    lane = provider.lane_diff("lane-1", None, "main")
+    _git(ws.path, "add", "-A")
+    _git(ws.path, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "work")
+    commit = provider.commit_diff(_git(ws.path, "rev-parse", "HEAD"))
+
+    assert not ran.exists()
+    for diff in (lane, commit):
+        assert diff is not None and "+fresh" in diff.patch

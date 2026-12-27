@@ -182,3 +182,13 @@ def test_rounds_taken_after_a_park_are_not_spent_before_it() -> None:
     replay = build_replay_log([_started(), edge(1), *_parked(), _started(), edge(2)])
     assert replay.edge_counts == {f"{KEY}:on_fail": 2}
     assert replay.executions[KEY][0].spent_rounds == {f"{KEY}:on_fail": 1}
+
+
+def test_a_restart_without_a_harness_keeps_the_prompt_kind_of_the_attempt() -> None:
+    resumed = _started().model_copy(update={"prompt_kind": "resume"})
+    bare = _started().model_copy(update={"harness": None, "model": None})
+
+    replay = build_replay_log([resumed, bare])
+
+    (execution,) = replay.executions[KEY]
+    assert execution.prompt_kind == "resume"

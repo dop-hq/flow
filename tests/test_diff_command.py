@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from dopflow.cli import app
-from dopflow.diff_command import MAX_LINES
+from dopflow.diff_command import MAX_CHARS, MAX_LINES
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFESTS = [ROOT / "examples" / "yard-tui.toml", ROOT / "src" / "dopflow" / "starter" / "yard-tui.toml"]
@@ -238,6 +238,20 @@ def test_long_diff_is_cut_and_says_how_much_is_missing(repo: Repo) -> None:
     assert missing
     assert int(missing[2]) - int(missing[1]) <= MAX_LINES
     assert int(missing[1]) >= 500
+
+
+def test_diff_of_long_lines_is_cut_at_the_character_limit(repo: Repo) -> None:
+    width, count = 5000, 100
+    (repo.add_lane() / "wide.txt").write_text(("x" * width + "\n") * count, encoding="utf-8")
+    repo.journal()
+
+    out = repo.diff().output
+
+    assert width * count > MAX_CHARS and count < MAX_LINES
+    assert len(out) < MAX_CHARS + 2000
+    missing = re.search(r"Cut: (\d+) of (\d+) diff lines are not shown", out)
+    assert missing
+    assert int(missing[1]) >= count - MAX_CHARS // width
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS, ids=["example", "starter"])

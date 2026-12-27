@@ -669,6 +669,81 @@ def test_a_continued_wave_reports_the_refusal_of_the_workflow_it_started_with(tm
     assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "interrupted"
 
 
+def test_a_resumed_run_reads_the_board_of_the_workflow_it_started_with(tmp_path: Path) -> None:
+    base, child = _resume_layout(tmp_path)
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    doc["tasks"] = {"provider": "backlog-md", "options": {"board": "first"}}
+    doc["modules"]["gate"]["cmd"] = "gate {{task.title}}"
+    _write(base, doc)
+    run_id = _interrupt_after_prep(tmp_path, child)
+    doc["tasks"]["options"]["board"] = "second"
+    _write(base, doc)
+
+    cmds: list[str] = []
+
+    async def record(cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+        cmds.append(cmd)
+        return ExecResult(0, stdout="ok\n")
+
+    def board_of(spec: Any) -> Any:
+        return _fake_tasks({"title": f"on-{Path(spec.tasks.options['board']).name}"})
+
+    wf = load_workflow(child)
+    engine = StepEngine(
+        wf,
+        runs_dir=tmp_path / "runs",
+        tasks=board_of(wf),  # the board the files name now
+        tasks_for=board_of,
+        workflow_dir=child.parent,
+        workflow_path=child,
+        installed_harnesses=["claude"],
+        harness_factory=lambda _name: _FakeHarness(),
+        exec_runner=record,
+        land=False,
+    )
+    outcome = asyncio.run(engine.run(only_task="T-1"))
+
+    assert outcome.ok and outcome.run_id == run_id, outcome.error
+    (gate,) = cmds
+    assert "on-first" in gate
+
+
+@pytest.mark.usefixtures("pool_order")
+def test_a_continued_wave_admits_tasks_by_the_intake_of_the_workflow_it_started_with(tmp_path: Path) -> None:
+    doc = wave_tests._data()
+    doc["intake"] = {"exclude_labels": ["later"]}
+    doc["flows"]["build"][1]["intake"] = "live"
+    base = _write(tmp_path / "root" / "base.yaml", doc)
+    child = _write(tmp_path / "repo" / "dopflow.yaml", {"extends": "../root/base.yaml"})
+    tasks = wave_tests._tasks(
+        tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3", "labels": ["later"]}
+    )
+
+    def engine_of(harness: Any, execs: Any) -> StepEngine:
+        engine = wave_tests._engine(load_workflow(child), tmp_path, tasks, harness, execs)
+        engine.workflow_path = child
+        return engine
+
+    class Hanging(wave_tests.FakeHarness):
+        async def _run_session(self, req: Any, on_event: Any) -> Any:
+            if req.env["DOP_TASK_ID"] == "T-2":
+                if on_event is not None:
+                    on_event({"type": "session", "session_id": "s-T-2"})
+                await asyncio.sleep(3600)
+            return await super()._run_session(req, on_event)
+
+    run_id = _interrupt(engine_of(Hanging(), wave_tests.Execs()), hung="T-2", ended=("T-1",))
+    doc["intake"] = {"exclude_labels": []}
+    _write(base, doc)
+
+    execs = wave_tests.Execs()
+    outcome = asyncio.run(engine_of(wave_tests.FakeHarness(), execs).run_wave())
+
+    assert outcome.run_id == run_id and outcome.ok, outcome.error
+    assert any(c.startswith("commit T-2") for c in execs.cmds())
+    assert not [c for c in execs.cmds() if "T-3" in c]
+
+
 def test_dop_wave_commands_read_the_workflow_the_running_wave_started_with(tmp_path: Path) -> None:
     base, child = _resume_layout(tmp_path)
     run_id = _interrupt_after_prep(tmp_path, child)

@@ -860,3 +860,15 @@ def test_a_mention_matches_a_task_whose_id_starts_with_a_hash(tmp_path: Path, ti
     mod = _module()
     task = Task(id="#13", title="Thirteen", status="todo")
     assert mod.match_task_for_pr(_pr(mod, 7, title, body), [task]) is task
+
+
+def test_close_returns_the_exit_code_of_a_failed_pr_view(tmp_path: Path) -> None:
+    mod = _module()
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return _proc(stderr="not authenticated", rc=4)
+
+    rc, msg = mod.close_pr(pr_number=42, head_sha="aaa111", wave_id="wave-1", commit="", cwd=tmp_path, runner=runner)
+
+    assert rc == 4
+    assert "gh pr view #42 failed: not authenticated" in msg
