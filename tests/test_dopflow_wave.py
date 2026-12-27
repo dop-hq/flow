@@ -30,6 +30,7 @@ from dopflow.journal import (
     NodeWaitingEvent,
     PoolEndedEvent,
     PoolStartedEvent,
+    WhenEvaluatedEvent,
     list_run_journals,
 )
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult
@@ -305,12 +306,12 @@ def test_dopflow_yaml_lands_a_wave_on_its_integration_branch_and_opens_its_pull_
     assert [e.node_id for e in skipped] == ["wave/collect-prs"]
     assert "skipped wave/collect-prs" in res.output
 
-    # wave-wide gate ran on the integrated wave lane, and base-gate, the wave's pull request and the
-    # closing of the pull requests it carries ran on the integration branch
+    # wave-wide gate ran on the integrated wave lane, and the wave's pull request and the closing of
+    # the pull requests it carries ran on the integration branch, whose tree that gate passed on
     wave_completed_nodes = [e.node_id for e in wave_events if isinstance(e, NodeCompletedEvent)]
     assert "wave/gate" in wave_completed_nodes
     assert "land/merge" in wave_completed_nodes
-    assert "land/base-gate" in wave_completed_nodes
+    assert "land/base-gate" not in wave_completed_nodes
     branch = f"wave/{wave_journal.run_id}"
     forge = (tmp_path / "forge.log").read_text(encoding="utf-8").splitlines()
     assert forge == [f"wave-pr {branch}", f"close-prs {wave_journal.run_id}"]
@@ -690,3 +691,50 @@ def test_wave_lane_resolve_review_finding_requires_committed_fix_and_lands(
     assert any(t.startswith(f"TASK-2 | {unit_by_task['TASK-2']} |") for t in trailers), trailers
 
 
+# ------------------------------------------------------------------ base-gate after a gated wave
+
+
+def _wave_land_nodes(tmp_path: Path, *, base_moves: bool) -> tuple[list[Any], list[Any]]:
+    """Run a one-task wave of dopflow.yaml onto its integration branch; with `base_moves` the base
+    gets a commit while `wave/gate` runs, before the integration branch is created from it, so the
+    wave's rebase moves. Returns the wave journal's events and the `when:` decisions for
+    `land/base-gate`."""
+    repo = _repo(tmp_path)
+    wf, pol, tasks, runs = (tmp_path / n for n in ("dopflow.yaml", "policy.yaml", "tasks.yaml", "runs"))
+    _wave_workflow(wf, land_branch=True)
+    if base_moves:
+        doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
+        base = shlex.quote(str(repo))
+        doc["modules"]["gate"]["cmd"] = (
+            'sh check.sh && if [ "{{run.id}}" = "{{wave.id}}" ]; then '
+            f"test -e {base}/moved.txt || {{ echo moved > {base}/moved.txt && git -C {base} add moved.txt && git -C {base} commit -qm moved; }}; fi"
+        )
+        wf.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    _policy(pol)
+    tasks.write_text(
+        yaml.safe_dump({"tasks": [{"id": "TASK-1", "title": "First task", "status": "ready", "tier": "standard"}]}),
+        encoding="utf-8",
+    )
+    res = CliRunner().invoke(
+        app,
+        ["run", str(wf), "--policy", str(pol), "--tasks", str(tasks), "--repo", str(repo), "--runs-dir", str(runs)],
+        env={"COLUMNS": "200"},
+    )
+    assert res.exit_code == 0, res.output
+    journal = next(j for j in list_run_journals(runs) if j.reconstruct().wave_units is not None)
+    events = journal.read_events()
+    decisions = [e for e in events if isinstance(e, WhenEvaluatedEvent) and e.node_id == "land/base-gate"]
+    return events, decisions
+
+
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
+@pytest.mark.parametrize("base_moves", [False, True], ids=["noop-rebase", "rebased"])
+def test_dopflow_yaml_gates_the_base_only_for_a_tree_wave_gate_did_not_pass(
+    tmp_path: Path, wave_stub: _WaveStub, base_moves: bool
+) -> None:
+    events, decisions = _wave_land_nodes(tmp_path, base_moves=base_moves)
+    completed = [e.node_id for e in events if isinstance(e, NodeCompletedEvent)]
+    assert "wave/gate" in completed
+    assert [d.holds for d in decisions] == [base_moves]
+    assert ("land/base-gate" in completed) is base_moves

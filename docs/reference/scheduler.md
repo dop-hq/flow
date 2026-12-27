@@ -401,8 +401,11 @@ sequenceDiagram
     E->>B: base-clean waits for no uncommitted edits in the way
     E->>B: merge --ff-only lane.branch (lock: base)
     Note over E,B: a merge that fails goes back to rebase
+    E->>B: base-tree compares the landed tree with gate.tree
     opt wave run (run.id == wave.id)
-        E->>B: base-gate (lock: base, red: repair-base flow)
+        opt gate.base_due
+            E->>B: base-gate (lock: base, red: repair-base flow)
+        end
         E->>E: wave-pr pushes and opens the pull request (lock: base)
         E->>E: close-prs
     end
@@ -418,13 +421,15 @@ flowchart LR
         land__gate["gate (exec)"]
         land__base_clean["base-clean (exec)"]
         land__merge["merge (exec)"]
+        land__base_tree["base-tree (exec)"]
         land__base_gate["base-gate (exec)"]
         land__wave_pr["wave-pr (exec)"]
         land__close_prs["close-prs (exec)"]
         land__rebase -- "when: rebase.moved" --> land__gate
         land__gate --> land__base_clean
         land__base_clean --> land__merge
-        land__merge -- "when: run.id == wave.id" --> land__base_gate
+        land__merge --> land__base_tree
+        land__base_tree -- "when: gate.base_due" --> land__base_gate
         land__base_gate -- "when: run.id == wave.id" --> land__wave_pr
         land__wave_pr -- "when: run.id == wave.id" --> land__close_prs
         land__call_rebase_resolve["resolve (call)"]
@@ -503,8 +508,18 @@ A commit to the base that `base-clean` waited for moves the base, so it takes th
 
 A lane worktree holds only tracked files, while the base checkout also holds ignored ones (`.dopflow/runs/`, caches) and the operator's uncommitted edits.
 So a test can pass in the lane and fail where the merge landed.
-After the wave merges onto its integration branch, `base-gate` (`when: "run.id == wave.id"`) therefore runs the same pytest and ruff commands in `{{base.dir}}`, the integration branch's worktree, under `lock: base` so no other lane merges meanwhile.
+After the wave merges onto its integration branch, `base-gate` (`when: "gate.base_due"`) therefore runs the same pytest and ruff commands in `{{base.dir}}`, the integration branch's worktree, under `lock: base` so no other lane merges meanwhile.
 It runs them with `PYTHONDONTWRITEBYTECODE=1`, `uv run --frozen`, `-p no:cacheprovider` and `ruff --no-cache`, so it writes no cache and does not re-resolve the lock file.
+
+`base-gate` is skipped when `{{base.dir}}` holds the tree `wave/gate` passed on, which is the case after a rebase that moved nothing; the journal holds the decision as `when_evaluated` with `holds: false`.
+
+- In the wave flow, `gate-tree` runs right before `wave/gate` and delivers `gate.tree`: the tree hash of `HEAD` of the wave lane, empty when the lane holds uncommitted or untracked files.
+- After the merge, `base-tree` delivers `gate.base_due`: false in a unit run, and false in the wave run only when the tree hash of `HEAD` in `{{base.dir}}` equals `gate.tree` and `git status --porcelain` there is empty.
+- `base-gate` therefore runs when `wave/gate` was skipped, when no tree was recorded, and when the landed tree differs: the rebase brought in base commits, a resolution or a repair changed the lane, or a rebase that a resume repeats brought the lane onto a tree the gate has not seen.
+- A `wave/gate` that fails ends the run before anything lands.
+- The gates of the land flow (`land/gate`, the resolve and repair flows) record no tree, so `base-gate` runs after every rebase that changes the tree.
+
+A skipped `base-gate` checks no ignored file of `{{base.dir}}`; `wave/gate` checked the same tree with the ignored files of the wave lane.
 
 When `base-gate` fails, `on_fail: {call: repair-base, then: base-clean, max: 2, park: true}` calls the `repair-base` flow.
 Right after the fast-forward the lane branch is the base commit.
@@ -518,7 +533,7 @@ A repair that fails, or runs out after two rounds, parks the wave run on `base-g
 The likely cause is then uncommitted or host-only state in the base checkout: fix it and run `dop resume`, which gates the base again, applies `landed` and releases the wave lane.
 
 dopflow.yaml lands each wave on the integration branch `wave/<wave id>` (`scheduler.land_branch`), never on the local `main`.
-After `base-gate`, the wave run's land flow goes on (`when: "run.id == wave.id"`):
+After `base-gate`, run or skipped, the wave run's land flow goes on (`when: "run.id == wave.id"`):
 
 - `wave-pr` pushes the integration branch and, unless a pull request from it exists already (a resumed wave), opens one onto `main` with `scripts/wave-pr.py`, then marks it ready;
 - `close-prs` closes each pull request a landed unit fetched (`pr:<nr>` tasks, [Landing pull requests in a wave](../recipes/pr-landing.md)), at the head its unit run pinned, naming the wave's pull request, and deletes its branch on `origin` when it lives in the same repository; one whose head moved stays open with its branch.

@@ -119,6 +119,20 @@ modules:
         exec sh -c "$gate";
       fi
 
+  # the wave run only, before `wave/gate`: the tree hash of the clean wave lane that gate is about to
+  # check, empty when the lane holds uncommitted or untracked files. `base-tree` compares the tree
+  # that landed with it; a failed `wave/gate` ends the run before anything lands
+  gate-tree:
+    type: exec
+    access: read-only
+    cmd: |
+      export GIT_OPTIONAL_LOCKS=0
+      changes=$(git status --porcelain) || exit 1
+      tree=
+      if [ -z "$changes" ]; then tree=$(git rev-parse 'HEAD^{tree}') || exit 1; fi
+      printf '\n```json\n{"gate.tree": "%s"}\n```\n' "$tree"
+    outputs: [gate.tree]
+
   review:
     type: agent
     requires: "llm(review:{{task.tier}})"
@@ -294,6 +308,23 @@ modules:
     lock: base
     cmd: "git -C {{base.dir}} merge --ff-only {{lane.branch}}"
 
+  # after the merge: whether `base-gate` is due, which is in the wave run only and unless {{base.dir}}
+  # holds exactly the tree `wave/gate` passed on. It is due without a recorded tree, with another tree
+  # and with uncommitted or untracked files in {{base.dir}}
+  base-tree:
+    type: exec
+    access: read-only
+    cmd: |
+      export GIT_OPTIONAL_LOCKS=0
+      wave={{wave.id}} gated={{gate.tree}} due=false
+      if [ {{run.id}} = "$wave" ]; then
+        tree=$(git -C {{base.dir}} rev-parse 'HEAD^{tree}') || exit 1
+        changes=$(git -C {{base.dir}} status --porcelain) || exit 1
+        if [ "$gated" != "$tree" ] || [ -n "$changes" ]; then due=true; fi
+      fi
+      printf '\n```json\n{"gate.base_due": %s}\n```\n' "$due"
+    outputs: [gate.base_due]
+
   # the gate where the merge landed: {{base.dir}} as it is, ignored files and uncommitted
   # edits included; holds the base lock so no other lane merges meanwhile, writes no cache (mypy
   # writes its cache to /dev/null, the docs site builds from a temporary copy because zensical writes
@@ -365,6 +396,8 @@ flows:
       intake: live
       concurrency: 1
       run: unit
+    - use: gate-tree
+      when: "lanes.landed"
     - use: gate
       when: "lanes.landed"
 
@@ -446,9 +479,11 @@ flows:
     - use: base-clean                       # the merge refuses to overwrite uncommitted edits in the base
     - use: merge
       on_fail: { goto: rebase, max: 3 }     # the base moved since the rebase
+    - use: base-tree
     - use: base-gate
-      # runs on the integration branch's worktree when the wave lands, not when a unit lands on the wave lane
-      when: "run.id == wave.id"
+      # runs on the integration branch's worktree when the wave lands, not when a unit lands on the wave
+      # lane, and not when that worktree holds the tree `wave/gate` passed on (the rebase moved nothing)
+      when: "gate.base_due"
       # a red base is repaired in the lane, merged again and gated again
       # when the repair fails or runs out, that checkout itself is likely at fault (uncommitted or
       # host-only state no lane can change): the run parks here, and once the base is fixed

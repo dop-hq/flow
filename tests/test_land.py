@@ -117,11 +117,12 @@ def _dopflow_yaml(
     landed lanes (`release_landed: false`) so a test can read the lane after its run. The commit
     modules run this repo's scripts/commit.sh, which the test repo does not hold. `base-clean` waits
     `base_clean_wait` seconds at most and looks again every 0.1 seconds. It lands on the base checkout:
-    the integration branch, its pull request and the pull requests it closes belong to a wave."""
+    the integration branch, its pull request and the pull requests it closes belong to a wave, and so
+    does `base-tree`: without it and without `base-gate`'s `when:`, every landing gates the base."""
     data = yaml.safe_load((REPO / "dopflow.yaml").read_text(encoding="utf-8"))
     data["entry"] = "build"
     data["scheduler"].pop("land_branch", None)
-    data["flows"]["land"] = [s for s in data["flows"]["land"] if s.get("use") not in ("wave-pr", "close-prs")]
+    data["flows"]["land"] = [s for s in data["flows"]["land"] if s.get("use") not in ("base-tree", "wave-pr", "close-prs")]
     data["tasks"] = {**data["tasks"], "provider": "yaml"}
     data["tasks"].pop("options", None)
     data["intake"].pop("labels")  # the test boards hold one project's tasks
@@ -1342,8 +1343,8 @@ def test_base_and_lane_values_render_in_exec_commands(tmp_path: Path) -> None:
 def test_dopflow_yaml_lands_through_the_rebase_and_resolve_flows() -> None:
     wf = load_workflow(REPO / "dopflow.yaml")
     assert wf.scheduler.land == "land"
-    assert [s.use for s in wf.flows["land"]] == ["rebase", "gate", "base-clean", "merge", "base-gate", "wave-pr", "close-prs"]
-    assert [s.when for s in wf.flows["land"][-2:]] == ["run.id == wave.id", "run.id == wave.id"]
+    assert [s.use for s in wf.flows["land"]] == ["rebase", "gate", "base-clean", "merge", "base-tree", "base-gate", "wave-pr", "close-prs"]
+    assert [s.when for s in wf.flows["land"][-4:]] == [None, "gate.base_due", "run.id == wave.id", "run.id == wave.id"]
     assert [s.use for s in wf.flows["resolve"]] == [
         "resolve-conflicts",
         "rebase-check",
