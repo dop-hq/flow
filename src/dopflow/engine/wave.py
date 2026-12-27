@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 
 from dopflow import __version__
+from dopflow.choices import PoolIntake, PoolOrder
 from dopflow.engine.edges import _FAILURE_KEYS, truncate_tail
 from dopflow.engine.errors import (
     IntakeRefused,
@@ -118,14 +119,7 @@ from dopflow.ownership import OwnedElsewhere, Ownership, run_lock, runs_dir_lock
 from dopflow.processes import process_identity
 from dopflow.protocols import RouteRequest, Task, Workspace
 from dopflow.routing import accounts_cap
-from dopflow.rules import (
-    PoolIntake,
-    PoolOrder,
-    Unit,
-    in_dependency_order,
-    pool_start_order,
-    select_tasks,
-)
+from dopflow.rules import Unit, in_dependency_order, pool_start_order, select_tasks
 from dopflow.schema import StepSpec
 from dopflow.stops import stop_requested
 from dopflow.validation import all_prompt_texts

@@ -17,11 +17,12 @@ import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from dopflow.actor import Actor
+from dopflow.choices import Outcome
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -40,7 +41,6 @@ FEEDBACK_VERSION = 1
 
 FEEDBACK_ENV = "DOP_FEEDBACK"
 
-Outcome = Literal["ok", "defect", "rework", "reverted"]
 DEFECT_OUTCOMES = ("defect", "reverted")
 """Outcomes that count as a defect that got past the run."""
 

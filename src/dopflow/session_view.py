@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from dopflow.choices import DEFAULT_LAST
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -44,7 +45,6 @@ from dopflow.tail import session_log_path
 
 LogRead = Callable[[Sequence[str]], list[LogStep]]
 
-DEFAULT_LAST = 5
 HEAD_LINES = 6  # of a long tool output; its end tells how the command went, so more of it shows
 TAIL_LINES = 12
 LINE_CHARS = 500

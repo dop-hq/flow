@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import subprocess
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
-from dopflow_pm.config import load_pm_config
-from dopflow_pm.daemon import DaemonError, DeliveryError, PmDaemon, PmService
-from dopflow_pm.evidence import ApprovalRequiredError, UnknownProposalError
-from dopflow_pm.policy_edit import PolicyEditError
-from dopflow_pm.runs import DopStatusError
-from dopflow_pm.setup_wizard import run_setup_wizard
+if TYPE_CHECKING:
+    from dopflow_pm.daemon import PmService
 
 app = typer.Typer(
     name="pm",
@@ -30,6 +25,8 @@ def _fail(message: str) -> typer.Exit:
 
 
 def _build_service(policy: Path | None, repo: Path | None) -> PmService:
+    from dopflow_pm.config import load_pm_config
+    from dopflow_pm.daemon import PmService
     root = (repo or Path.cwd()).resolve()
     cfg = load_pm_config(policy_path=policy, repo=root)
     return PmService(cfg, repo=root, notify_fn=typer.echo)
@@ -42,6 +39,8 @@ def cmd_setup(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Preview changes without writing files")] = False,
 ) -> None:
     """Interactive step-by-step setup wizard for `dopflow-pm` and Slack Socket Mode."""
+    from dopflow_pm.policy_edit import PolicyEditError
+    from dopflow_pm.setup_wizard import run_setup_wizard
     root = (repo or Path.cwd()).resolve()
     try:
         run_setup_wizard(repo=root, policy_path=policy, dry_run=dry_run)
@@ -100,6 +99,8 @@ def cmd_heartbeat(
     repo: Annotated[Path | None, typer.Option("--repo", help="Project repository root")] = None,
 ) -> None:
     """Run one deterministic stalled-run heartbeat check."""
+    from dopflow_pm.daemon import DeliveryError
+    from dopflow_pm.runs import DopStatusError
     svc = _build_service(policy, repo)
     try:
         svc.run_heartbeat()
@@ -165,6 +166,7 @@ def cmd_approve(
     repo: Annotated[Path | None, typer.Option("--repo", help="Project repository root")] = None,
 ) -> None:
     """Execute a recorded proposal with explicit operator `Go` (requires Stage 2+)."""
+    from dopflow_pm.evidence import ApprovalRequiredError, UnknownProposalError
     svc = _build_service(policy, repo)
     try:
         proc = svc.gate.approve_proposal(proposal_id, operator_reply=f"Go {proposal_id}", stage=svc.config.stage)
@@ -188,6 +190,9 @@ def cmd_daemon(
     repo: Annotated[Path | None, typer.Option("--repo", help="Project repository root")] = None,
 ) -> None:
     """Run the local PM daemon (Unix socket listener, heartbeat loop, and optional Slack Socket Mode)."""
+    import asyncio
+
+    from dopflow_pm.daemon import DaemonError, PmDaemon
     svc = _build_service(policy, repo)
     daemon = PmDaemon(svc)
     try:

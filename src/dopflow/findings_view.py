@@ -11,13 +11,8 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from dopflow.findings_store import (
-    STATUS_FILTERS,
-    CollectedFinding,
-    TriageStatus,
-    load_findings,
-    update_triage_atomic,
-)
+from dopflow.choices import STATUS_FILTERS, TriageStatus
+from dopflow.findings_store import CollectedFinding, load_findings, update_triage_atomic
 from dopflow.plain_console import PlainTextConsole
 
 try:

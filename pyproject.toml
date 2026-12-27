@@ -15,8 +15,9 @@ dependencies = [
     "dopflow-dir>=0.1,<0.2",
     "pydantic>=2.10",
     "pyyaml>=6.0",
-    "typer>=0.15",
+    "typer>=0.26",
     "rich>=13.9",
+    "shellingham>=1.5",
 ]
 
 [project.optional-dependencies]

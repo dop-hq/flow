@@ -26,10 +26,11 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from dopflow.choices import FINDINGS_ENV, TriageStatus
 from dopflow.journal import (
     EventJournal,
     LoopEndedEvent,
@@ -44,11 +45,7 @@ from dopflow.outputs import is_findings_key, is_verdicts_key
 from dopflow.paths import resolve_findings_path
 from dopflow.wave_view import unit_run_journals
 
-FINDINGS_ENV = "DOP_FINDINGS"
-
-TriageStatus = Literal["new", "skipped", "task", "rejected"]
 TRIAGE_STATUSES: tuple[TriageStatus, ...] = ("new", "skipped", "task", "rejected")
-STATUS_FILTERS: tuple[str, ...] = ("open", "all", "new", "skipped", "task", "rejected")
 
 _WHITESPACE_RE = re.compile(r"\s+")
 

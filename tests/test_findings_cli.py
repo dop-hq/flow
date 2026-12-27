@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 import dopflow.cli as cli_mod
 import dopflow.findings_store as store
+from dopflow import findings_view, terminal
 from dopflow.cli import app
 from dopflow.findings_store import (
     CollectedFinding,
@@ -591,9 +592,9 @@ def test_cli_collect_list_mark_and_view_end_to_end(tmp_path: Path, monkeypatch: 
     def fake_tui(path: Path, records: list[CollectedFinding], *, initial_filter: str, initial_search: str) -> None:
         captured.update(path=path, count=len(records), initial_filter=initial_filter, initial_search=initial_search)
 
-    monkeypatch.setattr(cli_mod, "run_view_tui", fake_tui)
-    monkeypatch.setattr(cli_mod, "curses_available", lambda: True)
-    monkeypatch.setattr(cli_mod, "attached_terminal", lambda: True)
+    monkeypatch.setattr(findings_view, "run_view_tui", fake_tui)
+    monkeypatch.setattr(findings_view, "curses_available", lambda: True)
+    monkeypatch.setattr(terminal, "attached_terminal", lambda: True)
     res_tui = runner.invoke(app, ["findings", "view", str(out), "--filter", "rejected", "--search", "branch"])
     assert res_tui.exit_code == 0, res_tui.output
     assert captured == {"path": out, "count": 2, "initial_filter": "rejected", "initial_search": "branch"}

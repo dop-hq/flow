@@ -161,6 +161,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "rich" },
+    { name = "shellingham" },
     { name = "typer" },
 ]
 
@@ -241,7 +242,8 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.9" },
-    { name = "typer", specifier = ">=0.15" },
+    { name = "shellingham", specifier = ">=1.5" },
+    { name = "typer", specifier = ">=0.26" },
 ]
 provides-extras = ["claude", "agy", "yaml", "backlog-md", "git-worktree", "dir", "pm", "pr-live", "all"]
 

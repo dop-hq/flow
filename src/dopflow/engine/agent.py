@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dopflow.board import SOCKET_ENV, BoardBroker
+from dopflow.choices import HarnessSwitchMode
 from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _session_outputs
 from dopflow.engine.nodes import MovedHeads, _deprecated_env, _enforcement
-from dopflow.engine.routing import HarnessSwitchMode, NodeStart
+from dopflow.engine.routing import NodeStart
 from dopflow.engine.run_files import _node_tmp_dir, _output_dir, _safe_filename, _write_prompt
 from dopflow.engine.run_state import LiveRun
 from dopflow.findings import settle_or_error

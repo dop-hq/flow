@@ -18,6 +18,11 @@ _CONTROL = re.compile(
 )
 
 
+def printable(text: str) -> str:
+    """`text` without escape sequences and control characters other than the line break."""
+    return _CONTROL.sub("", text)
+
+
 class PlainTextConsole(Console):
     """A console that prints text without the control characters in it, and emoji codes as written.
 

@@ -12,6 +12,7 @@ from test_task_transitions import FakeTasks
 from typer.testing import CliRunner
 
 import dopflow.cli
+import dopflow.plugins
 from dopflow.cli import app
 from dopflow.engine import ExecResult, RunOutcome, StepEngine
 from dopflow.journal import AttemptCommentEvent, EventJournal, NodeStartedEvent, RunSummaryNoteEvent
@@ -324,7 +325,7 @@ def test_plan_shows_comments_posted_through_a_provider_that_can_comment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        dopflow.cli,
+        dopflow.plugins,
         "build_task_provider",
         lambda wf, **kw: FakeTaskProvider([{"id": "TASK-1", "title": "T", "status": "ready"}], name="fake-board"),
     )

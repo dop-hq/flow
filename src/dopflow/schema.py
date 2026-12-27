@@ -20,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 
+from dopflow.choices import PoolIntake, PoolOrder, Prefer
 from dopflow.conditions import ConditionError, parse_condition
 from dopflow.outputs import (
     PARK_KEY,
@@ -30,14 +31,7 @@ from dopflow.outputs import (
     output_aliases,
 )
 from dopflow.protocols import AccessLevel, CanonicalStatus, Severity, TokenUsage
-from dopflow.rules import (
-    BuiltinRules,
-    ConflictRule,
-    IntakeConfig,
-    PoolIntake,
-    PoolOrder,
-    UnitConfig,
-)
+from dopflow.rules import BuiltinRules, ConflictRule, IntakeConfig, UnitConfig
 from dopflow.unit_plan import PLAN_KEY
 from dopflow.workflow_files import (
     WorkflowDocument,
@@ -1816,11 +1810,6 @@ class ExperimentSpec(BaseModel):
         if len(self.arms) < 2:
             raise ValueError("experiment must define at least 2 arms")
         return self
-
-
-Prefer = Literal["order", "least-busy", "least-headroom", "most-headroom"]
-"""How a route chooses among its free accounts: the first in list order, the fewest running sessions,
-or the least or most quota headroom; ties go by list order."""
 
 
 class RouteBranch(BaseModel):

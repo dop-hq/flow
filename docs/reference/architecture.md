@@ -67,6 +67,8 @@ The core is the package `dopflow` without its adapters:
 - `run_read.py` reads a wave or run from its journals into read models (lanes, attempts, prompts, session logs), and a workflow for review with its modules, prompt templates, output readers, `dop validate` findings and routing, for companion tools such as a live wave view; `dopflow.plugin` exports them.
 - `feedback.py` reads and appends the human verdicts of `dop feedback` and aggregates them for the reports, `compare.py` sets experiment arms side by side for `dop compare`, and `expectations.py` reads the expectation files and resolves a wave run's range for `dop expectations` ([runs.md](runs.md#dop-expectations)), and `skill_audit.py` sums the skill audit rows for `dop skill-audit` ([runs.md](runs.md#dop-skill-audit)).
 - `cli.py` is the `dop` command.
+  It imports what a command needs when that command runs, so a tab press stays quick.
+  `choices.py` holds the values its options take, and `completion.py` the value completers, and `completion_shells.py` the shell protocols ([shell-completion.md](shell-completion.md)).
 
 Test commands such as `pytest` stay external: an `exec` node runs them, and dopflow reads their exit code and declared outputs.
 

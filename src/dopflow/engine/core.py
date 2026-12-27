@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from dopflow import __version__
 from dopflow.actor import Actor, git_actor
+from dopflow.choices import HarnessSwitchMode, PoolIntake, PoolOrder
 from dopflow.engine.agent import AgentMixin, HarnessFactory
 from dopflow.engine.context import ContextMixin, render_template
 from dopflow.engine.edges import _FAILURE_KEYS, EdgeMixin, _findings_key, truncate_tail
@@ -37,7 +38,7 @@ from dopflow.engine.nodes import ExecRunner, NodeMixin, default_exec_runner
 from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
 from dopflow.engine.reconcile import BoardWritesMixin
 from dopflow.engine.resume_config import diff_run_config, module_fingerprint, unaccepted_changes
-from dopflow.engine.routing import HarnessSwitchMode, RoutingMixin, SleepFn
+from dopflow.engine.routing import RoutingMixin, SleepFn
 from dopflow.engine.run_files import (
     _journal_source_changes,
     _keep_source,
@@ -94,7 +95,7 @@ from dopflow.protocols import (
 )
 from dopflow.resets import spend_reset
 from dopflow.routing import PolicyRouter
-from dopflow.rules import PoolIntake, PoolOrder, Rules
+from dopflow.rules import Rules
 from dopflow.schema import EdgeSpec, ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
 from dopflow.slots import machine_slots
 from dopflow.terminal import Terminal

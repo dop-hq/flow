@@ -221,10 +221,8 @@ def test_build_plan_shows_that_a_workspace_without_copies_fails_the_node(
 
 
 def test_dop_plan_shows_the_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import dopflow.cli
-
     monkeypatch.setattr(
-        dopflow.cli,
+        plugins,
         "build_workspace_provider",
         lambda repo, **kw: FakeWorkspaceProvider(repo, name="fake", copies=True),
     )

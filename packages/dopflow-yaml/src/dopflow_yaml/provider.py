@@ -20,6 +20,17 @@ if TYPE_CHECKING:
     from dopflow.plugin import TaskProviderWorkflow
 
 
+_FAST_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _load_yaml(text: str) -> Any:
+    """`yaml.safe_load`, through libyaml where PyYAML has it: a large board stays quick to read."""
+    try:
+        return yaml.load(text, Loader=_FAST_LOADER)
+    except yaml.YAMLError:
+        return yaml.safe_load(text)  # the pure parser decides, and words the error
+
+
 class YamlTaskProvider:
     """File-backed TaskProvider reading/writing a simple `tasks.yaml` list."""
 
@@ -50,7 +61,7 @@ class YamlTaskProvider:
         """The document the file holds, `{}` for a missing or empty one."""
         if not self.path.exists():
             return {}
-        return yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+        return _load_yaml(self.path.read_text(encoding="utf-8")) or {}
 
     def _load(self) -> list[Task]:
         return [_task(item) for item in _items(self._read())]

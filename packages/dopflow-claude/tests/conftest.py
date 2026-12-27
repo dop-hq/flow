@@ -6,6 +6,7 @@ import pytest
 
 import dopflow.cli
 import dopflow.engine.core
+import dopflow.harnesses
 from dopflow.harnesses import resolve_harness
 from dopflow_claude.harness import ClaudeHarness
 
@@ -32,4 +33,4 @@ def _one_installed_harness(monkeypatch: pytest.MonkeyPatch) -> None:
         return resolve_harness(override, ["claude"] if installed is None else installed)
 
     monkeypatch.setattr(dopflow.engine.core, "resolve_harness", one)
-    monkeypatch.setattr(dopflow.cli, "resolve_harness", one, raising=False)
+    monkeypatch.setattr(dopflow.harnesses, "resolve_harness", one)

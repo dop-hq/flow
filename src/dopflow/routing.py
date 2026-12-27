@@ -15,6 +15,7 @@ from typing import cast
 from pydantic import BaseModel
 
 from dopflow import slots
+from dopflow.choices import Prefer
 from dopflow.harnesses import adapter_for, available_harnesses
 from dopflow.journal import LockHolder
 from dopflow.protocols import RateWindow, RouteDecision, RouteRequest, RunnerAdapter
@@ -25,7 +26,6 @@ from dopflow.schema import (
     ModelEntry,
     NoRoute,
     PolicySpec,
-    Prefer,
     RouteOverride,
     RouteOverrideEntry,
 )

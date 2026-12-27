@@ -15,11 +15,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from dopflow.actor import Actor
+    from dopflow.choices import HarnessSwitchMode, PoolIntake, PoolOrder
     from dopflow.engine.agent import HarnessFactory
     from dopflow.engine.core import RunOutcome
     from dopflow.engine.locks import Hold, TrackedLock
     from dopflow.engine.nodes import ExecRunner, MovedHeads, WorkspaceState
-    from dopflow.engine.routing import HarnessSwitchMode, NodeStart, SleepFn
+    from dopflow.engine.routing import NodeStart, SleepFn
     from dopflow.engine.run_state import BoardReplay, LiveRun, UnitLink, WaveInfo
     from dopflow.engine.silence import SilenceClock
     from dopflow.journal import (
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
         WorkspaceProvider,
     )
     from dopflow.routing import PolicyRouter
-    from dopflow.rules import PoolIntake, PoolOrder, Rules
+    from dopflow.rules import Rules
     from dopflow.schema import ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
     from dopflow.slots import MachineSlots
     from dopflow.terminal import Terminal

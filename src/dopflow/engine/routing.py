@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal, NamedTuple
 
+from dopflow.choices import HarnessSwitchMode
 from dopflow.engine.errors import _FlowFailure, _RunParked
 from dopflow.engine.host import EngineHost
 from dopflow.journal import (
@@ -24,7 +25,6 @@ from dopflow.routing import RESET_MARGIN_SECONDS, UNKNOWN_HARNESS_MODEL, BusyDec
 
 log = logging.getLogger(__name__)
 
-HarnessSwitchMode = Literal["park", "takeover", "restart"]
 
 
 SleepFn = Callable[[float], Awaitable[None]]

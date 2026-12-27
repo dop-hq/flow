@@ -9,9 +9,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from dopflow import __version__
+from dopflow.choices import HarnessSwitchMode
 from dopflow.engine.context import _task_context, parse_requires
 from dopflow.engine.resume_config import diff_run_config, unaccepted_changes
-from dopflow.engine.routing import HarnessSwitchMode
 from dopflow.engine.run_files import _running_code_checkout, journaled_spec
 from dopflow.journal import ConfigChange, RunState, find_resumable_run
 from dopflow.protocols import RouteDecision, RouteRequest, SandboxProvider, Task, WorkspaceProvider

@@ -17,6 +17,7 @@ from typing import Literal, Protocol, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dopflow.choices import PoolOrder
 from dopflow.protocols import CanonicalStatus, StatusRule, Task, TaskProvider
 
 log = logging.getLogger(__name__)
@@ -24,8 +25,6 @@ log = logging.getLogger(__name__)
 CANONICAL_STATUSES: tuple[str, ...] = get_args(CanonicalStatus)
 UnitBy = Literal["task", "parent", "label"]
 ConflictRule = Literal["hard-paths", "none"]
-PoolOrder = Literal["critical-path", "board"]
-PoolIntake = Literal["fixed", "live"]
 OrderSource = Literal["workflow", "cli"]
 _GLOB_CHARS = "*?["
 

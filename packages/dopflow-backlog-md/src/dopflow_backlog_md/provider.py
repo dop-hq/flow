@@ -43,6 +43,17 @@ _UNREADABLE = (OSError, ValueError, TypeError, yaml.YAMLError)
 """What reading and parsing a board file raises."""
 
 
+_FAST_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _load_yaml(text: str) -> Any:
+    """`yaml.safe_load`, through libyaml where PyYAML has it: a board holds hundreds of files."""
+    try:
+        return yaml.load(text, Loader=_FAST_LOADER)
+    except yaml.YAMLError:
+        return yaml.safe_load(text)  # the pure parser decides, and words the error
+
+
 _TAKE_OVER = re.compile(r"--take-over (\w+)")
 """The revision Backlog.md names when it guards an existing assignment against `-a`."""
 
@@ -225,7 +236,7 @@ def parse_task_file(
         close = lines.index("---", 1)
     except ValueError as exc:
         raise ValueError("front matter has no closing ---") from exc
-    front = yaml.safe_load("\n".join(lines[1:close])) or {}
+    front = _load_yaml("\n".join(lines[1:close])) or {}
     if not isinstance(front, dict):
         raise TypeError("front matter is not a mapping")
     if not front.get("id"):

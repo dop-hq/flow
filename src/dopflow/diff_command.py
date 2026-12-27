@@ -11,20 +11,13 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
-import yaml
 
-from dopflow.journal import (
-    EventJournal,
-    NodeCompletedEvent,
-    RunStartedEvent,
-    list_run_journals,
-    parse_event,
-)
-from dopflow.protocols import LaneDiff, WorkspaceProvider
-from dopflow.session_view import fenced
+if TYPE_CHECKING:
+    from dopflow.journal import RunStartedEvent
+    from dopflow.protocols import LaneDiff, WorkspaceProvider
 
 MAX_LINES = 3000  # of the diff blocks together
 MAX_CHARS = 200_000
@@ -55,6 +48,7 @@ def code_span(text: str) -> str:
 
 def _starts(run_dir: Path) -> list[RunStartedEvent]:
     """The `run_started` events of a run, without reading the rest of its journal."""
+    from dopflow.journal import RunStartedEvent, parse_event
     found = []
     with (run_dir / "events.jsonl").open(encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -75,6 +69,7 @@ def _lane_of(start: RunStartedEvent) -> str:
 
 def _later_owner(runs_dir: Path, run_id: str, lane: str, since: str) -> str | None:
     """The run that last started on `lane` after `since`: the lane holds its work now."""
+    from dopflow.journal import list_run_journals
     owner: tuple[str, str] | None = None
     for journal in list_run_journals(runs_dir):
         if journal.run_id == run_id:
@@ -91,6 +86,7 @@ def run_diff(runs_dir: Path, run_id: str, provider: WorkspaceProvider) -> tuple[
     Raises:
         NothingToShow: no such run, or it has neither a lane of its own nor a landed commit.
     """
+    from dopflow.journal import EventJournal, NodeCompletedEvent, RunStartedEvent
     # a run id names a directory of the runs directory, never a path
     named = run_id not in ("", ".", "..") and Path(run_id).name == run_id
     if not named or not (runs_dir / run_id / "events.jsonl").is_file():
@@ -127,6 +123,7 @@ def run_diff(runs_dir: Path, run_id: str, provider: WorkspaceProvider) -> tuple[
 def _cut(patch: str) -> tuple[list[str], int, int]:
     """One block per `diff --git` section, as far as the limits allow, with the number of lines left
     out and of all lines."""
+    from dopflow.session_view import fenced
     sections: list[list[str]] = []
     for line in _printable(patch).removesuffix("\n").split("\n") if patch else []:
         if line.startswith("diff --git ") or not sections:
@@ -155,6 +152,7 @@ def _file_line(path: str, added: int | None, deleted: int | None) -> str:
 
 def render(heading: str, diff: LaneDiff) -> str:
     """The file list with line counts, then one `diff` block per file."""
+    from dopflow.session_view import fenced
     out = [heading, ""]
     if diff.problem:
         out += ["Some files could not be read and are missing:", "", fenced(_printable(diff.problem)), ""]
@@ -193,6 +191,8 @@ def diff_command(
     files together. A landed run shows its landed commit, as does a run whose lane is gone. Exits 1
     with a message when there is neither. Only reads, so an agent may be working in the lane.
     """
+    import yaml
+
     # the command line's helpers: imported here, as `dopflow.cli` imports this module
     from dopflow.cli import _default_runs_dir, _workspace_provider
 

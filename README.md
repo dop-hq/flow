@@ -77,6 +77,8 @@ uv run dop diagram examples/demo/workflow.yaml --format mermaid
 uv run pytest
 ```
 
+`dop --install-completion` sets up shell completion for bash, zsh, fish and PowerShell.
+
 In a repository of your own, `dop init` writes a starter workflow under `.dopflow/` and the runs and worktrees paths to your policy; `dop validate .dopflow/workflow.yaml` checks it.
 `dop run <workflow.yaml> --only <task-id>` runs one task in its own lane; `dop run <workflow.yaml>` works through the board.
 <!-- --8<-- [end:quickstart] -->
@@ -88,6 +90,7 @@ In a repository of your own, `dop init` writes a starter workflow under `.dopflo
 - [Tasks](docs/reference/tasks.md): board providers, status map, intake, start rules, units, transitions, criteria, comments.
 - [Scheduler](docs/reference/scheduler.md): waves, lanes, concurrency, account limits and quota waits, landing and the resolve flow, lane release.
 - [Policy](docs/reference/policy.md): accounts, routes, how a node's model and effort follow from its tier, experiments, enforcement.
+- [Shell completion](docs/reference/shell-completion.md): setup, what completes and its limits.
 - [Runs](docs/reference/runs.md): run ids, the run directory and journal, `dop run --log`, `dop status`, `dop tail`, `dop session`, `dop report`, `dop audit`, `dop feedback`, `dop compare`, `dop expectations`.
 
 ## Architecture

@@ -9,6 +9,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+import dopflow.tail
 from dopflow import cli
 from dopflow.cli import app
 from dopflow.harnesses import register_harness, unregister_harness
@@ -178,7 +179,7 @@ def _record_follow(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
         followed.append(run_dir)
         yield from ()
 
-    monkeypatch.setattr(cli, "follow_run", fake_follow)
+    monkeypatch.setattr(dopflow.tail, "follow_run", fake_follow)
     return followed
 
 
@@ -364,7 +365,7 @@ def test_tail_cli_prints_the_quiet_hint_on_stderr(runs_dir: Path, monkeypatch: p
     def fake_follow(run_dir: Path, **_: object):
         yield Quiet(120)
 
-    monkeypatch.setattr(cli, "follow_run", fake_follow)
+    monkeypatch.setattr(dopflow.tail, "follow_run", fake_follow)
     res = CliRunner().invoke(app, ["tail", RUN_ID, "--runs-dir", str(runs_dir)])
     assert res.exit_code == 0
     assert "the run may be interrupted" in res.stderr and "dop resume" in res.stderr
