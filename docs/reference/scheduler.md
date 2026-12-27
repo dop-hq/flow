@@ -133,6 +133,7 @@ Before the first node of a unit run, the engine leaves those commits out, so the
 ## Lanes and concurrency
 
 The scheduler first continues interrupted runs of the workflow, oldest first.
+It leaves a unit run of a wave to its wave run, and a run that a later one overtook as it is ([runs.md](runs.md#resuming-a-workflow-with-extends)).
 Then it starts every unit the intake admits and the start rules let start ([tasks.md](tasks.md)).
 Its own lanes and the board's `in_progress` tasks count as running, as in `dop plan`.
 It runs at most `scheduler.concurrency` (an integer of at least 1) units at once, else 1.

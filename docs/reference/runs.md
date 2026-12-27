@@ -353,6 +353,7 @@ A run of a single-file workflow belongs to its workflow name.
 `dop resume` takes the workflow name and whether there is a pool from the merged workflow of the unfinished run, so it continues the run after either changed in the files.
 `dop run` continues such a run only while the file declares the name it started with and, as before, a pool or none.
 Else it starts a new run as usual and names the unfinished run that waits for `dop resume`, unless another process runs that one.
+It names a run that waits for a wave run ([below](#resuming-a-workflow-with-extends)) with that wave run.
 A wave run that waits keeps a file that still has a pool from starting a new wave, so under a new name `dop run` refuses and names `dop resume`.
 
 One file can have unfinished runs of both kinds, after its pool was added or removed.
@@ -364,7 +365,7 @@ flowchart TB
     W -->|yes| V["continue the wave run"]
     V --> S{"signal or soft stop?"}
     S -->|yes| N["name the runs left unfinished"]
-    S -->|no| L{"interrupted runs outside a wave?"}
+    S -->|no| L{"runs outside a wave that may be continued?"}
     W -->|no| L
     L -->|yes| C["continue them in lanes"]
     C --> N
@@ -372,9 +373,19 @@ flowchart TB
 ```
 
 The exit code is that of the last part that did not end ok.
-`dop resume` does not continue a run that a later run of the same task, started from the same file, overtook by completing (a unit run counts once its wave run completed too).
-At its end it names every unfinished run of the file that it did not continue, with `dop close` for one that was overtaken.
+Which runs outside a wave may be continued is decided after the wave run, so a resume continues none the wave run just overtook.
+At its end it names every unfinished run of the file that it did not continue: an overtaken run with `dop close`, a waiting run with the wave run it waits for.
 A scheduler runs one run of a task at a time, so with two unfinished runs of one task it continues the latest and names the other.
+
+Two rules hold a run of a workflow with `extends` back:
+
+- A run that a later run of the same task, started from the same file, overtook by completing is not continued (a unit run counts once its wave run completed too).
+  `dop run` starts a new run of the task instead, `dop run --only <task> --run-id <run-id>` refuses the overtaken one, `dop plan` previews no resume of it and `dop resume` takes no settings from it.
+- A run outside a wave and a unit run of its task work on the same lane.
+  `dop resume` therefore does not continue the run outside the wave while an unfinished wave run of the same file has a unit run of its task, open or completed, and takes no settings from it.
+  The run waits until that wave run completes or is closed, and is continued then unless the unit run overtook it.
+  This rule is one of `dop resume` alone: while the file declares the name the run started with and no pool, `dop run` continues the run and `dop plan` previews that, also while the wave run is unfinished.
+
 Changes to the file being run or to a base apply to new runs: the resume journals `workflow_changed` and makes no `workflow` change that `resume.on_change` acts on.
 Prompt files are not part of the copy: they are read from their directories as they are now, and a changed one is a `node:<key>` change.
 `dop resume` needs no base: when the workflow file no longer loads, it continues with the merged workflow of that run and says so.

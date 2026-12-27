@@ -50,9 +50,8 @@ from dopflow.journal import (
     current_node,
     find_latest_run,
     find_resumable_run,
-    list_run_journals,
     read_state,
-    run_of_workflow,
+    resumable_runs,
     scheduler_alive,
     utc_now_iso,
     waiting_reason,
@@ -277,27 +276,14 @@ class Scheduler:
                 return
 
     def _interrupted_units(self) -> list[str]:
-        """Units with an interrupted run of this workflow (`run_of_workflow`), oldest run first.
-        A unit run of a wave is left to its wave run."""
-        found: list[str] = []
-        for journal in list_run_journals(self.engine.runs_dir):
-            state = journal.reconstruct()
-            unit = state.only_task
-            if (
-                state.status == "interrupted"
-                and state.wave_run is None
-                and unit
-                and unit not in found
-                and run_of_workflow(
-                    journal,
-                    state,
-                    workflow=self.workflow.name,
-                    path=self.engine.workflow_path,
-                    any_name=not self.pick_new,
-                )
-            ):
-                found.append(unit)
-        return found
+        """Units with a run of this workflow to continue (`resumable_runs`), oldest run first."""
+        runs = resumable_runs(
+            self.engine.runs_dir,
+            workflow=self.workflow.name,
+            workflow_path=self.engine.workflow_path,
+            resume=not self.pick_new,
+        )
+        return list(dict.fromkeys(state.only_task for _, state in reversed(list(runs)) if state.only_task))
 
     def _still_resumable(self, unit_id: str) -> bool:
         found = find_resumable_run(

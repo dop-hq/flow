@@ -153,8 +153,8 @@ from dopflow.journal import (
     list_run_journals,
     open_pool_pass,
     open_unit_runs,
-    overtaking_run,
     read_state,
+    run_hold,
     run_order_key,
     runner_label,
     scheduler_alive,
@@ -1906,17 +1906,18 @@ def _print_pool_order(wf: WorkflowSpec, rules: Rules, board: list[Task], cli_ord
 
 
 def _load_run_workflow(
-    workflow: Path, *, resume_in: Path | None = None, wave: bool = False, warn: bool = True
+    workflow: Path, *, resume_in: Path | None = None, wave: bool = False, waiting: bool = False, warn: bool = True
 ) -> WorkflowSpec:
     """`load_workflow`. With `resume_in`, the runs directory `dop resume` works on, the workflow of
     its wave run (`wave`) or of its runs outside a wave: for a file that started such a run with
     `extends`, the merged workflow of the run (`unfinished_merged_workflow`), so its name and pool
-    are the ones the run started with and a resume needs none of the bases. Where no copy of such a
+    are the ones the run started with and a resume needs none of the bases; `waiting` is that of
+    `unfinished_merged_workflow`. Where no copy of such a
     run loads, the file serves if it loads and still has that kind, and each run reports its copy."""
     if resume_in is None:
         return load_workflow(workflow)
     try:
-        started = unfinished_merged_workflow(resume_in, workflow, wave=wave)
+        started = unfinished_merged_workflow(resume_in, workflow, wave=wave, waiting=waiting)
     except RuntimeError:
         with contextlib.suppress(Exception):
             wf = load_workflow(workflow)
@@ -1939,19 +1940,25 @@ def _load_run_workflow(
     return spec
 
 
-def _resume_kinds(runs_dir: Path, workflow: Path) -> list[bool]:
-    """What `dop resume` continues, in that order: True for the wave run, False for the runs outside
-    a wave. A file with unfinished runs it started with `extends` continues the kinds those are,
-    the wave run first; else the one kind the file declares."""
+def _resumable_kinds(runs_dir: Path, workflow: Path, *, waiting: bool = False) -> list[bool]:
+    """The kinds of the unfinished runs the file started with `extends` that `dop resume` may
+    continue now (`run_hold`): True for a wave run, then False for runs outside a wave. With
+    `waiting`, a run that waits for a wave run counts too."""
     try:
         kinds = {
             state.wave_units is not None
             for journal, state in unfinished_extends_runs(runs_dir, workflow)
-            if overtaking_run(runs_dir, journal) is None
+            if (hold := run_hold(runs_dir, journal, resume=True)) is None or (waiting and not hold.overtaken)
         }
     except Exception:  # noqa: BLE001 - the resume that follows reports a journal it cannot read
         kinds = set()
-    return sorted(kinds, reverse=True) or [_is_wave_workflow(workflow)]
+    return sorted(kinds, reverse=True)
+
+
+def _resume_kinds(runs_dir: Path, workflow: Path, *, waiting: bool = False) -> list[bool]:
+    """What `dop resume` starts with (`_resumable_kinds`), in that order, else the one kind the file
+    declares. With `waiting`, what it may come to run, which a detached resume checks up front."""
+    return _resumable_kinds(runs_dir, workflow, waiting=waiting) or [_is_wave_workflow(workflow)]
 
 
 def _stopped_softly(runs_dir: Path) -> bool:
@@ -1984,13 +1991,19 @@ def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
                 if starts(journal) != before.get(run_id, 0) or run_owned(runs_dir, run_id):
                     continue
                 named = f"wave run {run_id}" if state.wave_units is not None else f"run {run_id} of {state.only_task}"
-                later = overtaking_run(runs_dir, journal)
-                why = (
-                    f"is not run again, as run {later} of {state.only_task} completed after it; "
-                    f"close it with dop close {run_id}"
-                    if later is not None
-                    else f"was not continued; a later dop resume tries it again, dop close {run_id} closes it"
-                )
+                hold = run_hold(runs_dir, journal, resume=True)
+                if hold is None:
+                    why = f"was not continued; a later dop resume tries it again, dop close {run_id} closes it"
+                elif hold.overtaken:
+                    why = (
+                        f"is not run again, as run {hold.run_id} of {state.only_task} completed after it; "
+                        f"close it with dop close {run_id}"
+                    )
+                else:
+                    why = (
+                        f"waits for wave run {hold.run_id}, which has a unit run of {state.only_task}; "
+                        f"dop close {run_id} closes it"
+                    )
                 err_console.print(
                     f"[yellow]warning:[/yellow] {escape(named)} is still unfinished and {escape(why)}",
                     highlight=False,
@@ -1999,17 +2012,27 @@ def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
 
 
 def _note_runs_left_to_resume(runs_dir: Path, workflow: Path, *, continued: str | None) -> None:
-    """Say which unfinished runs of the workflow file `dop run` leaves to `dop resume`
-    (`runs_left_to_resume`); `continued` is the run `--run-id` names, which it continues."""
+    """Say which unfinished runs of the workflow file `dop run` leaves (`runs_left_to_resume`), and
+    for each whether `dop resume` continues it or it waits for a wave run (`run_hold`); `continued`
+    is the run `--run-id` names, which `dop run` continues."""
+    notes: list[tuple[str, str]] = []
     try:
         wf = load_workflow(workflow)
-        left = runs_left_to_resume(runs_dir, workflow, name=wf.name, is_wave=wf.is_wave)
+        for run_id in runs_left_to_resume(runs_dir, workflow, name=wf.name, is_wave=wf.is_wave):
+            journal = EventJournal(runs_dir / run_id)
+            hold = run_hold(runs_dir, journal, resume=True)
+            then = (
+                f"dop resume {workflow} continues it"
+                if hold is None
+                else f"it waits for wave run {hold.run_id}, which has a unit run of {journal.reconstruct().only_task}"
+            )
+            notes.append((run_id, then))
     except Exception:  # noqa: BLE001 - the run that follows reports a file or journal it cannot read
         return
-    for run_id in (r for r in left if r != continued):
+    for run_id, then in (note for note in notes if note[0] != continued):
         err_console.print(
             f"[yellow]warning:[/yellow] unfinished run {escape(run_id)} of this workflow file started with another "
-            f"name or with other pool steps; dop run leaves it, dop resume {escape(str(workflow))} continues it",
+            f"name or with other pool steps; dop run leaves it, {escape(then)}",
             highlight=False,
             soft_wrap=True,
         )
@@ -2182,6 +2205,7 @@ def _scheduler_setup(
     allow_harnesses: list[str] | None = None,
     resume_in: Path | None = None,
     wave: bool = False,
+    waiting: bool = False,
 ) -> tuple[
     WorkflowSpec, PolicySpec | None, TaskProvider, WorkspaceProvider, SandboxProvider | None, list[str] | None
 ]:
@@ -2189,11 +2213,11 @@ def _scheduler_setup(
     credentials; the harnesses it can route to (`_load_start_harnesses`); and that `--prefer`,
     `--route` and `--allow-harness` fit the policy.
 
-    `resume_in` and `wave` are those of `_load_run_workflow`, for a `dop resume`.
+    `resume_in`, `wave` and `waiting` are those of `_load_run_workflow`, for a `dop resume`.
     A setup that fails prints `run setup failed` and exits 1.
     """
     try:
-        wf = _load_run_workflow(workflow, resume_in=resume_in, wave=wave)
+        wf = _load_run_workflow(workflow, resume_in=resume_in, wave=wave, waiting=waiting)
         pol = _load_optional_policy(policy)
         task_provider = build_task_provider(
             wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve()
@@ -2349,6 +2373,7 @@ def _start_detached(
         wf, *_ = _scheduler_setup(
             workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
             allow_harnesses=allow_harnesses, resume_in=runs_dir if command == "resume" else None, wave=wave,
+            waiting=True,
         )
         refusal = None if wf.is_wave else units_refusal(wf)
         if refusal is not None:
@@ -2595,7 +2620,7 @@ def resume(
     if detach:
         _start_detached(
             "resume",
-            kinds=kinds,
+            kinds=_resume_kinds(runs_dir, workflow, waiting=True),
             workflow=workflow,
             policy=policy,
             harness=harness,
@@ -2662,19 +2687,24 @@ def resume(
         )
 
     status = 0
+
+    def run_part(part: Callable[[], None]) -> None:
+        nonlocal status
+        try:
+            part()
+        except typer.Exit as exc:
+            if exc.exit_code == 130:  # a signal ends the whole resume
+                raise
+            status = exc.exit_code
+
     with _naming_runs_left(runs_dir, workflow):
-        for wave in kinds:
-            try:
-                if wave:
-                    continue_wave()
-                else:
-                    continue_lanes()
-            except typer.Exit as exc:
-                if exc.exit_code == 130:  # a signal ends the whole resume
-                    raise
-                status = exc.exit_code
-            if _stopped_softly(runs_dir):
-                break
+        lanes = False in kinds
+        if True in kinds:
+            run_part(continue_wave)
+            # the wave may have overtaken the runs outside it, or ended the wait of one
+            lanes = not _stopped_softly(runs_dir) and False in _resumable_kinds(runs_dir, workflow)
+        if lanes:
+            run_part(continue_lanes)
     if status:
         raise typer.Exit(code=status)
 

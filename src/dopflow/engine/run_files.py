@@ -23,9 +23,10 @@ from dopflow.journal import (
     SourceFile,
     TaskAsRead,
     WorkflowChangedEvent,
+    awaits_resume,
     extends_run_file,
     list_run_journals,
-    overtaking_run,
+    run_hold,
 )
 from dopflow.ownership import run_owned
 from dopflow.protocols import Task
@@ -124,20 +125,22 @@ def unfinished_extends_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[E
     found: list[tuple[EventJournal, RunState]] = []
     for journal in reversed(list_run_journals(runs_dir)):
         state = journal.reconstruct()
-        if state.wave_run is not None:
-            continue
-        if state.status != "interrupted" and not (state.status == "failed" and state.wave_units is not None):
+        if state.wave_run is not None or not awaits_resume(state):
             continue
         if extends_run_file(journal.read_events()) == target:
             found.append((journal, state))
     return found
 
 
-def unfinished_merged_workflow(runs_dir: Path, workflow_path: Path, *, wave: bool) -> tuple[str, WorkflowSpec] | None:
+def unfinished_merged_workflow(
+    runs_dir: Path, workflow_path: Path, *, wave: bool, waiting: bool = False
+) -> tuple[str, WorkflowSpec] | None:
     """The id and merged workflow that `dop resume` reads the settings of its wave run from
     (`wave`), or those of its runs outside a wave: of the latest such run of `workflow_path`
-    (`unfinished_extends_runs`) whose copy loads. A run whose copy does not load is left to the
-    engine to report. None when there is no such run.
+    (`unfinished_extends_runs`) that the resume may continue (`run_hold`) and whose copy loads. A
+    run whose copy does not load is left to the engine to report. None when there is no such run.
+    With `waiting`, as for the check before a detached resume, a run that waits for a wave run
+    counts too: that resume continues it when the wave run ends without overtaking it.
 
     Raises:
         RuntimeError: no copy of such a run loads (`journaled_spec`).
@@ -145,6 +148,9 @@ def unfinished_merged_workflow(runs_dir: Path, workflow_path: Path, *, wave: boo
     damaged: RuntimeError | None = None
     for journal, state in unfinished_extends_runs(runs_dir, workflow_path):
         if (state.wave_units is not None) != wave:
+            continue
+        hold = run_hold(runs_dir, journal, resume=True)
+        if hold is not None and (hold.overtaken or not waiting):
             continue
         try:
             spec = journaled_spec(journal.run_dir, journal.read_events())
@@ -163,13 +169,13 @@ def runs_left_to_resume(runs_dir: Path, workflow_path: Path, *, name: str, is_wa
     to `dop resume`, oldest first: the file, which now declares `name` and a pool or not
     (`is_wave`), no longer has the name or mode they started with. A wave run of a file that still
     has a pool is left out, as `dop run` continues it or refuses to start a wave beside it, and so
-    is a run another process runs now or a later run overtook (`overtaking_run`)."""
+    is a run another process runs now or a later run overtook (`run_hold`)."""
     left = [
         journal.run_id
         for journal, state in unfinished_extends_runs(runs_dir, workflow_path)
         if (not is_wave if state.wave_units is not None else is_wave or state.workflow != name)
         and not run_owned(runs_dir, journal.run_id)
-        and overtaking_run(runs_dir, journal) is None
+        and run_hold(runs_dir, journal, resume=False) is None
     ]
     return left[::-1]
 

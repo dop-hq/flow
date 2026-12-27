@@ -16,6 +16,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - A workflow file may name a base with `extends` and state only what differs: mappings merge key by key, every other value replaces the base's.
   A run journals the merged workflow (`workflow_file.extends` names the bases) and resumes on it.
   `dop resume` finds such a run by the workflow file it started from, takes its name and pool from the journaled workflow, continues a wave run and then the runs outside a wave, and names each run of the file it left unfinished.
+  No command continues a run that a later completed run of its task overtook, and `dop resume` holds a run outside a wave while an unfinished wave run of the file has a unit run of its task.
   Migration: none; a workflow without `extends` loads as before, apart from the variable expansion below.
 
 ### Breaking

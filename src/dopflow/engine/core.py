@@ -76,6 +76,7 @@ from dopflow.journal import (
     new_run_id,
     node_key,
     reconstruct_state,
+    run_hold,
     run_segments_ms,
 )
 from dopflow.moves import spend_move
@@ -485,6 +486,15 @@ class StepEngine(
                 if state_before.status == "closed":
                     raise RuntimeError(f"run {run_id} is closed and cannot be continued")
                 if state_before.status != "completed":
+                    hold = run_hold(self.runs_dir, journal, resume=False) if unit is None else None
+                    if hold is not None:
+                        # `dop close` takes no run that already ended
+                        interrupted = state_before.status == "interrupted"
+                        close = f"; close it with dop close {run_id}" if interrupted else ""
+                        raise RuntimeError(
+                            f"run {run_id} is not continued, as run {hold.run_id} of {state_before.only_task} "
+                            f"completed after it{close}"
+                        )
                     resumed = True
                     replay = journal.replay_log()
         elif unit is None:

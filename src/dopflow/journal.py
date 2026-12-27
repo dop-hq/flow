@@ -9,10 +9,10 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field, TypeAdapter
 
@@ -2933,6 +2933,11 @@ def run_of_workflow(
     return started_from == str(path.resolve()) and (any_name or state.workflow == workflow)
 
 
+def awaits_resume(state: RunState) -> bool:
+    """Whether `dop resume` has something left to do on the run: it is interrupted, or a failed wave run."""
+    return state.status == "interrupted" or (state.status == "failed" and state.wave_units is not None)
+
+
 def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
     """The id of a run of the same task that started from the same workflow file after the run of
     `journal` and completed, so that `dop resume` does not continue that one; None when there is
@@ -2953,6 +2958,73 @@ def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
     return None
 
 
+class RunHold(NamedTuple):
+    """Why an unfinished run is not continued: the run `run_id` completed its task after it
+    (`overtaken`), or `run_id` is the unfinished wave run it waits for."""
+
+    run_id: str
+    overtaken: bool
+
+
+def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold | None:
+    """Which unfinished run may be continued: why the run of `journal` may not, None when it may.
+
+    A run that a later one overtook (`overtaking_run`) is never continued. With `resume`, as for
+    `dop resume`, which continues wave runs and runs outside a wave in one go, a run outside a wave
+    also waits while an unfinished wave run of the same workflow file has a unit run of its task,
+    open or completed: both runs work on the lane of that task. Wave runs, unit runs and runs of a
+    single-file workflow are never held."""
+    state = journal.reconstruct()
+    task = state.only_task
+    path = extends_run_file(journal.read_events())
+    if task is None or path is None or state.wave_run is not None:
+        return None
+    later = overtaking_run(runs_dir, journal)
+    if later is not None:
+        return RunHold(later, overtaken=True)
+    if not resume:
+        return None
+    for other in reversed(list_run_journals(runs_dir)):
+        unit = other.reconstruct()
+        if unit.wave_run is None or unit.only_task != task or unit.status not in ("interrupted", "completed"):
+            continue
+        wave = EventJournal(runs_dir / unit.wave_run)
+        wave_state = wave.reconstruct()
+        if (
+            wave_state.wave_units is not None
+            and awaits_resume(wave_state)
+            and extends_run_file(wave.read_events()) == path
+        ):
+            return RunHold(unit.wave_run, overtaken=False)
+    return None
+
+
+def resumable_runs(
+    runs_dir: Path,
+    *,
+    workflow: str,
+    workflow_path: Path | None = None,
+    resume: bool = False,
+    in_wave: bool = False,
+    tasks: Container[str | None] | None = None,
+) -> Iterator[tuple[EventJournal, RunState]]:
+    """The interrupted runs of the workflow (`run_of_workflow`) that may be continued (`run_hold`),
+    newest first, each with its state; with `tasks`, those of these tasks alone. With `resume`, as
+    for `dop resume`, a run may have started under another name of its file. They are runs outside
+    a wave, or with `in_wave`, for the preview of a workflow with a pool, wave runs and unit runs,
+    which only their wave run continues."""
+    for journal in reversed(list_run_journals(runs_dir)):
+        state = journal.reconstruct()
+        if (
+            state.status == "interrupted"
+            and (state.wave_run is not None or state.wave_units is not None) == in_wave
+            and (tasks is None or state.only_task in tasks)
+            and run_of_workflow(journal, state, workflow=workflow, path=workflow_path, any_name=resume)
+            and run_hold(runs_dir, journal, resume=resume) is None
+        ):
+            yield journal, state
+
+
 def find_resumable_run(
     runs_dir: Path,
     *,
@@ -2962,19 +3034,14 @@ def find_resumable_run(
     resume: bool = False,
     in_wave: bool = False,
 ) -> EventJournal | None:
-    """The newest interrupted run of `only_task` that belongs to the workflow (`run_of_workflow`).
-    With `resume`, as for `dop resume`, it may have started under another name of its file, and a
-    run that a later one overtook (`overtaking_run`) is none. It is a run outside a wave, or with
-    `in_wave`, for the preview of a workflow with a pool, a wave run or a unit run, which only its
-    wave run continues."""
-    for journal in reversed(list_run_journals(runs_dir)):
-        state = journal.reconstruct()
-        if (
-            state.status == "interrupted"
-            and (state.wave_run is not None or state.wave_units is not None) == in_wave
-            and state.only_task == only_task
-            and run_of_workflow(journal, state, workflow=workflow, path=workflow_path, any_name=resume)
-            and not (resume and overtaking_run(runs_dir, journal) is not None)
-        ):
-            return journal
-    return None
+    """The newest run of `only_task` that may be continued (`resumable_runs`); with `in_wave` and no
+    task, the wave run."""
+    runs = resumable_runs(
+        runs_dir,
+        workflow=workflow,
+        workflow_path=workflow_path,
+        resume=resume,
+        in_wave=in_wave,
+        tasks=(only_task,),
+    )
+    return next((journal for journal, _ in runs), None)

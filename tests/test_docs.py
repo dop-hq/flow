@@ -34,6 +34,7 @@ _RELATIVE_LINK = re.compile(r"\]\((?!https?://|#)[^)]*\)")
 # a sentence end inside a line: `.`, `!` or `?`, a space, then a capital letter or a backtick
 _SECOND_SENTENCE = re.compile(r"[.!?] +[A-Z`]")
 _LIST_NUMBER = re.compile(r"^\s*\d+\. ")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*]|\d+\.) ")
 _CODE_SPAN = re.compile(r"`[^`]*`")
 _LINK_TARGET = re.compile(r"\]\([^)]*\)")
 
@@ -71,6 +72,20 @@ def test_reference_pages_put_one_sentence_per_line() -> None:
         for line in _prose_lines(text):
             bare = _LINK_TARGET.sub("]", _CODE_SPAN.sub("x", _LIST_NUMBER.sub("", line)))
             assert not _SECOND_SENTENCE.search(bare), f"{page}: more than one sentence: {line}"
+
+
+def test_no_list_on_the_runs_page_swallows_the_paragraph_after_it() -> None:
+    # Markdown reads an unindented line right after a list item as part of that item
+    item = fenced = False
+    for line in (REFERENCE / "runs.md").read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("```"):
+            fenced, item = not fenced, False
+        elif not fenced and _LIST_ITEM.match(line):
+            item = True
+        elif not fenced and not line.startswith(" "):
+            swallowed = item and line.strip() and not line.startswith(("#", "|", ">"))
+            assert not swallowed, f"a blank line is missing before {line!r}"
+            item = False
 
 
 def test_agents_and_claude_md_import() -> None:
