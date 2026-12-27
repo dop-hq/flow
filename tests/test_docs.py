@@ -9,6 +9,9 @@ from pathlib import Path
 
 from tracked_files import tracked
 
+from dopflow.diagram import to_mermaid
+from dopflow.schema import load_workflow
+
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "docs" / "reference"
 PAGES = ["architecture.md", "workflow.md", "tasks.md", "scheduler.md", "policy.md", "runs.md"]
@@ -280,3 +283,18 @@ def test_recipes_nav_and_agent_board_writes_recipe(tmp_path: Path) -> None:
                 prompt_path.write_text("Task {{task.id}}\n{{review.findings}}\n", encoding="utf-8")
         report = validate_workflow(wf, case_dir)
         assert report.errors == [], f"workflow snippet {i} failed validation: {report.errors}"
+
+
+def test_workflow_page_review_loop_diagram_is_dop_diagram_output(tmp_path: Path) -> None:
+    page = (REFERENCE / "workflow.md").read_text(encoding="utf-8")
+    section = page.split("A review loop is an `on_findings` edge", 1)[1]
+    example = re.search(r"```yaml\n(.*?)```", section, re.DOTALL)
+    shown = re.search(r"```mermaid\n(.*?)```", section, re.DOTALL)
+    assert example and shown
+    path = tmp_path / "workflow.yaml"
+    path.write_text(example.group(1), encoding="utf-8")
+    from dopflow.validation import validate_workflow
+
+    wf = load_workflow(path)
+    assert validate_workflow(wf, tmp_path).errors == []
+    assert shown.group(1) == to_mermaid(wf)

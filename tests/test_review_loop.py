@@ -212,6 +212,12 @@ def test_stagnation_ends_the_loop(tmp_path: Path, exhausted: str, ok: bool) -> N
         assert "stagnation" in (outcome.error or "")
 
 
+def test_stagnation_is_named_when_max_is_reached_too(tmp_path: Path) -> None:
+    wf = _wf({"max": 1, "stop_on_stagnation": True})
+    outcome, _ = _run(tmp_path, wf, [[_f("medium")], [_f("medium")]])
+    assert [e.reason for e in _loop_ends(outcome)] == ["stagnation"]
+
+
 def test_fewer_blocking_findings_keep_looping(tmp_path: Path) -> None:
     wf = _wf({"max": 5, "stop_on_stagnation": True})
     reviews = [[_f("high"), _f("low")], [_f("low")], []]

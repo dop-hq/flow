@@ -210,6 +210,25 @@ Module keys:
 
 A flow is a list of steps, run in order.
 A flow with a description is a mapping instead, its steps under `steps` ([Descriptions](#descriptions)).
+A run starts with the `entry` flow, whose steps use modules, run further flows or file board tasks, and the `scheduler.land` flow runs when a lane lands.
+
+```mermaid
+flowchart LR
+    ENTRY["entry: build"] --> S1
+    subgraph BUILD["flows.build"]
+        S1["step<br/>use: prepare"] --> S2["step<br/>type: pool<br/>run: unit"]
+        S2 --> S3["step<br/>type: subflow<br/>run: checks"]
+    end
+    S2 -->|"once per unit"| UNIT["flows.unit<br/>step use: implement"]
+    S3 --> CHECKS["flows.checks<br/>step use: lint"]
+    S1 -->|use| PREPARE["modules.prepare<br/>type: exec"]
+    UNIT -->|use| IMPLEMENT["modules.implement<br/>type: agent"]
+    CHECKS -->|use| LINT["modules.lint<br/>type: exec"]
+```
+
+A module is defined once under `modules`, and any number of steps in any flow use it.
+A flow is defined once under `flows`, and it runs when `entry`, `scheduler.land`, a control step, an edge's `call` or an experiment arm names it.
+
 A step either uses a module (`use: <module>`) or is a control step:
 
 - `type: subflow` with `run: <flow>` runs another flow.
@@ -266,9 +285,9 @@ stateDiagram-v2
     [*] --> decided: the flow comes to the step
     decided --> skipped: when does not hold
     decided --> attempt: when holds
-    attempt --> passed: ok, nothing sent back
-    attempt --> not_passed: failed, or on_findings taken
-    not_passed --> attempt: the flow comes back, when is not evaluated
+    attempt --> passed: ok
+    attempt --> not_passed: failed or sent back
+    not_passed --> attempt: comes back
     passed --> decided: the flow comes back
     skipped --> decided: the flow comes back
 ```
@@ -819,16 +838,80 @@ A round count belongs to `(task, node, edge kind)` across runs: with `rounds.acr
 When the earlier run's commits are no longer in the lane, the run warns, journals `work_discarded` and counts from 1 again; `dop reset <task>` starts a task's rounds from 1 on purpose ([runs.md](runs.md#dop-reset)).
 Further keys:
 
-- `then: <step>`: with `call`, where the flow continues once the called flow ends ok.
+- `then: <step>`: with `call`, where the flow continues once the called flow ends ok; without `then`, the step that took the edge runs again.
 - `session`: with `goto`, `resume` makes the target step continue its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)); `fresh` starts a new session.
   It wins over the target module's `session`, which decides for an edge without one.
 - `when`: an expression; the edge is taken only when it holds, and a resume keeps the decision ([When a condition is decided](#when-a-condition-is-decided)).
 - `park: true`: on an `on_fail` edge with `call`, the run parks on the failing step instead of failing when the called module or flow fails, or when the edge was already taken `max` times ([Parking on a failed step](#parking-on-a-failed-step)).
 
+A review loop is an `on_findings` edge from a review step back to the step that fixes, as in this workflow:
+
+```yaml
+name: reviewed
+modules:
+  implement:
+    type: agent
+    prompt: "Do {{task.title}}. Open findings: {{review.findings}}"
+  review:
+    type: agent
+    access: read-only
+    prompt: "Review the diff against {{base.ref}}."
+    outputs: [review.findings]
+  commit:
+    type: exec
+    cmd: git add -A && git commit -m {{task.id}}
+flows:
+  build:
+    - use: implement
+    - use: review
+      when: diff.files
+      on_findings: { goto: implement, max: 3, min_severity: medium, stop_on_stagnation: true }
+    - use: commit
+```
+
+`dop diagram <workflow.yaml> --format mermaid` draws it with the step's condition on the arrow into `review` and the edge's bound on the dotted arrow:
+
+```mermaid
+flowchart LR
+    subgraph build["Flow: build"]
+        direction LR
+        build__implement["implement (agent, worktree-write)"]
+        build__review["review (agent, read-only)"]
+        build__commit["commit (exec)"]
+        build__implement -- "when: diff.files" --> build__review
+        build__review --> build__commit
+        build__review -. "findings (max 3)" .-> build__implement
+    end
+```
+
+`review` runs when the lane's diff names a file.
+Its blocking findings send the flow back to `implement`, which reads them as `{{review.findings}}`, and the flow then comes to `review` again.
+The edge is taken at most 3 times.
+It stops earlier when a review has no finding of severity `medium` or higher to act on, or has no fewer of them than the review before.
+The flow goes on to `commit` once a review delivers no blocking finding; a loop that ends on stagnation or `max` fails the flow, because `exhausted` is `fail` by default.
+
+After each review attempt that delivers findings, the engine decides the `on_findings` edge in this order:
+
+```mermaid
+flowchart TB
+    R["review delivers findings"] --> W{"edge when holds<br/>or is unset?"}
+    W -->|no| ON["flow goes on"]
+    W -->|yes| B{"blocking findings?"}
+    B -->|"none: no_blocking"| ON
+    B -->|some| S{"stop_on_stagnation and<br/>no fewer than before?"}
+    S -->|no| M{"edge taken<br/>max times?"}
+    S -->|"yes: stagnation"| X{"loop ends:<br/>exhausted, fail_severity"}
+    M -->|"yes: max"| X
+    M -->|no| T["take the edge:<br/>goto or call"]
+    X -->|"pass, nothing open at fail_severity"| ON
+    X -->|"fail, or open at fail_severity"| F["flow fails"]
+```
+
 `on_fail` is taken when the step fails.
 `on_findings` is taken when the step's review delivers findings, and goes back only for blocking findings: actionable findings (`actionable` is not `false`) with severity at or above `min_severity` (`high > medium > low`, default `low`).
 Findings with `actionable: false` do not trigger retries or count toward stagnation, while remaining in `loop_ended` (`open_findings`) and residual board notes.
 It ends when the edge was taken `max` times or, with `stop_on_stagnation: true`, when an attempt has at least as many blocking findings as the one before.
+Stagnation is checked before `max`, so `loop_ended` names `stagnation` when both apply.
 A failed attempt that a [wave resume](runs.md#wave-resume) runs again is not the one before: the rerun compares with the attempt ahead of it.
 An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (`exhausted: pass`).
 With `fail_severity` (`high`, `medium` or `low`, default unset), a loop that ends on `stagnation` or `max` with `exhausted: pass` still fails the flow as exhausted when at least one actionable finding at or above `fail_severity` remains open.
@@ -846,6 +929,24 @@ flows:
       on_fail: { call: repair-base, then: base-clean, max: 2, park: true }
 ```
 
+With `park: true`, the run waits on the failed step in two cases, the called module or flow fails or the edge was already taken `max` times, and other failures of the edge fail the flow:
+
+```mermaid
+stateDiagram-v2
+    [*] --> step: the step runs
+    step --> goes_on: ok
+    step --> repair: fails
+    repair --> step: ok, no then
+    repair --> goes_on: ok, continues at then
+    repair --> parked: fails
+    step --> parked: fails, edge already taken max times
+    step --> failed: fails, edge when does not hold
+    repair --> failed: ok, then module fails
+    parked --> step: dop resume
+```
+
+An edge whose `when` does not hold is not taken, so the step's failure fails the flow.
+A module that `then` names and that fails after an ok call fails the flow too.
 A parked run journals `node_waiting` on the failing step, with `parks_step: true` and the step's and the repair's failure as `reason`.
 It ends interrupted: no `run_completed`, no `failure` or `exhausted` transition, and its lane stays.
 
