@@ -185,6 +185,7 @@ Module keys:
   `run` starts the command with stdin closed so it decides its own default.
   `skip` skips the node without running its command and journals a `node_skipped` warning naming the node and reason; the node counts as completed, so a resumed run does not run it again, and the warning stays in `dop report` and `dop status` across later starts.
   `fail` refuses `dop run --detach` and `dop resume --detach` before starting, naming the blocking interactive steps, and fails the node when a run reaches it without a terminal.
+  For a workflow file with `extends`, `dop resume --detach` checks the journaled workflow of the wave run it continues and of every run outside a wave that it continues or that waits for that wave run.
   `dop run --detach` and `dop resume --detach` also warn before starting when a workflow has reachable `interactive: true` steps with `run` or `skip`, naming each step and its mode.
   Setting `on_detached` other than `run` on a module without `interactive: true` fails validation.
 - `park_on_exit: <code 1..255>` (`exec` only): when the command exits with this code, the node journals `node_waiting` with its stderr or stdout as `reason` and parks the run interrupted instead of failing it.

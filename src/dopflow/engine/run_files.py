@@ -149,26 +149,34 @@ def overtaken_unit_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[Event
     return found
 
 
+def _runs_with_settings(
+    runs_dir: Path, workflow_path: Path, *, wave: bool, waiting: bool
+) -> Iterator[EventJournal]:
+    """The runs `dop resume` reads settings from, newest first: the wave runs (`wave`) or the runs
+    outside a wave of `workflow_path` (`unfinished_extends_runs`) that it may continue
+    (`run_hold`). With `waiting`, a run that waits for a wave run counts too: the resume continues
+    it when the wave run ends without overtaking it."""
+    for journal, state in unfinished_extends_runs(runs_dir, workflow_path):
+        if (state.wave_units is not None) != wave:
+            continue
+        hold = run_hold(runs_dir, journal, resume=True)
+        if hold is None or (waiting and not hold.overtaken):
+            yield journal
+
+
 def unfinished_merged_workflow(
     runs_dir: Path, workflow_path: Path, *, wave: bool, waiting: bool = False
 ) -> tuple[str, WorkflowSpec] | None:
     """The id and merged workflow that `dop resume` reads the settings of its wave run from
-    (`wave`), or those of its runs outside a wave: of the latest such run of `workflow_path`
-    (`unfinished_extends_runs`) that the resume may continue (`run_hold`) and whose copy loads. A
-    run whose copy does not load is left to the engine to report. None when there is no such run.
-    With `waiting`, as for the check before a detached resume, a run that waits for a wave run
-    counts too: that resume continues it when the wave run ends without overtaking it.
+    (`wave`), or those of its runs outside a wave: of the latest such run (`_runs_with_settings`,
+    which `waiting` widens) whose copy loads. A run whose copy does not load is left to the engine
+    to report. None when there is no such run.
 
     Raises:
         RuntimeError: no copy of such a run loads (`journaled_spec`).
     """
     damaged: RuntimeError | None = None
-    for journal, state in unfinished_extends_runs(runs_dir, workflow_path):
-        if (state.wave_units is not None) != wave:
-            continue
-        hold = run_hold(runs_dir, journal, resume=True)
-        if hold is not None and (hold.overtaken or not waiting):
-            continue
+    for journal in _runs_with_settings(runs_dir, workflow_path, wave=wave, waiting=waiting):
         try:
             spec = journaled_spec(journal.run_dir, journal.read_events())
         except RuntimeError as exc:
@@ -179,6 +187,19 @@ def unfinished_merged_workflow(
     if damaged is not None:
         raise damaged
     return None
+
+
+def resumable_workflows(runs_dir: Path, workflow_path: Path) -> list[WorkflowSpec]:
+    """The merged workflow of every run outside a wave that `dop resume` of `workflow_path` may
+    come to continue, those that wait for a wave run included (`_runs_with_settings`): each such
+    run goes on with its own. A copy that does not load is left to the engine to report."""
+    found: list[WorkflowSpec] = []
+    for journal in _runs_with_settings(runs_dir, workflow_path, wave=False, waiting=True):
+        with contextlib.suppress(RuntimeError):
+            spec = journaled_spec(journal.run_dir, journal.read_events())
+            if spec is not None:
+                found.append(spec)
+    return found
 
 
 def runs_left_to_resume(runs_dir: Path, workflow_path: Path, *, name: str, is_wave: bool) -> list[str]:

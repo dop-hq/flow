@@ -1792,19 +1792,8 @@ def test_the_refusal_of_an_overtaken_run_that_already_ended_asks_for_no_dop_clos
     assert _unwrapped("dop close") not in _unwrapped(result.output), result.output
 
 
-@pytest.mark.order_free
-@pytest.mark.usefixtures("pool_order")
-@pytest.mark.parametrize("on_detached", ["fail", "skip"])
-def test_a_detached_resume_checks_the_workflow_of_a_run_that_waits_for_its_wave(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_detached: str
-) -> None:
-    doc = _single_doc(tmp_path)
-    doc["modules"]["ask"] = {"type": "exec", "cmd": "true", "interactive": True, "on_detached": on_detached}
-    doc["flows"]["build"].append({"use": "ask"})
-    _base, args, _single = _single_run_then_pool(tmp_path, single_doc=doc)
-    _ready(tmp_path)
-    (tmp_path / "before").touch()
-    runner.invoke(app, ["run", *args])
+def _resume_detached(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> tuple[Any, list[list[str]]]:
+    """`dop resume --detach` with no scheduler behind it: its result and the schedulers it started."""
     real_popen = subprocess.Popen
     started: list[list[str]] = []
 
@@ -1819,8 +1808,31 @@ def test_a_detached_resume_checks_the_workflow_of_a_run_that_waits_for_its_wave(
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(cli, "_await_registration", lambda *a, **kw: None)
+    return runner.invoke(app, ["resume", *args, "--detach"]), started
 
-    result = runner.invoke(app, ["resume", *args, "--detach"])
+
+def _asking_doc(tmp_path: Path) -> dict[str, Any]:
+    """`_single_doc` ending in a step that cannot run detached."""
+    doc = _single_doc(tmp_path)
+    doc["modules"]["ask"] = {"type": "exec", "cmd": "true", "interactive": True, "on_detached": "fail"}
+    doc["flows"]["build"].append({"use": "ask"})
+    return doc
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("on_detached", ["fail", "skip"])
+def test_a_detached_resume_checks_the_workflow_of_a_run_that_waits_for_its_wave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_detached: str
+) -> None:
+    doc = _single_doc(tmp_path)
+    doc["modules"]["ask"] = {"type": "exec", "cmd": "true", "interactive": True, "on_detached": on_detached}
+    doc["flows"]["build"].append({"use": "ask"})
+    _base, args, _single = _single_run_then_pool(tmp_path, single_doc=doc)
+    _ready(tmp_path)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    result, started = _resume_detached(monkeypatch, args)
 
     output = _unwrapped(result.output)
     assert _unwrapped("build/ask") in output, result.output
@@ -1861,3 +1873,164 @@ def test_dop_run_and_dop_plan_hold_no_run_back_for_a_wave_run(tmp_path: Path) ->
     assert result.exit_code == 0, result.output
     assert EventJournal(tmp_path / "runs" / single).reconstruct().status == "completed", result.output
     assert ("wave", "interrupted") in _statuses(tmp_path), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize(
+    "parked",
+    [
+        # in start order; a wave then holds T-1
+        [("T-2", True), ("T-1", False)],
+        [("T-1", True), ("T-2", False)],
+        [("T-1", False), ("T-2", True)],
+        [("T-2", False), ("T-1", True)],
+        # both may be continued now, the older one cannot run detached
+        [("T-2", True), ("T-3", False), ("T-1", False)],
+    ],
+    ids=[
+        "older continued",
+        "older waiting",
+        "newer continued",
+        "newer waiting",
+        "one of two continued",
+    ],
+)
+def test_a_detached_resume_checks_every_run_it_continues_or_that_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parked: list[tuple[str, bool]]
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2", "T-3")
+    for task, asks in parked:
+        _write(base, _asking_doc(tmp_path) if asks else _single_doc(tmp_path))
+        runner.invoke(app, ["run", *args, "--only", task])
+    pool = _pool_doc(tmp_path)
+    pool["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    _write(base, pool)
+    _ready(tmp_path)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+
+    result, started = _resume_detached(monkeypatch, args)
+
+    assert (result.exit_code, started) == (1, []), result.output
+    assert _unwrapped("on_detached: fail: build/ask") in _unwrapped(result.output), result.output
+
+
+def test_a_detached_resume_is_not_refused_for_an_overtaken_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    _write(base, _asking_doc(tmp_path))
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    _write(base, _single_doc(tmp_path))
+    _edit(base, "rename")
+    (tmp_path / "inside").touch()
+    _ready(tmp_path)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    assert ("T-1", "completed") in _statuses(tmp_path)
+
+    result, started = _resume_detached(monkeypatch, args)
+
+    assert (result.exit_code, len(started)) == (0, 1), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_detached_resume_of_a_wave_checks_nothing_for_an_overtaken_run_beside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (old,) = _run_of(tmp_path, "T-1")
+    _edit(base, "rename")  # so that dop run starts a new run instead of continuing this one
+    (tmp_path / "inside").touch()
+    _ready(tmp_path)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    assert overtaking_run(tmp_path / "runs", EventJournal(tmp_path / "runs" / old)) is not None
+    _write(base, _pool_doc(tmp_path))
+    _ready(tmp_path)
+    runner.invoke(app, ["run", *args])  # parks before its pool
+    (wave,) = _run_of(tmp_path, "wave")
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+    base.unlink()  # only the wave run's copy can serve
+
+    result, started = _resume_detached(monkeypatch, args)
+
+    assert (result.exit_code, len(started)) == (0, 1), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_run_waits_for_no_wave_run_of_another_workflow_file(tmp_path: Path) -> None:
+    _base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (single,) = _run_of(tmp_path, "T-1")
+    _write(tmp_path / "root" / "other.yaml", _pool_doc(tmp_path, "other"))
+    other = _write(tmp_path / "repo" / "other.yaml", {"extends": "../root/other.yaml"})
+    _ready(tmp_path)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", str(other), *args[1:]])
+    (wave,) = _run_of(tmp_path, "wave")
+    assert _unit_runs_of(tmp_path, "T-1", wave)
+
+    assert run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / single), resume=True) is None
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("ended", ["failed", "parked", "closed"])
+def test_a_run_waits_for_no_ended_unit_run_of_another_task(tmp_path: Path, ended: str) -> None:
+    base, args, single = _single_run_then_pool(tmp_path, after=True)
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    if ended == "failed":
+        doc["modules"]["inside"] = {"type": "exec", "cmd": "false"}
+    elif ended == "parked":
+        park = shlex.quote(json.dumps({"task.park": {"reason": "r", "kind": "question"}}))
+        doc["modules"]["inside"] = {"type": "exec", "cmd": f"printf %s {park}", "outputs": ["task.park"]}
+    _write(base, doc)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml", {"id": "T-1", "status": "blocked"}, {"id": "T-2"})
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    (unit_run,) = _unit_runs_of(tmp_path, "T-2", wave)
+    if ended == "closed":
+        closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+        assert closed.exit_code == 0, closed.output
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().status == ended
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+
+    assert run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / single), resume=True) is None
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_run_waits_for_no_kept_lane_that_carries_only_other_tasks(tmp_path: Path) -> None:
+    base, args, single = _single_run_then_pool(tmp_path)
+    _group_pool(tmp_path, "parent", "T-2", "T-3")
+    _write_tasks(
+        tmp_path / "repo" / "tasks.yaml",
+        {"id": "T-1", "status": "blocked"},
+        {"id": "T-2", "parent_id": "P"},
+        {"id": "T-3", "parent_id": "P"},
+    )
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    doc["modules"]["inside"] = {"type": "exec", "cmd": "test {{task.id}} != T-3"}
+    _write(base, doc)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-2 passes, T-3 fails, the unit does not land
+    _write_tasks(
+        tmp_path / "repo" / "tasks.yaml",
+        {"id": "T-1", "status": "blocked"},
+        {"id": "T-2", "parent_id": "P", "status": "blocked"},
+        {"id": "T-3", "parent_id": "P"},
+    )
+    doc["modules"]["inside"] = _park_until(tmp_path / "again")
+    _write(base, doc)
+    runner.invoke(app, ["run", *args])  # parks in T-3
+    wave = _run_of(tmp_path, "wave")[-1]
+    (unit_run,) = _unit_runs_of(tmp_path, "P", wave)
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().status == "interrupted"
+    assert kept_lane_tasks(tmp_path / "runs")["P"] == ["T-2"]
+
+    assert run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / single), resume=True) is None

@@ -69,6 +69,7 @@ from dopflow.engine import (
     build_plan,
     journaled_spec,
     overtaken_unit_runs,
+    resumable_workflows,
     runs_left_to_resume,
     unfinished_extends_runs,
     unfinished_merged_workflow,
@@ -2403,6 +2404,9 @@ def _start_detached(
         if refusal is not None:
             err_console.print(f"[red]run refused:[/red] {escape(refusal)}", highlight=False, soft_wrap=True)
             raise typer.Exit(code=1)
+        interactive_steps += [step for step in wf.interactive_steps() if step not in interactive_steps]
+    # the setup reads one run's settings per kind, yet each run outside a wave goes on with its own workflow
+    for wf in resumable_workflows(runs_dir, workflow) if command == "resume" else ():
         interactive_steps += [step for step in wf.interactive_steps() if step not in interactive_steps]
     if interactive_steps:
         blocking = [node_id for node_id, _, mode in interactive_steps if mode == "fail"]
