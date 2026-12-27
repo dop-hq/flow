@@ -20,7 +20,7 @@ from test_wave_resume import _interrupt
 from typer.testing import CliRunner
 
 from dopflow.cli import _wave_workflow, app
-from dopflow.engine import ExecResult, StepEngine, build_plan
+from dopflow.engine import ExecResult, StepEngine, WaveRefused, build_plan
 from dopflow.journal import EventJournal, NodeStartedEvent, RunStartedEvent, WorkflowChangedEvent
 from dopflow.json_schema import json_schema
 from dopflow.run_read import read_journaled_workflow, read_workflow
@@ -600,6 +600,63 @@ def test_a_resumed_wave_and_its_units_use_the_merged_workflow_the_wave_started_w
     assert any(c.startswith("commit T-2") for c in execs.cmds())
     assert any(c.startswith("finish") for c in execs.cmds())
     assert not [c for c in execs.cmds() if c.startswith("changed")]
+
+
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("refusal", ["wave reads", "land branch"])
+def test_a_continued_wave_reports_the_refusal_of_the_workflow_it_started_with(tmp_path: Path, refusal: str) -> None:
+    doc = wave_tests._data(scheduler={"land": "land", "land_branch": "wave/{{wave.id}}"})
+    # `prepare` runs after the pool, so no unit reads its output
+    doc["modules"]["commit"]["cmd"] = "commit {{task.id}}"
+    doc["modules"]["impl"]["prompt"] = "prompts/impl.md"
+    prepare, pool, finish = doc["flows"]["build"]
+    doc["flows"]["build"] = [pool, prepare, finish]
+    base = _write(tmp_path / "root" / "base.yaml", doc)
+    prompt = _write(tmp_path / "root" / "prompts" / "impl.md", "Implement {{task.id}}")
+    child = _write(tmp_path / "repo" / "dopflow.yaml", {"extends": "../root/base.yaml"})
+    tasks = wave_tests._tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"})
+
+    class Workspaces(wave_tests.FakeWorkspaceProvider):
+        refused = False
+
+        def check_branch_target(self, branch: str) -> None:
+            if self.refused:
+                raise RuntimeError("integration branch is checked out in the base checkout")
+
+    workspace = Workspaces(tmp_path / "lanes", shared=False)
+
+    def engine_of(harness: Any, execs: Any) -> StepEngine:
+        engine = wave_tests._engine(load_workflow(child), tmp_path, tasks, harness, execs, workspace=workspace)
+        engine.workflow_path = child
+        return engine
+
+    class Hanging(wave_tests.FakeHarness):
+        async def _run_session(self, req: Any, on_event: Any) -> Any:
+            if req.env["DOP_TASK_ID"] == "T-2":
+                if on_event is not None:
+                    on_event({"type": "session", "session_id": "s-T-2"})
+                await asyncio.sleep(3600)
+            return await super()._run_session(req, on_event)
+
+    run_id = _interrupt(engine_of(Hanging(), wave_tests.Execs()), hung="T-2", ended=("T-1",))
+    changed = yaml.safe_load(base.read_text(encoding="utf-8"))
+    changed["modules"]["finish"]["cmd"] = "changed-finish"
+    if refusal == "wave reads":
+        # the changed files run `prepare` before the pool, so only the journaled workflow refuses
+        # the prompt on disk that reads its output
+        changed["flows"]["build"] = [prepare, pool, finish]
+        _write(prompt, "Implement {{task.id}} {{prep.note}}")
+        message = "prep.note"
+    else:
+        workspace.refused = True
+        message = "checked out in the base checkout"
+    _write(base, changed)
+
+    execs = wave_tests.Execs()
+    with pytest.raises(WaveRefused, match=message):
+        asyncio.run(engine_of(wave_tests.FakeHarness(), execs).run_wave(resume=True))
+    assert execs.cmds() == []
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "interrupted"
 
 
 def test_dop_wave_commands_read_the_workflow_the_running_wave_started_with(tmp_path: Path) -> None:

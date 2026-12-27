@@ -533,14 +533,16 @@ class WaveMixin(EngineHost):
         """`run_wave` without the board commit at its end; `own` holds a lock until the wave ends."""
         state_file = _WaveStateFile(self, "")
         state_file.refuse_if_taken()  # first: a wave another process runs is no interrupted one
+        pending: EventJournal | None = None
         with contextlib.suppress(WaveRefused):  # raised again below, after the workflow's own refusals
             pending = self.wave_to_continue(resume=resume)
-            if pending is not None and (engine := self._continuing(pending)) is not self:
-                try:
-                    return await engine._run_wave(only_task=only_task, resume=resume, own=own)
-                finally:
-                    if engine.tasks is not self.tasks:
-                        engine._commit_board(f"dopflow wave run {pending.run_id}", scope="wave")
+        if pending is not None and (engine := self._continuing(pending)) is not self:
+            # the journaled workflow alone decides: its refusals are not this workflow's to overrule
+            try:
+                return await engine._run_wave(only_task=only_task, resume=resume, own=own)
+            finally:
+                if engine.tasks is not self.tasks:
+                    engine._commit_board(f"dopflow wave run {pending.run_id}", scope="wave")
         self.refuse_wave()
         self.reconcile_board()
         waiting = self.wave_to_continue(resume=resume)
