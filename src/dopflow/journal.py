@@ -3128,21 +3128,61 @@ def unit_finish(
     *,
     landed: Collection[str] = (),
     since: str | None = None,
+    unit_id: str = "",
+    kept: Collection[str] = (),
 ) -> UnitFinish:
     """What runs after the run of `journal` (and after `since`) completed of the unit of `tasks`,
-    of which `landed` reached the wave lane already (`finished_by_later_runs`)."""
+    of which `landed` reached the wave lane already (`finished_by_later_runs`).
+
+    `kept` are the tasks on the kept lane of the unit `unit_id`, the unit's to land as well. For
+    one not among `tasks`, the runs after the unit run whose pass put it on the lane count."""
     by = finished_by_later_runs(runs_dir, journal, tasks, since=since)
-    return UnitFinish(by, [t for t in tasks if t not in by and t not in landed])
+    mates = [t for t in kept if t not in tasks]
+    for mate in mates:
+        passed = _passing_unit_run(runs_dir, unit_id, mate)
+        if passed is not None:
+            by.update(finished_by_later_runs(runs_dir, passed, [mate]))
+    return UnitFinish(by, [t for t in [*tasks, *mates] if t not in by and t not in landed])
 
 
-def unit_run_finish(runs_dir: Path, journal: EventJournal, wave_events: list[JournalEvent]) -> UnitFinish:
+def _passing_unit_run(runs_dir: Path, unit_id: str, task_id: str) -> EventJournal | None:
+    """The newest unit run of the unit `unit_id` whose pass of `task_id` its kept lane carries
+    (`kept_lane_tasks`): a closed one keeps none."""
+    for journal in reversed(list_run_journals(runs_dir)):
+        state = journal.reconstruct()
+        unit_run = state.wave_run is not None and state.only_task == unit_id
+        if unit_run and state.status != "closed" and task_id in state.passed_tasks:
+            return journal
+    return None
+
+
+def unit_run_finish(
+    runs_dir: Path,
+    journal: EventJournal,
+    wave_events: list[JournalEvent],
+    *,
+    kept: Callable[[], dict[str, list[str]]] | None = None,
+) -> UnitFinish:
     """`unit_finish` for the interrupted or closed unit run of `journal` of the wave of
     `wave_events`, an interrupted one staying open until `dop close`: of the tasks of its unit,
-    without those its `split` left out, since it started."""
+    without those its `split` left out, since it started. While its wave can still continue it
+    (the wave run `awaits_resume` and has not ended the unit run), it also has to land the tasks
+    its unit's kept lane carries, which `kept` (`kept_lane_tasks`, read here by default) lists."""
     state = journal.reconstruct()
     out = {entry.task for entry in state.left_out}
     tasks = [t for t in _unit_run_tasks(wave_events, journal, state) if t not in out]
-    return unit_finish(runs_dir, journal, tasks, landed=landed_passes(journal))
+    mates: list[str] = []
+    if (
+        state.status == "interrupted"  # a closed one lands nothing more
+        and state.wave_run is not None
+        and not any(isinstance(ev, UnitRunEndedEvent) and ev.run_id == journal.run_id for ev in wave_events)
+        and awaits_resume(EventJournal(runs_dir / state.wave_run).reconstruct())
+    ):
+        lanes = kept() if kept is not None else kept_lane_tasks(runs_dir)
+        mates = [t for t in lanes.get(state.only_task or "", []) if t not in out]
+    return unit_finish(
+        runs_dir, journal, tasks, landed=landed_passes(journal), unit_id=state.only_task or "", kept=mates
+    )
 
 
 def _unit_run_tasks(wave_events: list[JournalEvent], journal: EventJournal, unit: RunState) -> list[str]:
@@ -3222,7 +3262,7 @@ def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold 
         if (
             unit.status == "interrupted"
             and task not in landed_passes(other)
-            and unit_run_finish(runs_dir, other, wave_events).overtaken
+            and unit_run_finish(runs_dir, other, wave_events, kept=kept).overtaken
         ):
             continue
         return RunHold(unit.wave_run, overtaken=False)

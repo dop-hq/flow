@@ -553,6 +553,9 @@ For an interrupted or closed unit run, the runs since it started count; for a un
 - A pool with `intake: live` does not take the unit back by itself, though the board may admit its tasks; `dop wave refresh` does.
 
 A unit of several tasks is left out only when each task was completed by a later run or had already landed on the wave lane, without those its `split` left out.
+With `units.by: parent`, `label` or `chain`, the tasks on the unit's kept lane, passed in an earlier unit run and not landed, count among them for a unit without a unit run and for an interrupted unit run its wave can still continue: the unit runs and lands them.
+For such a kept-lane task, the runs since the newest unit run that passed it count, also those before the current unit run or wave run.
+A closed unit run lands nothing more, and neither does one whose wave run is over or has ended its unit, so kept-lane tasks do not count for them.
 Else it runs as before, and the resume warns which runs completed which of its tasks.
 
 A wave that you resume and that lands applies `landed` to the tasks of its landed units then, also to those a failed wave gave `failure`.

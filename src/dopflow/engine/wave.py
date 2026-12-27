@@ -1122,12 +1122,20 @@ class WaveMixin(EngineHost):
 
         def finish_of(unit_id: str, unit_run: str | None) -> UnitFinish:
             """What later runs completed of the unit: of its unit run `unit_run`, else of a unit
-            that started none, since the wave run started."""
+            that started none, since the wave run started. Both count the tasks on the unit's kept
+            lane as the unit's to land."""
             if unit_run is not None:
                 unit_journal = EventJournal(self.runs_dir / unit_run)
                 return unit_run_finish(self.runs_dir, unit_journal, run.journal.read_events())
-            ids = unit_tasks.get(unit_id, [unit_id])
-            return unit_finish(self.runs_dir, run.journal, ids, landed=wave.landed_tasks, since=added_at.get(unit_id))
+            return unit_finish(
+                self.runs_dir,
+                run.journal,
+                unit_tasks.get(unit_id, [unit_id]),
+                landed=wave.landed_tasks,
+                since=added_at.get(unit_id),
+                unit_id=unit_id,
+                kept=kept.get(unit_id, []),
+            )
 
         def leave_out(unit_id: str, unit_run: str | None, finish: UnitFinish) -> None:
             """End a unit of a continued wave without running it, as later runs completed it; an
