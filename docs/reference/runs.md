@@ -198,6 +198,13 @@ A node that replaced its start HEAD, such as a rebase, records no `commit_size`,
 An `exec` module with `park_on_exit` that exits with that code journals `node_waiting` with the command's stderr or stdout as `reason` and ends the run interrupted with no `run_completed` and no task transition, posting the reason as a board comment when the task provider declares `can_comment`.
 An `exec` module with `retry_on_exit` runs its command again within the same attempt while it exits with a listed code, and parks the run the same way once the reruns are spent ([workflow.md](workflow.md)).
 An `on_fail` edge with `park: true` parks the same way, with `parks_step: true` on the `node_waiting` of the failed step ([workflow.md](workflow.md#parking-on-a-failed-step)).
+A node whose `lock:` is not free at once, and a unit run that has to wait for its turn to land on its target branch, journal `lock_waiting` before the wait: `node_id` (for a landing, the land flow), `task_id`, `kind` (`lock` or `land`), `lock` (the lock's name, for `land` the target branch) and `holders`, each with `run_id`, `task_id` and `node_id`.
+A lock with a count above 1 names every holder.
+`lock_waiting` is journaled again when the holders change while the wait goes on, also when a landing run moves to another node, so the last one names the current holders.
+A holder that has its turn to land and runs no node yet has no `node_id`.
+`lock_acquired` (`node_id`, `task_id`, `kind`, `lock`) ends the wait, and a lock that is free at once journals neither.
+The wait comes before `node_started`, so it is no part of the node's duration.
+
 An `interactive: true` module with `on_detached: skip` that runs without an attached terminal journals `node_skipped` (`node_id`, `flow`, `step_id`, `module`, `task_id`, `reason`) instead of `node_started`, and the run goes on as if the node had completed ([workflow.md](workflow.md#modules)).
 `dop resume` or the next `dop run` continues the run at that node without repeating finished nodes.
 
@@ -280,6 +287,10 @@ It redraws every two seconds on a terminal and prints once otherwise.
 On a terminal, a footer lists the active toggles and scroll controls: arrows, PgUp/PgDn, Home/End or `j`/`k` scroll a tall frame, `d` toggles completed wave units, `u` toggles unfinished runs outside the scheduler, `t` toggles the last decoded session line per lane, `e` toggles recent events, `s` requests a soft stop as [`dop stop`](#dop-stop) does and pressed again undoes it, and `q` or Ctrl-C leaves the view and prints the last frame once.
 A window whose reset time is unknown or has passed shows none.
 While a [silent step](#silent-steps) stays silent, `dop status` shows its report as a warning, in the scheduler view and for the latest run; the warning goes when the log is written again, the step ends, or no process owns the run.
+A run that waits for a lock shows it in its lane row, such as `waiting for lock 'base' held by run 20261227-1614-5c97 (TASK-2, land/gated-merge)` or `waiting to land on 'dop/wave' held by …`, every holder of a counted lock included.
+In place of the step time, the row shows how long the wait has lasted, and it shows no session activity or log line until the wait ends.
+Without a running scheduler, the latest run shows the same text on a `Waiting:` line.
+A wait shows only while a process owns the run and ends with the run or its resume.
 It also shows a node that waits for an account's reset ([scheduler.md](scheduler.md)), and every run parked on quota or through an `exec` module's `park_on_exit` with its reason.
 The header counts done units with the failed and the parked ones apart.
 `dop status` also shows the running wave, or else the wave of the latest run (that run, or the wave run that started it): the wave run, whether it runs, and a chain of the wave's pools and its own steps in journal order, such as `build-lanes ✓ 11/13 → verify-after-lanes● 12m`.
@@ -304,7 +315,7 @@ Its keys:
 - `live`: `true` while a scheduler runs, `false` otherwise;
 - `started_at`, `updated_at`, `stopped_at`: UTC times, `null` when unknown;
 - `stop_reason`: why it stopped, `null` while it runs;
-- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started) and `error`;
+- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began;
 - `waiting`: the tasks that wait to start, each with `id`, `title` and `reason`;
 - `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, utilization and reset time of each window, `blocked`, `reason`, …); `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown.
 

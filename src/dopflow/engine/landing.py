@@ -3,14 +3,15 @@ residual findings note, the run summary note, and the lane's release."""
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
 from dopflow.engine.context import _nested, render_template
 from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
+from dopflow.engine.locks import Hold, TrackedLock
 from dopflow.engine.run_files import _lane_readable
 from dopflow.engine.run_state import BoardReplay, LiveRun
 from dopflow.journal import (
@@ -181,14 +182,21 @@ class LandingMixin(EngineHost):
             return True
         return bool(contains(ws.model_copy(update={"path": checkout}), base.commit))
 
-    def _land_lock(self, ws: Workspace) -> asyncio.Lock:
+    def _land_turn(self, run: LiveRun, *, flow_name: str) -> AbstractAsyncContextManager[Hold]:
+        """The turn of the unit run `run` to run the land flow `flow_name` on its target branch;
+        a wait for it is journaled."""
+        return self._holding(
+            self._land_lock(run.ws), run, kind="land", name=run.ws.base_name or self.base_ref, node_id=flow_name
+        )
+
+    def _land_lock(self, ws: Workspace) -> TrackedLock:
         """Per-target-branch lock serializing concurrent unit `scheduler.land` runs onto the same
         wave/base branch."""
         base_dir = ws.base_dir.resolve() if ws.base_dir is not None else None
         key = (base_dir, ws.base_name or self.base_ref)
         lock = self._land_locks.get(key)
         if lock is None:
-            lock = asyncio.Lock()
+            lock = TrackedLock()
             self._land_locks[key] = lock
         return lock
 

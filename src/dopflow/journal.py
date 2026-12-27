@@ -570,6 +570,42 @@ class NodeWaitingEvent(_BaseEvent):
     exit_code: int | None = None  # exit code of an exec attempt
 
 
+LockKind = Literal["lock", "land"]
+"""`lock`: a named `lock:`; `land`: the turn of a unit run to land on its target branch."""
+
+
+class LockHolder(BaseModel):
+    """A run that holds a lock, with its task and the node it is at; `node_id` is None for a unit run
+    that took its turn to land and runs no node yet."""
+
+    run_id: str
+    task_id: str | None = None
+    node_id: str | None = None
+
+
+class LockWaitingEvent(_BaseEvent):
+    """A node, or a landing (`node_id` is then the land flow), waits for the lock `lock`, held by
+    `holders`; journaled again when the holders change. The wait comes before `node_started`."""
+
+    event: Literal["lock_waiting"] = "lock_waiting"
+    node_id: str
+    task_id: str | None = None
+    kind: LockKind
+    lock: str
+    """The lock's name, or for `land` the target branch."""
+    holders: list[LockHolder]
+
+
+class LockAcquiredEvent(_BaseEvent):
+    """The wait of the last `lock_waiting` ended: the node or landing holds the lock."""
+
+    event: Literal["lock_acquired"] = "lock_acquired"
+    node_id: str
+    task_id: str | None = None
+    kind: LockKind
+    lock: str
+
+
 class NodeCompletedEvent(_BaseEvent):
     event: Literal["node_completed"] = "node_completed"
     node_id: str
@@ -1125,6 +1161,8 @@ JournalEvent = Annotated[
     | SessionBoundEvent
     | ToolDeniedEvent
     | NodeWaitingEvent
+    | LockWaitingEvent
+    | LockAcquiredEvent
     | NodeCompletedEvent
     | NodeSkippedEvent
     | RouteFallbackEvent
@@ -1340,6 +1378,10 @@ def format_event(
                 what += f" ({ev.wait_seconds}s)"
             if ev.resets_at is not None:
                 what += f" · resets {epoch_iso(ev.resets_at)}"
+        case LockWaitingEvent():
+            what = f"{ev.node_id} {lock_wait_text(ev.kind, ev.lock, ev.holders)}"
+        case LockAcquiredEvent():
+            what = f"{ev.node_id} " + (f"lands on '{ev.lock}'" if ev.kind == "land" else f"holds lock '{ev.lock}'")
         case NodeCompletedEvent():
             what = f"{ev.node_id} · {_usage(ev.tokens, ev.cost_usd, ev.duration_ms, ev.denials, ev.cost_usd_estimated)}"
             if ev.exit_code is not None:
@@ -1581,6 +1623,31 @@ def waiting_reason(state: RunState) -> str | None:
     return None
 
 
+def lock_wait_text(kind: LockKind, lock: str, holders: Sequence[LockHolder]) -> str:
+    """What a wait for a lock shows: the lock and each run that holds it."""
+    named = []
+    for holder in holders:
+        task = holder.task_id if holder.task_id != holder.run_id else None
+        detail = ", ".join(part for part in (task, holder.node_id) if part)
+        named.append(f"run {holder.run_id} ({detail})" if detail else f"run {holder.run_id}")
+    what = f"waiting to land on '{lock}'" if kind == "land" else f"waiting for lock '{lock}'"
+    return f"{what} held by {'; '.join(named)}"
+
+
+class LockWait(BaseModel):
+    """The lock a run waits for now; `since` is when this wait began, whoever held the lock then."""
+
+    kind: LockKind
+    lock: str
+    node_id: str
+    since: str
+    holders: list[LockHolder]
+
+    @property
+    def text(self) -> str:
+        return lock_wait_text(self.kind, self.lock, self.holders)
+
+
 class PendingThen(BaseModel):
     """A `goto … then:` jump that must happen once the goto target finishes."""
 
@@ -1619,6 +1686,8 @@ class RunState(BaseModel):
     park: TaskPark | None = None
     resumes: int = 0
     nodes: dict[str, NodeRecord] = Field(default_factory=dict)
+    # the lock the run waits for, as its journal ends; a process that died leaves it standing
+    lock_wait: LockWait | None = None
     node_order: list[str] = Field(default_factory=list)
     start_counts: dict[str, int] = Field(default_factory=dict)
     sticky_by_node: dict[str, StickyRoute] = Field(default_factory=dict)
@@ -1786,6 +1855,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.resumes += 1
             finished = False
             state.status = "running"
+            state.lock_wait = None
             state.error = None
             state.closed_reason = None
             # an end an earlier segment reached is not this segment's end
@@ -1905,6 +1975,20 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 _add_record_cost(rec, ev.cost_usd, ev.cost_usd_estimated)
                 rec.duration_ms += ev.duration_ms
 
+        elif isinstance(ev, LockWaitingEvent):
+            prev = state.lock_wait
+            same = prev is not None and (prev.kind, prev.lock, prev.node_id) == (ev.kind, ev.lock, ev.node_id)
+            state.lock_wait = LockWait(
+                kind=ev.kind,
+                lock=ev.lock,
+                node_id=ev.node_id,
+                since=prev.since if prev is not None and same else ev.ts,
+                holders=ev.holders,
+            )
+
+        elif isinstance(ev, LockAcquiredEvent):
+            state.lock_wait = None
+
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             rec = state.nodes.get(node_key(ev.node_id, ev.task_id))
@@ -1972,6 +2056,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, RunCompletedEvent):
             finished = True
+            state.lock_wait = None
             # each `run_completed` carries the run's whole duration, earlier segments included
             state.duration_ms = ev.duration_ms
             state.status = "completed" if ev.ok else "parked" if ev.park is not None else "failed"
@@ -1992,6 +2077,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, RunClosedEvent):
             finished = True
+            state.lock_wait = None
             state.status = "closed"
             state.closed_reason = ev.reason
             state.finished_at = ev.ts

@@ -67,6 +67,7 @@ A unit run:
   the units of a pool are cut from the same wave-lane head, so a land flow that fast-forwards rebases onto `{{base.ref}}` first, as `examples/build.yaml`'s `merge` does, or every unit after the first fails to land;
 - lands on the wave lane through `scheduler.land` even with `--no-land`, which skips only the wave's own landing on its base;
   unit runs targeting the same wave branch serialize their `scheduler.land` flow so at most one unit runs `scheduler.land` against that target branch at a time while other units keep running their pool flow in parallel, and the lock is released on every exit path (success, failure, park or cancellation).
+  A unit run that has to wait for its turn journals the wait, and `dop status` shows the branch and the run that holds it ([runs.md](runs.md#dop-status)).
 
 A unit run that fails, runs out of attempts or parks its task leaves its siblings running.
 Its unit does not land, and its lane stays with its commits.

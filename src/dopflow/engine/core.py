@@ -32,6 +32,7 @@ from dopflow.engine.errors import (
 )
 from dopflow.engine.file_tasks import FileTasksMixin
 from dopflow.engine.landing import LandingMixin
+from dopflow.engine.locks import TrackedLock
 from dopflow.engine.nodes import ExecRunner, NodeMixin, default_exec_runner
 from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
 from dopflow.engine.reconcile import BoardWritesMixin
@@ -258,9 +259,9 @@ class StepEngine(
                 raise ValueError(f"locks['{lock_name}'] must be at least 1, got {count!r}")
         self.lock_counts: dict[str, int] = dict(raw_locks)
         # named semaphores of `lock:`, shared by every lane this engine runs
-        self._locks: dict[str, asyncio.Semaphore] = {}
+        self._locks: dict[str, TrackedLock] = {}
         # per-target-branch locks serialising concurrent unit `scheduler.land` runs in a wave
-        self._land_locks: dict[tuple[Path | None, str], asyncio.Lock] = {}
+        self._land_locks: dict[tuple[Path | None, str], TrackedLock] = {}
         # engine-wide lock serialising live board writes across parallel lanes
         self._board_lock: threading.Lock = threading.Lock()
         # the wave of each wave run and unit run this engine runs, by run id
@@ -790,10 +791,13 @@ class StepEngine(
                 for flow_name in flows:
                     if flow_name == land:
                         run.landing = True
-                        held_land: Any = self._land_lock(run.ws) if unit is not None else contextlib.nullcontext()
-                        async with held_land:
+                        held_land: Any = (
+                            self._land_turn(run, flow_name=flow_name) if unit is not None else contextlib.nullcontext()
+                        )
+                        async with held_land as run.land_hold:
                             tip = self._land_tip(run)  # what the land flow rebases and merges
                             await self._run_flow(run, flow_name=flow_name)
+                        run.land_hold = None
                         # the land flow ran to its end: its merge node merged the lane
                         landed = True
                     else:

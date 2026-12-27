@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 if TYPE_CHECKING:
-    import asyncio
     import threading
     from collections.abc import Callable, Sequence
     from contextlib import AbstractAsyncContextManager
@@ -18,6 +17,7 @@ if TYPE_CHECKING:
     from dopflow.actor import Actor
     from dopflow.engine.agent import HarnessFactory
     from dopflow.engine.core import RunOutcome
+    from dopflow.engine.locks import Hold, TrackedLock
     from dopflow.engine.nodes import ExecRunner, MovedHeads, WorkspaceState
     from dopflow.engine.routing import HarnessSwitchMode, NodeStart, SleepFn
     from dopflow.engine.run_state import BoardReplay, LiveRun, UnitLink, WaveInfo
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         EventJournal,
         ExecutionRecord,
         JournalEvent,
+        LockKind,
         OwedTransition,
         RunBase,
         RunStartedEvent,
@@ -80,8 +81,8 @@ class EngineHost:
         _harnesses: dict[str, RunnerAdapter]
         accept_changes: bool
         lock_counts: dict[str, int]
-        _locks: dict[str, asyncio.Semaphore]
-        _land_locks: dict[tuple[Path | None, str], asyncio.Lock]
+        _locks: dict[str, TrackedLock]
+        _land_locks: dict[tuple[Path | None, str], TrackedLock]
         _board_lock: threading.Lock
         _wave_by_run: dict[str, WaveInfo]
         _unit_by_run: dict[str, tuple[str, list[str]]]
@@ -289,7 +290,10 @@ class EngineHost:
 
         def _land_tip(self, run: LiveRun) -> str | None: ...
 
-        def _land_lock(self, ws: Workspace) -> asyncio.Lock: ...
+        def _land_turn(self, run: LiveRun, *, flow_name: str) -> AbstractAsyncContextManager[Hold]: ...
+        def _holding(
+            self, lock: TrackedLock, run: LiveRun, *, kind: LockKind, name: str, node_id: str
+        ) -> AbstractAsyncContextManager[Hold]: ...
 
         def _notify_round_started(self, journal: EventJournal, units: list[str]) -> None: ...
 

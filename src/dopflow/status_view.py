@@ -24,6 +24,7 @@ from dopflow.journal import (
     EdgeTakenEvent,
     EventJournal,
     LandedDirtyEvent,
+    LockWait,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeRecord,
@@ -359,6 +360,11 @@ def _last_session_line(
             return text[: _TAIL_LINE_CHARS - 1] + "…"
         return text
     return None
+
+
+def live_lock_wait(runs_dir: Path, run_id: str, state: RunState) -> LockWait | None:
+    """The lock the run `run_id` waits for, or None: a wait lasts only while a process owns the run."""
+    return state.lock_wait if state.lock_wait is not None and run_owned(runs_dir, run_id) else None
 
 
 def silent_step_warnings(run_dir: Path, state: RunState) -> list[str]:
@@ -794,6 +800,11 @@ def render_status(
             lane_name = str(info.get("lane") or _lane_of(unit_id))
             run_state = run_states.get(run_id) if isinstance(run_id, str) else None
             current = _current_record(run_state) if run_state is not None else None
+            wait = (
+                live_lock_wait(runs_dir, run_id, run_state)
+                if run_state is not None and isinstance(run_id, str)
+                else None
+            )
 
             lanes_text_block.append("\n")
             lanes_text_block.append(f"{lane_name}", style="bold cyan")
@@ -804,7 +815,9 @@ def render_status(
                 lanes_text_block.append_text(_flow_breadcrumb(run_state))
             else:
                 lanes_text_block.append("starting…", style="dim")
-            if current is not None and current.status == "waiting" and current.waiting_reason:
+            if wait is not None:
+                lanes_text_block.append(f"  {wait.text}", style="yellow")
+            elif current is not None and current.status == "waiting" and current.waiting_reason:
                 lanes_text_block.append(f"  waiting: {waiting_text(current)}", style="yellow")
 
             if current is not None and (runner := _runner_text(current)):
@@ -815,11 +828,14 @@ def render_status(
                 now,
             )
             lanes_text_block.append(f"  run {run_elapsed}", style="dim")
-            node_age = _age_seconds(current.started_at, now) if current is not None else None
-            if node_age is not None:
+            # while the run waits for a lock, no step is running: the wait has its own time
+            node_age = _age_seconds(current.started_at, now) if current is not None and wait is None else None
+            if wait is not None:
+                lanes_text_block.append(f" · waiting {_since(wait.since, now)}", style="dim")
+            elif node_age is not None:
                 lanes_text_block.append(f" · step {_compact_age(node_age)}", style="dim")
 
-            if current is not None and current.node_type == "agent" and current.status == "running":
+            if wait is None and current is not None and current.node_type == "agent" and current.status == "running":
                 log_age = _session_log_age_seconds(runs_dir / run_id, current, now) if isinstance(run_id, str) else None
                 if log_age is not None:
                     lanes_text_block.append(" · ", style="dim")
@@ -850,7 +866,7 @@ def render_status(
                     lanes_text_block.append(" · ", style="dim")
                 lanes_text_block.append(piece, style=style)
 
-            if opts.show_tail and isinstance(run_id, str) and current is not None:
+            if opts.show_tail and isinstance(run_id, str) and current is not None and wait is None:
                 tail_line = _last_session_line(runs_dir / run_id, current, _decoder)
                 if tail_line:
                     lanes_text_block.append(f"\n  › {tail_line}", style="italic dim")

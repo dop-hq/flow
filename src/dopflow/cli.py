@@ -237,7 +237,13 @@ from dopflow.session_view import (
 )
 from dopflow.skill_audit import SkillAuditError, evaluate_metrics, record_check, render, skill_audit
 from dopflow.status_scroll import ScrollView, read_key
-from dopflow.status_view import StatusOptions, live_footer, silent_step_warnings, soft_stop_state
+from dopflow.status_view import (
+    StatusOptions,
+    live_footer,
+    live_lock_wait,
+    silent_step_warnings,
+    soft_stop_state,
+)
 from dopflow.stops import request_stop, stop_requested
 from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
 from dopflow.terminal import attached_terminal
@@ -3524,6 +3530,8 @@ def status(
             highlight=False,
             soft_wrap=True,
         )
+    if lock_wait := live_lock_wait(runs_dir, journal.run_id, state):
+        console.print(f"[yellow]Waiting:[/yellow] {escape(lock_wait.text)}", highlight=False, soft_wrap=True)
     if state.error:
         console.print(f"[red]Error:[/red] {escape(state.error)}", highlight=False, soft_wrap=True)
     if state.closed_reason:

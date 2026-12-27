@@ -49,7 +49,8 @@ async def cancel_when(job: Coroutine[Any, Any, Any], reached: Callable[[], objec
 
 
 def queued(lock: asyncio.Lock | asyncio.Semaphore) -> int:
-    """How many tasks wait to acquire `lock`. No journal event tells that a node waits for a lock."""
+    """How many tasks wait to acquire `lock`. A test reads this where it needs the waiter
+    queued, not only journaled."""
     return len(getattr(lock, "_waiters", None) or ())
 
 

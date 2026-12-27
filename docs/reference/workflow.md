@@ -177,6 +177,7 @@ Module keys:
 - `lock: <name>`: the node holds a named lock while it runs, bounding how many nodes with that lock run at once across all lanes of one scheduler process.
   The count comes from `locks:` in `policy.yaml` ([policy.md](policy.md#locks)) and defaults to 1.
   A step's `lock` wins over its module's, and `dop plan` shows each node's lock and its count.
+  A node that has to wait journals the wait, and `dop status` shows the lock and who holds it ([runs.md](runs.md#dop-status)).
 - `interactive: true` (`exec` only): when `dop run` is attached to a terminal, the command gets its stdin, stdout and stderr, interactive nodes take turns on it, and `--log` lines wait until the command ends; without a terminal (`--detach`, a pipe), `on_detached` decides what happens.
   Its streams then reach neither the log nor the flow, so an interactive module declares no `outputs`.
   Every other `exec` command runs with stdin closed.

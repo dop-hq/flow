@@ -47,6 +47,7 @@ from dopflow.journal import (
     EventJournal,
     JournalEvent,
     RunStartedEvent,
+    RunState,
     current_node,
     find_latest_run,
     find_resumable_run,
@@ -557,8 +558,11 @@ unfinished_runs_table = _status_view.unfinished_runs_table
 def _unit_json(runs_dir: Path, unit_id: str, info: dict[str, Any]) -> dict[str, Any]:
     run_id = info.get("run_id")
     node = None
+    waits: dict[str, Any] = {}
     if run_id and (runs_dir / str(run_id) / "events.jsonl").is_file():
-        node = current_node(EventJournal(runs_dir / str(run_id)).reconstruct())
+        state = EventJournal(runs_dir / str(run_id)).reconstruct()
+        node = current_node(state)
+        waits = _lock_wait_json(runs_dir, str(run_id), state)
     return {
         "id": unit_id,
         "title": info.get("title"),
@@ -567,7 +571,14 @@ def _unit_json(runs_dir: Path, unit_id: str, info: dict[str, Any]) -> dict[str, 
         "run_id": run_id,
         "current_node": node,
         "error": info.get("error"),
+        **waits,
     }
+
+
+def _lock_wait_json(runs_dir: Path, run_id: str, state: RunState) -> dict[str, Any]:
+    """The `lock_wait` key of a unit whose run waits for a lock; no key otherwise."""
+    wait = _status_view.live_lock_wait(runs_dir, run_id, state)
+    return {} if wait is None else {"lock_wait": wait.model_dump()}
 
 
 def status_json(runs_dir: Path) -> dict[str, Any]:
@@ -575,7 +586,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
     empty shape; `live` tells which. Reads the files under `runs_dir`; writes nothing.
 
     Keys: workflow, live, started_at, updated_at, stopped_at, stop_reason, units (id, title,
-    status, lane, run_id, current_node, error), waiting (id, title, reason) and accounts; for a
+    status, lane, run_id, current_node, error, and `lock_wait` while its run waits for a lock), waiting (id, title, reason) and accounts; for a
     running or the latest wave also `wave`: run_id, workflow, status, live, step and pools (node_id,
     units with id, order, run_id, status and lane, and the waiting unit ids in start order).
     """
@@ -638,6 +649,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
                 "run_id": state.run_id or journal.run_id,
                 "current_node": current_node(state),
                 "error": state.error,
+                **_lock_wait_json(runs_dir, journal.run_id, state),
             }
         )
     return {

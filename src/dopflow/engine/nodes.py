@@ -10,6 +10,7 @@ import math
 import shlex
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -17,6 +18,7 @@ from typing import Any, TypedDict
 from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
+from dopflow.engine.locks import Hold, TrackedLock
 from dopflow.engine.node_outputs import _absent, _outputs_or_error
 from dopflow.engine.run_files import _lane_readable, _node_tmp_dir, _safe_filename
 from dopflow.engine.run_state import LiveRun
@@ -26,6 +28,10 @@ from dopflow.journal import (
     CommitSize,
     EventJournal,
     ExecutionRecord,
+    LockAcquiredEvent,
+    LockHolder,
+    LockKind,
+    LockWaitingEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeSkippedEvent,
@@ -303,13 +309,15 @@ class NodeMixin(EngineHost):
             # an attempt interrupted before any session of it started runs like one never started
             interrupted_rec = rec if rec.route is not None else None
 
+        if run.land_hold is not None:
+            run.land_hold.at(nid)
         lock_name = lock or mod.lock
         if lock_name:
-            sem = self._locks.get(lock_name)
-            if sem is None:
-                sem = asyncio.Semaphore(self.lock_counts.get(lock_name, 1))
-                self._locks[lock_name] = sem
-            held: Any = sem
+            named = self._locks.get(lock_name)
+            if named is None:
+                named = TrackedLock(self.lock_counts.get(lock_name, 1))
+                self._locks[lock_name] = named
+            held: Any = self._holding(named, run, kind="lock", name=lock_name, node_id=nid)
         else:
             held = contextlib.nullcontext()
         async with held:
@@ -333,6 +341,24 @@ class NodeMixin(EngineHost):
         )
         _deliver(run.outputs, result[1], run.journal.absent(nid, run.task.id))
         return result
+
+    def _holding(
+        self, lock: TrackedLock, run: LiveRun, *, kind: LockKind, name: str, node_id: str
+    ) -> AbstractAsyncContextManager[Hold]:
+        """Hold `lock` for `run` at `node_id`, journaling a wait for it and the wait's end. A landing
+        (`land`) names no node as holder until it is at one."""
+        journal, task_id = run.journal, run.task.id
+
+        def waiting(holders: list[LockHolder]) -> None:
+            journal.append(
+                LockWaitingEvent(node_id=node_id, task_id=task_id, kind=kind, lock=name, holders=holders)
+            )
+
+        def acquired() -> None:
+            journal.append(LockAcquiredEvent(node_id=node_id, task_id=task_id, kind=kind, lock=name))
+
+        holder = LockHolder(run_id=journal.run_id, task_id=task_id, node_id=None if kind == "land" else node_id)
+        return lock.hold(holder, waiting=waiting, acquired=acquired)
 
     def _carry_snapshots(self, run: LiveRun, *, nid: str, attempt: int) -> None:
         """After a node that moved the lane onto a new base (a rebase), carry each module's last

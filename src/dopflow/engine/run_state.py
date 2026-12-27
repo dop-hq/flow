@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from dopflow.engine.locks import Hold
 from dopflow.journal import (
     EventJournal,
     ExecutionRecord,
@@ -154,6 +155,8 @@ class LiveRun:
     """Node keys of the module steps whose latest attempt failed or sent the walk back with findings.
     Such a step runs when the walk comes to it again, whatever its `when:` says."""
     outputs: dict[str, Any] = field(default_factory=dict)
+    land_hold: Hold | None = None
+    """The run's turn to land while its land flow runs, which names the node it is at to the runs that wait."""
     edge_sessions: dict[str, SessionMode] = field(default_factory=dict)
     """Per node key, the `session` of the `goto` edge that sent the walk back to it; it wins over the
     module's `session` for the node's next attempt."""
