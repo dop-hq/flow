@@ -405,7 +405,7 @@ sequenceDiagram
     end
 ```
 
-The steps of the `land` flow and their loops are drawn from `dop diagram dopflow.yaml --format mermaid`, with its three return edges from the `call` nodes corrected by hand: the command draws them back to the calling step, while the engine goes on at the `then` step, `base-clean`.
+The steps of the `land` flow and their loops are drawn from `dop diagram dopflow.yaml --format mermaid`.
 
 ```mermaid
 flowchart LR

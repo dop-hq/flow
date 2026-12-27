@@ -839,6 +839,8 @@ When the earlier run's commits are no longer in the lane, the run warns, journal
 Further keys:
 
 - `then: <step>`: with `call`, where the flow continues once the called flow ends ok; without `then`, the step that took the edge runs again.
+  A `then` that names a module and no step of the flow runs that module, and the flow goes on after the step that took the edge.
+  `dop diagram` draws the arrow back from the called node accordingly, labelled `then` when `then` is set.
 - `session`: with `goto`, `resume` makes the target step continue its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)); `fresh` starts a new session.
   It wins over the target module's `session`, which decides for an edge without one.
 - `when`: an expression; the edge is taken only when it holds, and a resume keeps the decision ([When a condition is decided](#when-a-condition-is-decided)).

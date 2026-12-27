@@ -57,7 +57,8 @@ def to_mermaid(wf: WorkflowSpec) -> str:
                 lines.append(f'        {src} -- "when: {safe_cond}" --> {dst}')
             else:
                 lines.append(f"        {src} --> {dst}")
-        for step in steps:
+        step_ids = {s.step_id for s in steps}
+        for idx, step in enumerate(steps):
             src = _nid(flow_name, step.step_id)
             for kind, edge in (("fail", step.on_fail), ("findings", step.on_findings)):
                 if not edge:
@@ -70,7 +71,16 @@ def to_mermaid(wf: WorkflowSpec) -> str:
                     call_id = _nid(flow_name, f"call_{step.step_id}_{edge.call}")
                     lines.append(f'        {call_id}["{edge.call} (call)"]')
                     lines.append(f'        {src} -. "{tag}" .-> {call_id}')
-                    lines.append(f"        {call_id} -.-> {src}")
+                    if edge.then is None:  # the step that took the edge runs again
+                        lines.append(f"        {call_id} -.-> {src}")
+                    elif edge.then in step_ids:
+                        lines.append(f'        {call_id} -. "then" .-> {_nid(flow_name, edge.then)}')
+                    else:  # a `then` module runs, and the flow goes on after the calling step
+                        then_id = _nid(flow_name, f"then_{step.step_id}_{edge.then}")
+                        lines.append(f'        {then_id}["{edge.then} (then)"]')
+                        lines.append(f'        {call_id} -. "then" .-> {then_id}')
+                        if idx + 1 < len(steps):
+                            lines.append(f"        {then_id} -.-> {_nid(flow_name, steps[idx + 1].step_id)}")
         lines.append("    end")
 
     # Link pool/subflow/switch steps to the first step of their target flows
