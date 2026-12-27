@@ -428,8 +428,12 @@ def _attempts(
     events: list[JournalEvent],
     *,
     policy: PolicySpec | None = None,
+    starts: list[list[NodeStartedEvent]] | None = None,
 ) -> tuple[list[AttemptRead], int, float | None, float | None]:
+    """The attempts `events` tell of; `starts`, when given, gets each attempt's `node_started`
+    events at the attempt's index."""
     attempts: list[AttemptRead] = []
+    starts_of: dict[int, list[NodeStartedEvent]] = {}  # id(attempt) -> its starts
     latest: dict[str, AttemptRead] = {}  # node key -> its latest attempt
     meta: dict[int, tuple[str | None, str | None, str | None]] = {}  # id(attempt) -> (harness, log_path, model)
     for ev in events:
@@ -439,7 +443,8 @@ def _attempts(
             current = latest.get(key)
             if current is not None and current.attempt == ev.attempt and current.ended_at is None:
                 current.status = "running"  # a start that continues an interrupted attempt
-                current.waiting = current.resets_at = None
+                starts_of[id(current)].append(ev)
+                current.waiting = current.resets_at = current.cmd = current.exit_code = None
                 if ev.harness:
                     current.runner = runner_label(ev.harness, ev.model)
                 if ev.account:
@@ -476,6 +481,9 @@ def _attempts(
             latest[key] = current
             meta[id(current)] = (ev.harness, ev.log_path, ev.model)
             attempts.append(current)
+            starts_of[id(current)] = [ev]
+            if starts is not None:
+                starts.append(starts_of[id(current)])
         elif isinstance(ev, NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent):
             rec = latest.get(node_key(ev.node_id, ev.task_id))
             if rec is None:
@@ -484,6 +492,9 @@ def _attempts(
             rec.cost_usd = _add(rec.cost_usd, ev.cost_usd)
             rec.cost_usd_estimated = _add(rec.cost_usd_estimated, ev.cost_usd_estimated)
             rec.duration_ms += ev.duration_ms
+            # a wait that parks the run on an ended attempt carries neither: the attempt keeps its own
+            rec.cmd = rec.cmd if ev.cmd is None else ev.cmd
+            rec.exit_code = rec.exit_code if ev.exit_code is None else ev.exit_code
             if isinstance(ev, NodeWaitingEvent):
                 rec.status = "waiting"
                 rec.waiting = ev.reason
@@ -494,8 +505,6 @@ def _attempts(
             rec.waiting = rec.resets_at = None
             rec.outputs = dict(ev.outputs)
             rec.absent = list(ev.absent or [])
-            rec.cmd = ev.cmd
-            rec.exit_code = ev.exit_code
             if isinstance(ev, NodeCompletedEvent):
                 rec.head_after = ev.head
             else:
@@ -549,7 +558,7 @@ def _experiments(events: list[JournalEvent]) -> dict[str, dict[str, str]]:
     return arms
 
 
-def _run(journal: EventJournal) -> RunRead:
+def _run(journal: EventJournal, *, starts: list[list[NodeStartedEvent]] | None = None) -> RunRead:
     events = journal.read_events()
     state = journal.reconstruct()
     policy = load_journaled_policy(journal.run_dir, events)
@@ -557,7 +566,7 @@ def _run(journal: EventJournal) -> RunRead:
     if not tasks:
         started = (board_task(ev.task_id, journal.run_id) for ev in events if isinstance(ev, NodeStartedEvent))
         tasks = list(dict.fromkeys(t for t in started if t))
-    attempts, live_tokens, live_cost, live_est = _attempts(journal.run_id, journal.run_dir, events, policy=policy)
+    attempts, live_tokens, live_cost, live_est = _attempts(journal.run_id, journal.run_dir, events, policy=policy, starts=starts)
     cost_usd = _add(state.total_cost_usd if state.has_known_cost else None, live_cost)
     cost_usd_estimated = _add(state.total_cost_usd_estimated if state.has_estimated_cost else None, live_est)
     tokens = state.total_tokens + live_tokens
@@ -619,6 +628,16 @@ def read_run(runs_dir: Path, run_id: str) -> RunRead:
         LookupError: `run_id` names no run under `runs_dir`.
     """
     return _run(EventJournal(_run_dir(runs_dir, run_id)))
+
+
+def read_run_starts(runs_dir: Path, run_id: str) -> tuple[RunRead, list[list[NodeStartedEvent]]]:
+    """`read_run`, with the `node_started` events of each attempt at the attempt's index.
+
+    Raises:
+        LookupError: `run_id` names no run under `runs_dir`.
+    """
+    starts: list[list[NodeStartedEvent]] = []
+    return _run(EventJournal(_run_dir(runs_dir, run_id)), starts=starts), starts
 
 
 def read_experiments(policy_path: Path | None) -> dict[str, ExperimentRead]:
@@ -735,7 +754,15 @@ def read_attempt_prompt(
     starts = [ev for ev in _started(run_dir, node_id, attempt, task_id) if ev.prompt_path]
     if not starts:
         return None
-    path = (run_dir / str(starts[-1].prompt_path)).resolve()
+    return read_prompt_file(run_dir, starts[-1].prompt_path)
+
+
+def read_prompt_file(run_dir: Path, prompt_path: str | None) -> str | None:
+    """The prompt file `prompt_path` of the run in `run_dir`; None when it is gone, lies outside
+    the run directory or none is named."""
+    if not prompt_path:
+        return None
+    path = (run_dir / prompt_path).resolve()
     if not path.is_relative_to(run_dir.resolve()) or not path.is_file():
         return None
     return path.read_text(encoding="utf-8", errors="replace")

@@ -556,6 +556,17 @@ dop session log [OPTIONS] {SESSION}
 - `--full`: Print each tool's whole output
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
+### `dop session outline`
+
+Print every attempt of a run as one JSON document for a yard-tui `show = "outline"` window. One section per attempt in journal order, agent and exec steps alike, with the entries Input (the prompt as sent, or the command; from the second attempt on what changed stands first), Session (the log, tool output shortened as `dop session log` does) and Output (declared outputs, findings, exit code and error). `live` is true while a process runs the run. Reads the run directory; writes nothing.
+
+```text
+dop session outline [OPTIONS] {run_id}
+```
+
+- `run_id`: A run; a wave run shows its own steps and names its unit runs
+- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+
 ## `dop findings`
 
 Collect, list, view, and triage residual review findings from run journals.

@@ -327,7 +327,7 @@ Without a live scheduler the object describes the latest run with `live: false`:
 For a running or the latest wave, `wave` holds `{run_id, workflow, status, live, step, pools, steps}`, `steps` the chain as `{node_id, kind, status, attempt, landed, total}` in journal order (`kind` is `pool` or `step`, `status` is `ok`, `failed`, `running` or `waiting`, `landed` and `total` count a pool's units and are null for a step), each pool `{node_id, units, waiting}` with `units` as `{id, order, run_id, status, lane, packages}` in start order (`packages` the lists of task IDs a unit run split its tasks into, `null` before it planned them or without a split) and `waiting` the unit ids that have not started; any other run has no `wave` key.
 With no runs it prints the same keys with `null` values and empty lists, and exits 0.
 
-[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail, and [`dop diff <run_id>`](#dop-diff) on the key `D`), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since`, and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
+[examples/yard-tui.toml](https://github.com/dop-hq/flow/blob/main/examples/yard-tui.toml) is a manifest for yard-tui, a terminal console that reads the JSON CLIs print: Scheduler (`units` with `dop report <run_id>` detail, [`dop diff <run_id>`](#dop-diff) on the key `D` and the [outline](#dop-session-outline) on the key `L`), Waiting (`waiting`), and Accounts (`accounts`) views over `dop status --json`, a Runs view over `dop report --json --since` (the outline on `L` too), and a Sessions view over [`dop session list --json`](#dop-session) whose detail is the selected session's prompt.
 Its `[context]` header reads `dop status --json --context` for pipeline stages, scheduler counts, optional burst profile and spend, and host load.
 `dop init` writes this manifest to `.dopflow/yard-tui.toml` of a project ([policy.md](policy.md#dop-init)); start `yard-tui --manifest .dopflow/yard-tui.toml`.
 Its `cwd = ".."` is relative to the manifest and names the project root, where the commands run and find the runs directory.
@@ -642,6 +642,7 @@ It reads the run directory and writes nothing.
 | `dop session prompt <session>` | the prompt dopflow handed to the session |
 | `dop session diff <session>` | what changed in the prompt since the node's previous session in the same run, such as the findings of a review |
 | `dop session log <session>` | what the session did: assistant text, tool calls and their output |
+| `dop session outline <run-id>` | every attempt of a run as one JSON [outline](#dop-session-outline) |
 
 `<session>` is the [attempt reference](#attempt-references) `dop session list` prints, such as `20261209-1429-9fda/TASK-0033/implement#2`.
 A later start of the same attempt (a resume, or the start after an account-limit wait) adds its number: `implement#2.2`.
@@ -674,6 +675,40 @@ A prompt that is no longer in the run directory lists as `prompt: gone`, and pri
 Each step prints as a Markdown block of its own, and a long tool output shows its first 6 and last 12 lines unless `--full` is given.
 Starts of one attempt that wrote to the same log print together.
 The command prints what the log holds now; `dop tail` follows a running session.
+
+### dop session outline
+
+`dop session outline <run-id>` prints one JSON document for a yard-tui window with `show = "outline"`: `title`, `note`, `live` and `sections`, each with foldable `entries`.
+The manifests open it on the key `L` of the Scheduler and Runs views with `follow = 2`.
+
+```mermaid
+flowchart LR
+    R[run] --> S[one section per attempt]
+    S --> I[Input]
+    S --> L[Session]
+    S --> O[Output]
+    R --> U[unit runs of a wave]
+```
+
+Each attempt of a step has a section of its own, in journal order.
+A step that is neither an `agent` nor an `exec` step, such as `file-tasks`, says that it runs no command and writes no log.
+
+| Entry | Holds for an agent step | Holds for an exec step |
+|---|---|---|
+| Input | the prompt as sent, one after another when several starts of the attempt sent one | the command |
+| Session | the log, read and shortened as `dop session log` does | the command's log, shortened the same way |
+| Output | declared outputs, findings with their severity, the error, the edge taken | the same, with the exit code |
+
+From the second attempt of an agent step on, Input holds the difference between the last prompt of the previous attempt and the first prompt of this one, and the whole prompt is a folded entry after it.
+The section of a running attempt is open and every other one is folded.
+A failed attempt, an exit code other than 0 and a `high` finding mark the Output entry `red`, which `n` in the window jumps to.
+A failed attempt the run parks on reads as `waiting` and keeps its error, exit code and `red` mark.
+The `file` of an entry is the prompt file or the log, which `e` opens whole.
+`live` is true while a process runs the run, so yard-tui reads it again and holds what was logged since.
+A prompt that was not kept, a missing log and a harness without a `read_log` are named in the entry; the harness's log shows as raw lines.
+A wave run shows the attempts of its own steps and, in a section `unit runs`, each unit run with its status and the command that outlines it.
+Prompts, logs and findings are printed without terminal escapes and control characters.
+An unknown run id or an unreadable journal exits with code 1.
 
 ## dop diff
 

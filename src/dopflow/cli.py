@@ -229,6 +229,7 @@ from dopflow.schema import (
     load_policy,
     load_workflow,
 )
+from dopflow.session_outline import build_outline
 from dopflow.session_view import (
     DEFAULT_LAST,
     SessionNotFound,
@@ -4190,6 +4191,25 @@ def session_log(
     with _session_errors():
         session = find_session(runs_dir, ref)
         typer.echo(render_log(session, harness_log_reader(session.harness), full=full), nl=False)
+
+
+@session_app.command("outline")
+def session_outline(
+    run_id: Annotated[str, typer.Argument(help="A run; a wave run shows its own steps and names its unit runs")],
+    runs_dir: SessionRunsDir = None,
+) -> None:
+    """Print every attempt of a run as one JSON document for a yard-tui `show = "outline"` window.
+
+    One section per attempt in journal order, agent and exec steps alike, with the entries Input
+    (the prompt as sent, or the command; from the second attempt on what changed stands first),
+    Session (the log, tool output shortened as `dop session log` does) and Output (declared outputs,
+    findings, exit code and error). `live` is true while a process runs the run. Reads the run
+    directory; writes nothing.
+    """
+    runs_dir = _default_runs_dir(runs_dir)
+    with _session_errors():
+        document = build_outline(runs_dir, run_id)
+    typer.echo(json.dumps(document, ensure_ascii=False, indent=2))
 
 
 @app.command("audit")

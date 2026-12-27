@@ -8,6 +8,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dop session outline <run_id>` prints every attempt of a run, agent and exec steps alike, as one JSON outline of Input, Session and Output.
+  The `dop init` manifest and `examples/yard-tui.toml` open it on the key `L` of the Scheduler and Runs views.
+  Migration: add the action to an existing manifest.
 - `dop diff <run_id>` shows what a run has changed: its lane against the base of the run, or its landed commit.
   The `dop init` manifest and `examples/yard-tui.toml` open it on the key `D` of the Scheduler view.
   Migration: add the action to an existing manifest.
