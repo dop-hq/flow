@@ -244,6 +244,50 @@ def test_the_backlog_provider_creates_a_task_with_its_board_status(tmp_path: Pat
     ]
 
 
+@pytest.mark.parametrize(
+    ("config", "typed"),
+    [
+        ('types: ["bug", "task"]\n', True),
+        ("types:\n  - Task\n", True),
+        ('types: ["bug", "feature"]\n', False),
+        ("types: []\n", False),
+        ("types: subtask\n", False),
+        ("project_name: demo\n", False),
+        (None, False),
+    ],
+)
+def test_a_draft_of_kind_task_is_filed_as_task_where_the_boards_types_list_it(
+    tmp_path: Path, config: str | None, typed: bool
+) -> None:
+    _board(tmp_path, {"TASK-1": ("Ready", [])})
+    if config is not None:
+        (tmp_path / ".backlog" / "config.yml").write_text(config, encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def command(args: Sequence[str], cwd: Path) -> str:
+        calls.append(list(args))
+        return "Created task TASK-1\n"
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=command)
+    provider.create_task(TaskSpec(title="Fix", status="ready"))
+    assert calls == [["task", "create", "Fix", "-s", "Ready", *(["--type", "task"] if typed else [])]]
+
+
+def test_the_root_config_names_the_types_before_the_board_folders_config(tmp_path: Path) -> None:
+    _board(tmp_path, {"TASK-1": ("Ready", [])})
+    (tmp_path / ".backlog" / "config.yml").write_text("types: [task]\n", encoding="utf-8")
+    (tmp_path / "backlog.config.yml").write_text("types: [bug]\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def command(args: Sequence[str], cwd: Path) -> str:
+        calls.append(list(args))
+        return "Created task TASK-1\n"
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=command)
+    provider.create_task(TaskSpec(title="Fix", status="ready"))
+    assert "--type" not in calls[0]
+
+
 def test_parse_task_file_reports_verifier_of_each_item() -> None:
     text = """---
 id: TASK-0001

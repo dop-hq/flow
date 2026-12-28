@@ -340,7 +340,8 @@ Both paths hand a `TaskSpec` to the provider's `create_task`:
 A draft with any other key fails validation.
 The provider picks the new task's ID and returns it with the labels its board could not take, which the journal records under `labels_dropped`.
 `yaml` names a created task `TASK-<n>`, one above the highest such number in its file, and keeps every label.
-`backlog-md` runs `backlog task create` with the status `tasks.options.status_map` maps `status` to, adds `tier:<tier>` as a label, passes `kind` other than `task` as the Backlog.md type, and keeps every label.
+`backlog-md` runs `backlog task create` with the status `tasks.options.status_map` maps `status` to, adds `tier:<tier>` as a label, passes `kind` as the Backlog.md type, and keeps every label.
+The kind `task` is passed only where the `types` of the board's config list `task`, compared without case; without the key, or with a list that does not name it, the task is created without a type.
 A provider without the `can_create` capability creates nothing, and the step fails.
 
 A created task passes the [intake](#intake) like any other before a run takes it up: a draft in `todo` waits for a person, and the step's `labels:` must carry every label `intake.labels` requires, or the intake admits no created task.
