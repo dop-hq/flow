@@ -239,6 +239,8 @@ class RunStartedEvent(_BaseEvent):
     run_base: RunBase | None = None
     wave_units: list[str] | None = None
     wave_unit_tasks: dict[str, list[str]] | None = None
+    # the `--intake` clauses the run started with; a continued run keeps them. Absent without any
+    intake_filters: list[str] | None = None
     # the task `dop run --only` started this wave for; its pools take in no other unit
     wave_only: str | None = None
     wave_run: str | None = None
@@ -1359,6 +1361,8 @@ def format_event(
                 what += " (resumed)"
             if ev.route_override is not None:
                 what += f" · {ev.route_override.describe()}"
+            if ev.intake_filters:
+                what += f" · intake {','.join(ev.intake_filters)}"
             if runs_dir is not None:
                 what += f" · dir {runs_dir / ev.run_id}"
         case NodeStartedEvent():
@@ -1685,6 +1689,8 @@ class RunState(BaseModel):
     workflow: str = ""
     entry: str = "build"
     only_task: str | None = None
+    # the `--intake` clauses of the run, from its `run_started`
+    intake_filters: list[str] = Field(default_factory=list)
     # a wave run's units as it started; None for any other run
     wave_units: list[str] | None = None
     # the tasks of each wave unit that holds several; a unit of one task is absent
@@ -1871,6 +1877,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.workflow = ev.workflow
             state.entry = ev.entry
             state.only_task = ev.only_task
+            state.intake_filters = ev.intake_filters or []
             state.wave_units = ev.wave_units
             state.wave_unit_tasks = ev.wave_unit_tasks
             state.unit_tasks = ev.unit_tasks

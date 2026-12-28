@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from typing import Literal, Protocol, get_args
+from typing import Any, Literal, Protocol, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -199,6 +200,123 @@ class BuiltinRules:
                                 holder = f"in-progress task {other.id}"
                             return f"path {mine} overlaps {theirs} of {holder}"
         return None
+
+
+CANONICAL_FILTER_KEYS: tuple[str, ...] = ("status", "label", "labels", "kind", "tier", "parent")
+"""The `--intake` keys that name a `Task` field; every other key names a `task.meta` entry."""
+
+
+@dataclass(frozen=True)
+class IntakeFilter:
+    """One `--intake` clause, `<field>=<value>` or `<field>!=<value>`; `str` gives it back."""
+
+    field: str
+    op: Literal["=", "!="]
+    value: str
+
+    def __str__(self) -> str:
+        return f"{self.field}{self.op}{self.value}"
+
+    def meets(self, task: Task) -> bool:
+        """`=` holds when the field is the value or, for a list, holds it; `!=` is its negation.
+        Matching is exact; a task without the field never meets `=` and always meets `!=`."""
+        return (self.value in filter_values(task, self.field)) == (self.op == "=")
+
+
+def split_clause(clause: str) -> tuple[str, Literal["=", "!="], str] | None:
+    """The key, operator and value of `clause`, split at its first `=` or `!=` and without the blanks
+    around key and value; None without an operator."""
+    key, equals, value = clause.partition("=")
+    if not equals:
+        return None
+    if key.endswith("!"):
+        return key[:-1].strip(), "!=", value.strip()
+    return key.strip(), "=", value.strip()
+
+
+def parse_intake_filters(values: Sequence[str]) -> tuple[IntakeFilter, ...]:
+    """The clauses of `values`, each one clause or several separated by commas, without repeats.
+
+    Raises:
+        ValueError: a clause has no `=` or `!=`, or an empty key or value.
+    """
+    found: dict[IntakeFilter, None] = {}
+    for entry in values:
+        for clause in entry.split(","):
+            parts = split_clause(clause)
+            if parts is None or not parts[0] or not parts[2]:
+                raise ValueError(f"--intake '{entry}': '{clause}' is no <field>=<value> or <field>!=<value>")
+            found[IntakeFilter(*parts)] = None
+    return tuple(found)
+
+
+def _text(value: Any) -> str:
+    """A scalar of `task.meta` as `--intake` compares it; empty for none."""
+    if value is None or isinstance(value, dict):
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def filter_values(task: Task, key: str) -> list[str]:
+    """The values `task` has for the `--intake` key `key`: the items of a list field, else its one
+    value; empty when the task lacks the field."""
+    value: Any
+    if key in ("label", "labels"):
+        value = task.labels
+    elif key == "parent":
+        value = task.parent_id
+    elif key in CANONICAL_FILTER_KEYS:
+        value = getattr(task, key)
+    else:
+        value = task.meta.get(key)
+    items = value if isinstance(value, list | tuple) else [value]
+    return [text for item in items if (text := _text(item))]
+
+
+def unknown_filter_keys(filters: Sequence[IntakeFilter], board: Sequence[Task]) -> list[str]:
+    """The keys of `filters` that are no canonical field and that no task of `board` carries."""
+    keys = dict.fromkeys(f.field for f in filters if f.field not in CANONICAL_FILTER_KEYS)
+    return [k for k in keys if not any(k in task.meta for task in board)]
+
+
+class _FilteredRules:
+    """`base` with its intake narrowed by `filters`."""
+
+    def __init__(self, base: Rules, filters: tuple[IntakeFilter, ...]) -> None:
+        self.base = base
+        self.filters = filters
+
+    def canonical_status(
+        self, board_status: str, labels: Sequence[str], status_map: Mapping[str, str | Sequence[str]]
+    ) -> CanonicalStatus:
+        return self.base.canonical_status(board_status, labels, status_map)
+
+    def intake(self, task: Task) -> str | None:
+        if (reason := self.base.intake(task)) is not None:
+            return reason
+        unmet = next((f for f in self.filters if not f.meets(task)), None)
+        return None if unmet is None else f"does not meet --intake {unmet}"
+
+    def units(self, tasks: Sequence[Task]) -> list[Unit]:
+        return self.base.units(tasks)
+
+    def start(
+        self,
+        task: Task,
+        board: Sequence[Task],
+        running: Sequence[Task],
+        *,
+        provider: TaskProvider | None = None,
+        would_start: Collection[str] | None = None,
+    ) -> str | None:
+        return self.base.start(task, board, running, provider=provider, would_start=would_start)
+
+
+def filtered(rules: Rules, filters: Sequence[IntakeFilter]) -> Rules:
+    """`rules`, admitting only what also meets every filter; `rules` itself without filters."""
+    return _FilteredRules(rules, tuple(filters)) if filters else rules
 
 
 def in_dependency_order(tasks: Sequence[Task]) -> list[Task]:

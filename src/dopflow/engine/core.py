@@ -95,7 +95,7 @@ from dopflow.protocols import (
 )
 from dopflow.resets import spend_reset
 from dopflow.routing import PolicyRouter
-from dopflow.rules import Rules
+from dopflow.rules import IntakeFilter, Rules, filtered
 from dopflow.schema import EdgeSpec, ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
 from dopflow.slots import machine_slots
 from dopflow.terminal import Terminal
@@ -172,6 +172,7 @@ class StepEngine(
         on_resume_plan: Callable[[list[ResumePlanItem]], None] | None = None,
         on_journal_event: Callable[[JournalEvent], None] | None = None,
         rules: Rules | None = None,
+        intake_filters: Sequence[IntakeFilter] = (),
         land: bool = True,
         sandbox: SandboxProvider | None = None,
         withheld: list[str] | None = None,
@@ -214,7 +215,10 @@ class StepEngine(
         # policy.yaml `enforcement.read_only`: `disposable-checkout` runs read-only nodes in a
         # throwaway copy of their lane
         self.read_only = read_only
-        self.rules: Rules = rules or workflow.rules()
+        # `--intake`: what narrows the workflow's intake; the rules before it are `_base_rules`
+        self.intake_filters = tuple(intake_filters)
+        self._base_rules: Rules = rules or workflow.rules()
+        self.rules: Rules = filtered(self._base_rules, self.intake_filters)
         self.runs_dir = runs_dir.resolve()  # runners start in the lane worktree; hand them absolute paths
         self.router = router
         self.tasks = tasks
@@ -330,10 +334,19 @@ class StepEngine(
         engine = copy.copy(self)
         engine.workflow = spec
         engine.workflow_source = spec.source
-        engine.rules = spec.rules()
+        engine._base_rules = spec.rules()
+        engine.rules = filtered(engine._base_rules, engine.intake_filters)
         board = (spec.tasks, spec.intake, spec.units)
         if self._tasks_for is not None and board != (self.workflow.tasks, self.workflow.intake, self.workflow.units):
             engine.tasks = self._tasks_for(spec)
+        return engine
+
+    def _with_intake(self, intake_filters: tuple[IntakeFilter, ...]) -> Self:
+        """A copy of this engine that narrows the intake by `intake_filters`, sharing its locks and
+        caches."""
+        engine = copy.copy(self)
+        engine.intake_filters = intake_filters
+        engine.rules = filtered(engine._base_rules, intake_filters)
         return engine
 
     def _resume_changes(
@@ -643,6 +656,11 @@ class StepEngine(
                 entry=self.workflow.entry,
                 only_task=only_task,
                 resumed=resumed,
+                intake_filters=(
+                    first_start.intake_filters
+                    if first_start is not None
+                    else [str(f) for f in self.intake_filters] or None
+                ),
                 task=_task_as_read(current_task),
                 unit_tasks=task_ids if len(task_ids) > 1 else None,
                 workflow_file=workflow_file,

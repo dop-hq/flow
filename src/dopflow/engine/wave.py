@@ -119,7 +119,13 @@ from dopflow.ownership import OwnedElsewhere, Ownership, run_lock, runs_dir_lock
 from dopflow.processes import process_identity
 from dopflow.protocols import RouteRequest, Task, Workspace
 from dopflow.routing import accounts_cap
-from dopflow.rules import Unit, in_dependency_order, pool_start_order, select_tasks
+from dopflow.rules import (
+    Unit,
+    in_dependency_order,
+    parse_intake_filters,
+    pool_start_order,
+    select_tasks,
+)
 from dopflow.schema import StepSpec
 from dopflow.stops import stop_requested
 from dopflow.validation import all_prompt_texts
@@ -574,6 +580,17 @@ class WaveMixin(EngineHost):
         pending: EventJournal | None = None
         with contextlib.suppress(WaveRefused):  # raised again below, after the workflow's own refusals
             pending = self.wave_to_continue(resume=resume)
+        if pending is not None:
+            kept = parse_intake_filters(pending.reconstruct().intake_filters)
+            if self.intake_filters and set(self.intake_filters) != set(kept):
+                started = f"--intake {','.join(map(str, kept))}" if kept else "no --intake"
+                raise WaveRefused(
+                    f"wave run {pending.run_id} waits to be continued and started with {started}, not with "
+                    f"--intake {','.join(map(str, self.intake_filters))}; continue it without --intake, or "
+                    f"close it first with dop close {pending.run_id}"
+                )
+            if kept != self.intake_filters:  # a continued wave keeps the filters it started with
+                return await self._with_intake(kept)._run_wave(only_task=only_task, resume=resume, own=own)
         if pending is not None and (engine := self._continuing(pending)) is not self:
             # the journaled workflow alone decides: its refusals are not this workflow's to overrule
             try:
@@ -712,6 +729,7 @@ class WaveMixin(EngineHost):
                 wave_units=units,
                 wave_unit_tasks=unit_tasks or None,
                 wave_only=only_task,
+                intake_filters=[str(f) for f in self.intake_filters] or None,
                 actor=actor,
                 recorded_outputs=self.workflow.recorded_outputs or None,
             )

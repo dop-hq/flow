@@ -29,6 +29,7 @@ Until then a zsh script that an earlier `dop` installed completes file names onl
 | `dop close` | the runs that have neither ended nor are in progress | the runs directory |
 | `--harness`, `--allow-harness` | the installed harnesses | the installed adapters |
 | `--prefer` | `order`, `least-busy`, `least-headroom`, `most-headroom` | |
+| `--intake` of `dop run` and `dop plan` | the keys with their operator, then the board's values, clause by clause after each comma | the board of the workflow, through its task provider |
 | `--route` | the route keys, then accounts, then preferences | `policy.yaml` |
 
 A completer reads the `--workflow` (or the workflow argument), `--tasks`, `--policy`, `--repo` and `--runs-dir` already typed, with the same defaults as the command.
@@ -50,4 +51,5 @@ The shell then falls back to its file completion.
 Titles, ids and names come from boards and journals.
 A value that holds anything but letters, digits and `_ . , : = + @ / -`, or starts with a character other than a letter, a digit or `_`, is not offered.
 The one exception is the route key `*` of `--route`.
+A value of `--intake` may also hold `!=`, and a key or value of the board that holds a comma is not offered, as a comma separates clauses.
 Help text loses its control characters, and no shell script evaluates it.

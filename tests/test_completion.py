@@ -370,6 +370,109 @@ def test_routes_without_a_readable_policy(project: Path) -> None:
     assert _complete("dop run --policy policy.yaml --route ") == {}
 
 
+# ------------------------------------------------------------------ --intake filters
+
+
+def _intake_board() -> None:
+    _board(
+        "tasks.yaml",
+        {"id": "T-1", "title": "a", "labels": ["host", "core"], "meta": {"milestone": "m-0", "areas": ["cli"]}},
+        {
+            "id": "T-2",
+            "title": "b",
+            "tier": "deep",
+            "meta": {"milestone": "m-1", "spaced": "two words", "evil": "$(touch pwned)", "nested": {"a": 1}},
+        },
+        {"id": "T-3", "title": "c", "meta": {"milestone": "a,b", "bad key": "x", "k,k": "y"}},
+    )
+
+
+KEYS = ["status=", "label=", "labels=", "kind=", "tier=", "parent=", "areas=", "evil=", "milestone=", "spaced="]
+
+
+@pytest.mark.parametrize("command", ["run", "plan"])
+def test_intake_keys(project: Path, command: str) -> None:
+    _intake_board()
+    assert sorted(_complete(f"dop {command} --intake ")) == sorted(KEYS)
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("mile", ["milestone="]),
+        ("milestone", ["milestone=", "milestone!="]),
+        ("milestone!", ["milestone!="]),
+        ("milestone=", ["milestone=m-0", "milestone=m-1"]),
+        ("milestone!=m-1", ["milestone!=m-1"]),
+        ("label!=", ["label!=core", "label!=host"]),
+        ("tier=", ["tier=deep"]),
+        ("status=", ["status=ready"]),
+        ("areas=", ["areas=cli"]),
+        ("evil=", []),
+        ("spaced=", []),
+        ("nope=", []),
+        ("milestone=m-0,lab", ["milestone=m-0,label=", "milestone=m-0,labels="]),
+        ("milestone!=m-0,label!=h", ["milestone!=m-0,label!=host"]),
+    ],
+)
+def test_intake_clauses(project: Path, typed: str, expected: list[str]) -> None:
+    _intake_board()
+    assert sorted(_complete(f"dop run --intake {typed}")) == sorted(expected)
+    assert not list(project.rglob("pwned*"))
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("mile", ["milestone="]),
+        # bash replaces only what follows the last `=`
+        ("milestone=", ["m-0", "m-1"]),
+        ("milestone!=m-1", ["m-1"]),
+        ("label!=h", ["host"]),
+        ("milestone=m-0,label!=h", ["host"]),
+        ("milestone=m-0,lab", ["m-0,label=", "m-0,labels="]),
+    ],
+)
+def test_bash_intake(project: Path, typed: str, expected: list[str]) -> None:
+    _intake_board()
+    out = _protocol(
+        "bash", _DOPFLOW_COMP_LINE=f"dop run --intake {typed}", _DOPFLOW_COMP_WORDBREAKS=" \t\n\"'><=;|&(:"
+    )
+    assert sorted(out.split("\n")) == sorted(expected)
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [("milestone=m-0,label!=h", ["milestone=m-0,label!=host"]), ("mile", ["milestone="])],
+)
+def test_zsh_intake(project: Path, typed: str, expected: list[str]) -> None:
+    _intake_board()
+    out = _protocol("zsh", _TYPER_COMPLETE_ARGS=f"dop plan --intake {typed}", _DOPFLOW_COMP_ZSH="1")
+    assert [line.split("\t")[0] for line in out.split("\n")] == expected
+
+
+@pytest.mark.parametrize(
+    ("typed", "word", "expected"),
+    [
+        ("--intake mile", "mile", ["milestone="]),
+        # PowerShell splits at a comma: the word is what follows it, and it inserts only that
+        ("--intake milestone=m-0,", "", KEYS),
+        ("--intake milestone=m-0,lab", "lab", ["label=", "labels="]),
+        ("--intake milestone=m-0,label!=h", "label!=h", ["label!=host"]),
+        ("--intake=milestone=m-0,", "", KEYS),
+        ("--policy policy.yaml --route llm=main,", "", ["spare"]),
+        ("--policy policy.yaml --route llm=main,sp", "sp", ["spare"]),
+    ],
+)
+@pytest.mark.parametrize("shell", ["powershell", "pwsh"])
+def test_powershell_words_after_a_comma(
+    project: Path, shell: str, typed: str, word: str, expected: list[str]
+) -> None:
+    _intake_board()
+    out = _protocol(shell, _TYPER_COMPLETE_ARGS=f"dop run {typed}", _TYPER_COMPLETE_WORD_TO_COMPLETE=word)
+    assert sorted(line.split(":::")[0] for line in out.split("\n")) == sorted(expected)
+
+
 # ------------------------------------------------------------------ shell protocols
 
 
@@ -515,11 +618,18 @@ def test_powershell_candidates(project: Path, shell: str) -> None:
         (["dop", "run", "--policy", "policy.yaml", "--route", "llm", "=", "sp"], ["spare"]),
         (["dop", "run", "--policy", "policy.yaml", "--route", "implement", ":", "de"], ["deep="]),
         (["dop", "run", "--only", "T-"], ["T-1", "T-2"]),
+        (["dop", "run", "--intake", "milestone", "=", "m-"], ["m-0"]),
+        (["dop", "run", "--intake", "label!", "=", "ho"], ["host"]),
     ],
 )
 def test_the_bash_script_completes_in_bash(project: Path, words: list[str], expected: list[str]) -> None:
     """The script of `--show-completion bash`, called as bash calls it: `COMP_WORDS` split at `=`
     and `:`, `COMP_LINE` as typed."""
+    _board(
+        "tasks.yaml",
+        {"id": "T-1", "title": "a", "labels": ["host"], "meta": {"milestone": "m-0"}},
+        {"id": "T-2", "title": "b"},
+    )
     env = {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
     script = subprocess.run(
         ["dop", "--show-completion", "bash"],

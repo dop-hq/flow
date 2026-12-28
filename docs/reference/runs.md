@@ -159,6 +159,7 @@ Every `run_started` (the first start and each resume) carries:
 - for a wave run and a run outside a wave, the base of the run (`run_base`: `name`, `commit`, `branch`, the branch a landing writes, and `ref`, the `--base-ref` value), resolved at the first start and repeated by every resume ([scheduler.md](scheduler.md#the-base-of-a-run));
 - the workflow's outputs declared with `record: true` (`recorded_outputs`), absent when it declares none ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
 
+`run_started` of a run started under [`--intake`](tasks.md#narrowing-the-intake-with-intake) carries `intake_filters`, its clauses as `<field>=<value>` or `<field>!=<value>`; without a filter the field is absent.
 A wave run's `run_started` carries `wave_units`, the units of the wave as the intake admitted them, `wave_unit_tasks`, the task IDs of each unit that is not its own one task, and no task.
 A unit run's `run_started` carries its task (the first of a unit of several), `unit_tasks`, the task IDs of a unit of several tasks in the order of their passes, `wave_run`, the id of the wave run that started it, and `wave_outputs`, the outputs of the wave steps that ended before its pool, which it reads as its own.
 The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run, which later runs did not overtake) or `not_started` (the pool does not run it; a `run_id` then names the unit run that later runs overtook, which stays open unless a person closed it, see [Units that later runs completed](#units-that-later-runs-completed)), and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
@@ -282,6 +283,16 @@ The detached scheduler runs in the current directory and loads no Python module 
 A detached wave run forms its units by every `units.by`, as an attached one does.
 It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task` in a workflow without a pool, a `--harness` that is not installed, or another scheduler alive on the runs directory exits 1 without starting one.
 Without `--detach`, the scheduler runs in the calling process.
+
+## Intake filters
+
+The `--intake` clauses of `dop run` are journaled as `intake_filters` on the `run_started` of each run it starts: the wave run and its unit runs, or each run of the scheduler.
+`dop run --detach` passes them to the scheduler it starts.
+
+A continued run keeps the filters it started with, and `dop resume` takes no `--intake`.
+A continued wave run takes new units by them, also in a pool with `intake: live`.
+`dop run --intake` with other clauses than the waiting wave run started with is refused and names both; the same clauses, or none, continue it.
+`dop wave add` and `dop wave refresh` read the filters of the running wave.
 
 ## dop status
 

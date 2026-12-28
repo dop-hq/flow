@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
     from dopflow.journal import EventJournal, JournalEvent, RunState
+    from dopflow.protocols import Task
 
 DEADLINE_SECONDS = 1.0
 """How long one completer may read, its imports aside, before it gives what it has by then."""
@@ -52,6 +53,8 @@ MAX_HELP = 80
 _VALUE = re.compile(r"\w[\w.,:=+@/-]*")
 # a route may also name the key `*`, dopflow's own for every route
 _ROUTE = re.compile(r"(\*(?==)|\w)[\w.,:=+@/-]*")
+# `--intake` clauses also hold the `!` of `!=`, which no shell expands before `=`
+_FILTER = re.compile(r"\w(?:[\w.,:=+@/-]|!=)*")
 
 # set once `dopflow.completion_shells` answers; Typer's own classes may hand help text to a shell that
 # evaluates it, so they get none from a completer
@@ -156,9 +159,8 @@ def _runs_dir(ctx: typer.Context) -> Path:
 # ------------------------------------------------------------------ completers
 
 
-@_completer("dopflow.plugin", "dopflow.plugins", "dopflow.schema")
-def task_ids(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
-    """The tasks of the board the workflow reads, with their titles."""
+def _board(ctx: typer.Context) -> list[Task]:
+    """The tasks of the board the workflow reads."""
     from dopflow.plugins import build_task_provider
     from dopflow.schema import load_workflow
 
@@ -179,8 +181,45 @@ def task_ids(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
         tasks_path=_typed_path(ctx, "tasks"),
         repo=repo.resolve(),
     )
-    for task in provider.list_tasks() if provider is not None else []:
+    return provider.list_tasks() if provider is not None else []
+
+
+@_completer("dopflow.plugin", "dopflow.plugins", "dopflow.schema")
+def task_ids(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
+    """The tasks of the board the workflow reads, with their titles."""
+    for task in _board(ctx):
         yield task.id, task.title
+
+
+@_completer("dopflow.plugin", "dopflow.plugins", "dopflow.schema", "dopflow.rules", value=_FILTER)
+def intake_filters(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
+    """`--intake <field>=<value>,...`, the last clause one part at a time: the key with its operator,
+    then a value the board holds for it."""
+    from dopflow.rules import CANONICAL_FILTER_KEYS, filter_values, split_clause
+
+    done, comma, clause = incomplete.rpartition(",")
+    done += comma
+    board = _board(ctx)
+
+    def expressible(part: str) -> bool:
+        return "," not in part and _VALUE.fullmatch(part) is not None
+
+    parts = split_clause(clause)
+    if parts is not None:
+        key, op, _ = parts
+        for value in sorted({v for task in board for v in filter_values(task, key)}):
+            if expressible(value):
+                yield f"{done}{key}{op}{value}", "value on the board"
+        return
+    meta = {k for task in board for k, v in task.meta.items() if v is not None and not isinstance(v, dict)}
+    for key in [*CANONICAL_FILTER_KEYS, *sorted(meta.difference(CANONICAL_FILTER_KEYS))]:
+        if not expressible(key) or "=" in key:
+            continue
+        what = "task field" if key in CANONICAL_FILTER_KEYS else "task metadata"
+        if not clause.endswith("!"):
+            yield f"{done}{key}=", what
+        if clause.endswith("!") or clause == key:
+            yield f"{done}{key}!=", what
 
 
 @_completer("dopflow.journal")

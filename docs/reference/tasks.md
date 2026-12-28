@@ -103,6 +103,47 @@ Writing `blocked` sets the mapped status, else adds the label, else fails naming
 `dop plan` selects the first admitted task and lists why each other one is skipped.
 A fresh `dop run --only` of a task the intake refuses stops before acquiring a lane; a resumed run is not checked.
 
+### Narrowing the intake with `--intake`
+
+`dop plan` and `dop run` take `--intake <field>=<value>` and `--intake <field>!=<value>`, which narrow the workflow's `intake:` for that command.
+
+```bash
+dop plan --intake milestone=m-0 --intake label!=host
+dop run --intake milestone=m-0,label!=host
+```
+
+A task is taken up only when the workflow's `intake:` admits it and it meets every clause, so a filter never admits more: `--intake status=todo` takes nothing where `intake.status` is `[ready]`.
+
+```mermaid
+flowchart LR
+    B[board tasks] --> W{"intake: admits?"}
+    W -->|no| S[skipped]
+    W -->|yes| F{"meets every --intake clause?"}
+    F -->|no| S
+    F -->|yes| C[candidate]
+    C --> U[units, start rules]
+```
+
+- `status`, `kind`, `tier`, `parent`: the task's canonical status, kind, tier and parent task ID.
+- `label`, `labels`: the task's labels.
+- any other key: the entry of that name in the task's metadata, as the provider fills it, such as `milestone` or `priority` of `backlog-md`.
+- `=` on a single value is equality, on a list it is membership; `!=` is the negation of both.
+- Matching is exact and case-sensitive; a number or boolean in the metadata reads as `1`, `true` or `false`.
+- A task without the field, or with an empty one, never meets `=` and always meets `!=`.
+
+`--intake` repeats, and a comma separates clauses, so a value cannot hold a comma in either form.
+The first `=` or `!=` of a clause splits it, so a value may hold `=`.
+Blanks around a key and a value are dropped.
+A clause without an operator, with an empty key or with an empty value stops the command before any node runs.
+`--intake` and `--only` exclude each other.
+A key that is no task field and that no task on the board carries is no error, as provider fields differ from task to task; `dop plan` and `dop run` warn and name it.
+
+The filter decides which tasks are candidates and nothing else: dependencies, paths and units work as without it.
+It holds wherever the run asks the intake, so a wave's pools, also one over a declared output such as filed fix tasks, take only tasks that meet it, as do `dop wave add` and `dop wave refresh`.
+`dop plan` names the first unmet clause of a skipped task.
+An interrupted run that `dop run` continues goes on whatever the filter says.
+The filters a run started with are journaled and kept when it is continued ([runs.md](runs.md#intake-filters)).
+
 ## Start rules
 
 An admitted task starts only when its start rules pass:

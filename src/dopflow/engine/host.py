@@ -47,7 +47,7 @@ if TYPE_CHECKING:
         WorkspaceProvider,
     )
     from dopflow.routing import PolicyRouter
-    from dopflow.rules import Rules
+    from dopflow.rules import IntakeFilter, Rules
     from dopflow.schema import ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
     from dopflow.slots import MachineSlots
     from dopflow.terminal import Terminal
@@ -71,6 +71,7 @@ class EngineHost:
         on_harness_switch: HarnessSwitchMode | None
         order: PoolOrder | None
         intake_mode: PoolIntake | None
+        intake_filters: tuple[IntakeFilter, ...]
         concurrency: int | None
         sandbox: SandboxProvider | None
         notifiers: list[Notifier]
@@ -100,6 +101,7 @@ class EngineHost:
         def _get_harness(self, name: str) -> RunnerAdapter: ...
         def actor(self) -> Actor | None: ...
         def _continuing(self, journal: EventJournal) -> Self: ...
+        def _with_intake(self, intake_filters: tuple[IntakeFilter, ...]) -> Self: ...
         def _commit_board(self, reason: str, *, scope: CommitScope = "run") -> None: ...
         def _module_fingerprint(
             self,

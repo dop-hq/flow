@@ -119,6 +119,7 @@ dop plan [OPTIONS] [workflow]
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--base-ref`: Git base ref for worktree inspection
+- `--intake`: For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or <field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable
 
 ## `dop run`
 
@@ -149,6 +150,7 @@ dop run [OPTIONS] [workflow]
 - `--log`: Print each journal event live, one line each: node start with runner, model and session log path; completion with duration, tokens, cost and outputs; failures, denials, edges taken. The runner's own stream stays in the session log file named on the node's start line. Outputs print as summaries, paths relative to the run directory, lines cut to the terminal width.
 - `--log-full`: Like --log, but print declared outputs whole as JSON and never cut a line.
 - `--detach`: Start the scheduler in a new session, without a terminal and with stdin closed, print its pid and log file and return once it has registered; the scheduler keeps running when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log.
+- `--intake`: For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or <field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable
 
 ## `dop resume`
 

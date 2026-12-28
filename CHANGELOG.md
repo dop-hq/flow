@@ -10,6 +10,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 - The unit rows of `dop status --json` hold the `account`, `harness`, `model` and `effort` of the current attempt.
   Migration: none; the keys are added to the rows.
+- `dop plan` and `dop run` take `--intake <field>=<value>` and `<field>!=<value>`, repeatable and comma-separated, which narrow the workflow's `intake:` by task fields and task metadata, with shell completion.
+  `run_started` journals them as `intake_filters`, and a continued run keeps them.
+  `RunStartedEvent` gains `intake_filters` and `CONTRACT_VERSION` is `4.8` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.7` keep loading.
+  Migration: none.
 - `dop session outline <run_id>` prints every attempt of a run, agent and exec steps alike, as one JSON outline of Input, Session and Output.
   The `dop init` manifest and `examples/yard-tui.toml` open it on the key `L` of the Scheduler and Runs views.
   Migration: add the action to an existing manifest.

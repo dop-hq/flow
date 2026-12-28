@@ -189,10 +189,18 @@ class _Fish(FishComplete):
 
 
 class _PowerShell(PowerShellComplete):
+    """PowerShell splits an argument at a comma: the word it passes is only what follows the last
+    one, empty right after it, and only that part is replaced by a candidate."""
+
     def complete(self) -> str:
-        args, incomplete = self.get_completion_args()
+        args, word = self.get_completion_args()
+        incomplete, cut = word, 0
+        words, _ = _split(os.environ.get("_TYPER_COMPLETE_ARGS", ""))
+        last = words[-1] if words else ""
+        if last.endswith(word) and last[: len(last) - len(word)].endswith(","):
+            args, incomplete, cut = words[1:-1], last, len(last) - len(word)
         lines = _lines(self, args, incomplete)
-        return "\n".join(f"{value}:::{text or ' '}" for value, text in lines)
+        return "\n".join(f"{value[cut:]}:::{text or ' '}" for value, text in lines)
 
 
 def register_scripts() -> None:

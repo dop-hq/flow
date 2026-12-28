@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from dopflow.journal import EventJournal, JournalEvent, PoolPass
     from dopflow.protocols import Notifier, SandboxProvider, Task, TaskProvider, WorkspaceProvider
     from dopflow.routing import PolicyRouter
-    from dopflow.rules import Rules
+    from dopflow.rules import IntakeFilter, Rules
     from dopflow.scheduler import SchedulerOutcome
     from dopflow.schema import PolicySpec, RouteOverride, WorkflowSpec
     from dopflow.session_view import SessionStart
@@ -853,6 +853,54 @@ def diagram(
         typer.echo(rendered, nl=False)
 
 
+IntakeOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--intake",
+        help=(
+            "For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or "
+            "<field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the "
+            "board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable"
+        ),
+        autocompletion=completion.intake_filters,
+    ),
+]
+
+
+def _intake_option(values: list[str] | None, only: str | None) -> tuple[IntakeFilter, ...]:
+    """The clauses of `--intake`; exits when one is malformed or `--only` is given too."""
+    if not values:
+        return ()
+    from dopflow.rules import parse_intake_filters
+
+    if only is not None:
+        err_console.print("[red]refused:[/red] --intake and --only exclude each other: --only names one task")
+        raise typer.Exit(code=1)
+    try:
+        return parse_intake_filters(values)
+    except ValueError as exc:
+        err_console.print(f"[red]refused:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+
+
+def _warn_unknown_intake_keys(filters: Sequence[IntakeFilter], provider: TaskProvider | None) -> None:
+    """Name each key of `--intake` that is no task field and that no task on the board carries."""
+    if not filters or provider is None:
+        return
+    from dopflow.rules import unknown_filter_keys
+
+    try:
+        board = provider.list_tasks()
+    except Exception:  # noqa: BLE001 - the command that follows reports a board it cannot read
+        return
+    for key in unknown_filter_keys(filters, board):
+        err_console.print(
+            f"[yellow]warning:[/yellow] --intake: no task on the board carries '{escape(key)}'",
+            highlight=False,
+            soft_wrap=True,
+        )
+
+
 def _running(board: list[Task]) -> list[Task]:
     """Tasks `dop plan` treats as running: those the board shows `in_progress`."""
     return [t for t in board if t.status == "in_progress"]
@@ -949,6 +997,7 @@ def plan(
     base_ref: Annotated[
         str, typer.Option("--base-ref", help="Git base ref for worktree inspection")
     ] = "HEAD",
+    intake: IntakeOption = None,
 ) -> None:
     """Strictly read-only preview of accounts, quotas, experiment arm, planned nodes and worktree."""
     from dopflow.engine import build_plan
@@ -957,11 +1006,12 @@ def plan(
     from dopflow.moves import moved_tasks
     from dopflow.plugins import build_task_provider, loaded_adapters
     from dopflow.protocols import CONTRACT_VERSION, Task
-    from dopflow.rules import select_tasks, start_order, waiting_tasks
+    from dopflow.rules import filtered, select_tasks, start_order, waiting_tasks
     from dopflow.sandboxes import NO_SANDBOX
     from dopflow.scheduler import lane_count
     from dopflow.schema import load_workflow
     from dopflow.unit_plan import describe as describe_packages
+    filters = _intake_option(intake, only)
     console.print("Preview: a simulated start, nothing runs from this command.", highlight=False, soft_wrap=True)
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     try:
@@ -983,7 +1033,8 @@ def plan(
     _warn_deprecated_policy(pol)
     _warn_unused_routes(wf, pol, override)
 
-    rules = wf.rules()
+    rules = filtered(wf.rules(), filters)
+    _warn_unknown_intake_keys(filters, task_provider)
     router = _policy_router(pol, override)
     lanes, lanes_source = lane_count(wf, router, harness, concurrency=concurrency)
     # a live scheduler's lanes and units decide what starts next, as in its own pick: its running
@@ -1064,6 +1115,12 @@ def plan(
     )
 
     console.print(f"[bold]Workflow:[/bold] {escape(report.workflow)} (entry={escape(report.entry)})")
+    if filters:
+        console.print(
+            f"[bold]Intake filters (--intake):[/bold] {escape(', '.join(map(str, filters)))}",
+            highlight=False,
+            soft_wrap=True,
+        )
     if wf.is_wave:
         if concurrency is not None:
             pool_n, pool_source = lane_count(wf, router, harness, concurrency=concurrency)
@@ -1443,6 +1500,7 @@ def run(
             ),
         ),
     ] = False,
+    intake: IntakeOption = None,
 ) -> None:
     """Run a workflow: one task with --only, otherwise every task the intake admits, in parallel lanes.
 
@@ -1479,6 +1537,7 @@ def run(
     from dopflow.ownership import OwnedElsewhere
     from dopflow.plugins import build_task_provider
     from dopflow.schema import load_workflow
+    filters = _intake_option(intake, only)
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     if order is not None and not _is_wave_workflow(workflow):
         err_console.print("[red]refused:[/red] --order applies to a wave run; this workflow has no pool step")
@@ -1519,6 +1578,7 @@ def run(
             land=not no_land,
             resume=False,
             accept_changes=accept_changes,
+            intake_filters=filters,
         )
         return
     if only is None:
@@ -1545,6 +1605,7 @@ def run(
                 log_full=log_full,
                 no_land=no_land,
                 accept_changes=accept_changes,
+                intake_filters=filters,
             )
             return
         _schedule(
@@ -1565,6 +1626,7 @@ def run(
             pick_new=True,
             land=not no_land,
             accept_changes=accept_changes,
+            intake_filters=filters,
         )
         return
     try:
@@ -1997,6 +2059,7 @@ def _run_wave(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     accept_changes: bool = False,
+    intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
     """`dop run` or `dop resume` on a wave workflow: one wave run, new or continued, printed with
     each unit's end. With `resume`, a new wave never starts."""
@@ -2025,10 +2088,12 @@ def _run_wave(
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
     _warn_unused_routes(wf, pol, override)
+    _warn_unknown_intake_keys(intake_filters, task_provider)
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
         router=_policy_router(pol, override),
+        intake_filters=intake_filters,
         tasks=task_provider,
         workspace=workspace,
         workflow_dir=workflow.resolve().parent,
@@ -2191,6 +2256,7 @@ def _schedule(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     accept_changes: bool = False,
+    intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
     import asyncio
 
@@ -2200,11 +2266,13 @@ def _schedule(
         workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
         allow_harnesses=allow_harnesses, resume_in=None if pick_new else runs_dir,
     )
+    _warn_unknown_intake_keys(intake_filters, task_provider)
     router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses))
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
         router=router,
+        intake_filters=intake_filters,
         tasks=task_provider,
         workspace=workspace,
         workflow_dir=workflow.resolve().parent,
@@ -2296,6 +2364,7 @@ def _start_detached(
     no_land: bool,
     accept_changes: bool = False,
     kinds: Sequence[bool] = (False,),
+    intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
     """Start `dop <command>` with --log as a scheduler in a new session and print its pid and log file.
 
@@ -2312,7 +2381,7 @@ def _start_detached(
     # a setup the scheduler refuses fails here, not only in the log; a resume checks each of `kinds`
     interactive_steps: list[tuple[str, str, str]] = []
     for wave in kinds if command == "resume" else (False,):
-        wf, *_ = _scheduler_setup(
+        wf, _, task_provider, *_ = _scheduler_setup(
             workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
             allow_harnesses=allow_harnesses, resume_in=runs_dir if command == "resume" else None, wave=wave,
             waiting=True,
@@ -2322,6 +2391,8 @@ def _start_detached(
             err_console.print(f"[red]run refused:[/red] {escape(refusal)}", highlight=False, soft_wrap=True)
             raise typer.Exit(code=1)
         interactive_steps += [step for step in wf.interactive_steps() if step not in interactive_steps]
+    if intake_filters:  # `dop run` only, which sets up one kind
+        _warn_unknown_intake_keys(intake_filters, task_provider)
     # the setup reads one run's settings per kind, yet each run outside a wave goes on with its own workflow
     for wf in resumable_workflows(runs_dir, workflow) if command == "resume" else ():
         interactive_steps += [step for step in wf.interactive_steps() if step not in interactive_steps]
@@ -2373,6 +2444,8 @@ def _start_detached(
         argv += ["--route", entry]
     for name in allow_harnesses or []:
         argv += ["--allow-harness", name]
+    for clause in intake_filters:
+        argv += ["--intake", str(clause)]
     if no_land:
         argv.append("--no-land")
     if accept_changes:
@@ -3002,6 +3075,14 @@ def _wave_workflow(journal: EventJournal, workflow: Path | None) -> tuple[Path, 
     return path, load_workflow(path)
 
 
+def _wave_rules(journal: EventJournal, wf: WorkflowSpec) -> Rules:
+    """The rules the running wave of `journal` takes tasks in by: those of `wf`, narrowed by the
+    `--intake` filters the wave started with."""
+    from dopflow.rules import filtered, parse_intake_filters
+
+    return filtered(wf.rules(), parse_intake_filters(journal.reconstruct().intake_filters))
+
+
 @wave_app.command("add")
 def wave_add(
     task_id: Annotated[str, typer.Argument(help="Task id whose unit to add to the running pool", autocompletion=completion.task_ids)],
@@ -3031,7 +3112,7 @@ def wave_add(
         if task_provider is None:
             raise ValueError("the workflow reads no task board")
         task = task_provider.get_task(task_id)
-        rules = wf.rules()
+        rules = _wave_rules(journal, wf)
         if (reason := rules.intake(task)) is not None:
             raise ValueError(f"the intake does not admit {task.id}: {reason}")
         admitted, _ = select_tasks(task_provider.list_tasks(), rules)
@@ -3097,7 +3178,7 @@ def wave_refresh(
         task_provider = build_task_provider(wf, workflow_path=wf_path, tasks_path=tasks, repo=repo.resolve())
         if task_provider is None:
             raise ValueError("the workflow reads no task board")
-        rules = wf.rules()
+        rules = _wave_rules(journal, wf)
         admitted, _ = select_tasks(task_provider.list_tasks(), rules)
         ended = {
             u: pool.unit_tasks.get(u, [u])

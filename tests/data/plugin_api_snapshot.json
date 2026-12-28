@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.7",
+  "contract_version": "4.8",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -1703,6 +1703,11 @@
           "default": "'run_started'",
           "required": false,
           "type": "typing.Literal['run_started']"
+        },
+        "intake_filters": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
         },
         "only_task": {
           "default": "None",
