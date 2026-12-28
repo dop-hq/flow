@@ -230,6 +230,7 @@ A resumed run reads the decisions back in order and evaluates a `when` only wher
 The next attempt of a step that parked the run, or of a node that failed a resumed wave, decides anew every `when` and `switch` decided after the earlier attempt started.
 
 Each live board write from an agent session through `dop board` ([tasks.md](tasks.md#agent-board-channel)) journals a `board_write` event (`node_id`, `task_id`, `attempt`, `op`, `target_task_id`, `request_key`, `result`, `labels_dropped`, `ok` and `error` when failed).
+`dop board search` and `dop board show` are reads and journal nothing.
 When an interrupted execution resumes, the broker matches incoming requests by `op` and `request_key` against the execution's successful `board_write` events and returns the recorded `result` without repeating the write on the board.
 
 When a new run starts a task under `rounds.across_runs: keep` (the default), it reads only the latest run recorded in the task's `runs` list (`Task.runs`) and never scans every journal.

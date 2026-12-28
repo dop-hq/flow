@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -18,6 +19,7 @@ from dopflow.plugin import (
     ChecklistItem,
     CommitScope,
     CreatedTask,
+    DoneTasks,
     StatusRule,
     Task,
     TaskSpec,
@@ -29,6 +31,9 @@ if TYPE_CHECKING:
 
 BacklogCommand = Callable[[Sequence[str], Path], str]
 """Runs `backlog <args>` in the board root and returns stdout (raises on failure)."""
+
+
+log = logging.getLogger(__name__)
 
 
 class BacklogError(RuntimeError):
@@ -349,7 +354,7 @@ class BacklogMdProvider:
     """`TaskProvider` over a Backlog.md board."""
 
     name = "backlog-md"
-    contract_version = "4.8"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.9"  # dopflow.plugin contract this adapter is built against
     options_model: ClassVar[type[BaseModel]] = BacklogMdOptions
 
     @classmethod
@@ -483,6 +488,23 @@ class BacklogMdProvider:
         if milestone := q.get("milestone"):
             out = [t for t in out if t.meta.get("milestone") == milestone]
         return out
+
+    def list_done_tasks(self) -> DoneTasks:
+        """The tasks in `completed/` and the done ones in `archive/tasks/`, read from the files at
+        each call and kept nowhere. A file that does not read as a task is counted as unread."""
+        done: list[Task] = []
+        unread = 0
+        for directory, archived in ((("completed",), False), (("archive", "tasks"), True)):
+            for path in self._task_files_in(self.board_dir.joinpath(*directory)):
+                try:
+                    task = self._read_task(path)
+                except _UNREADABLE as exc:
+                    log.warning("cannot read %s: %s", path, exc)
+                    unread += 1
+                    continue
+                if not archived or task.status == "done":
+                    done.append(task)
+        return DoneTasks(tasks=done, unread=unread)
 
     def get_task(self, task_id: str) -> Task:
         key = self._id_key(task_id)

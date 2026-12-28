@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.8"
+CONTRACT_VERSION = "4.9"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -343,6 +343,14 @@ class RouteDecision(BaseModel):
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+class DoneTasks(BaseModel):
+    """What `TaskProvider.list_done_tasks` found outside `list_tasks`: the done `tasks`, and in
+    `unread` how many it could not read."""
+
+    tasks: list[Task] = Field(default_factory=list)
+    unread: int = 0
+
+
 class StatusRule(Protocol):
     """Maps a board's own status and labels to a `CanonicalStatus`.
 
@@ -368,7 +376,11 @@ class TaskProvider(Protocol):
     the writes made since the last call under version control, `reason` naming the run they belong
     to and `scope` (`"run"`, `"unit"` or `"wave"`) saying whether a standalone run, a wave's unit
     run or a wave run ended; the engine calls it once when each run ends, however it ends, passes
-    `scope` when the method accepts it, and a failure only logs a warning."""
+    `scope` when the method accepts it, and a failure only logs a warning. `list_done_tasks()`
+    (optional) returns `DoneTasks`: the done tasks the board keeps outside `list_tasks`, none for a
+    board that keeps none, and the number it could not read; `dop board search` reads them, and without the method it says that done tasks
+    were not searched. It only reads: the tasks it returns never show up in `list_tasks`, and it
+    may be called while another thread writes to the board."""
 
     name: str
     contract_version: str

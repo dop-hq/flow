@@ -439,7 +439,7 @@ dop wave move [OPTIONS] {task_id}
 
 ## `dop board`
 
-Write to the task board through the running dopflow engine (needs DOP_SOCKET).
+Search, show and write the task board through the running dopflow engine (needs DOP_SOCKET).
 
 ```text
 dop board [OPTIONS] COMMAND [ARGS]...
@@ -500,6 +500,28 @@ dop board label [OPTIONS]
 - `--add, -a`: Label to add (repeatable)
 - `--remove, -r`: Label to remove (repeatable)
 - `--task, -t`: Target task ID (default: the session's task)
+- `--json`: Print the result as JSON
+
+### `dop board search`
+
+Search the board's tasks through the running engine: ID, title and status, open ones first.
+
+```text
+dop board search [OPTIONS] {words}...
+```
+
+- `words`: Words a task's ID, title or description all hold
+- `--json`: Print the result as JSON
+
+### `dop board show`
+
+Show a task's description, criteria and rulings through the running engine.
+
+```text
+dop board show [OPTIONS] {ID}
+```
+
+- `task_id`: Task ID
 - `--json`: Print the result as JSON
 
 ## `dop session`

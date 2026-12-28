@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import yaml
 
-from dopflow.plugin import CanonicalStatus, CreatedTask, Task, TaskSpec
+from dopflow.plugin import CanonicalStatus, CreatedTask, DoneTasks, Task, TaskSpec
 
 if TYPE_CHECKING:
     from dopflow.plugin import TaskProviderWorkflow
@@ -35,7 +35,7 @@ class YamlTaskProvider:
     """File-backed TaskProvider reading/writing a simple `tasks.yaml` list."""
 
     name = "yaml"
-    contract_version = "4.8"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.9"  # dopflow.plugin contract this adapter is built against
     capabilities: ClassVar[set[str]] = {"can_create", "can_sync"}
 
     def __init__(self, path: Path) -> None:
@@ -101,6 +101,10 @@ class YamlTaskProvider:
         if label := q.get("label"):
             out = [t for t in out if label in t.labels]
         return out
+
+    def list_done_tasks(self) -> DoneTasks:
+        """None: the file holds every task, done ones included."""
+        return DoneTasks()
 
     def get_task(self, task_id: str) -> Task:
         for t in self._tasks:

@@ -68,7 +68,7 @@ wave_app = typer.Typer(
 app.add_typer(wave_app, name="wave")
 board_app = typer.Typer(
     name="board",
-    help="Write to the task board through the running dopflow engine (needs DOP_SOCKET).",
+    help="Search, show and write the task board through the running dopflow engine (needs DOP_SOCKET).",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -334,7 +334,7 @@ def _send_board(sock: str, req: BoardRequest) -> BoardResponse:
         err_console.print(str(exc), markup=False, soft_wrap=True)
         raise typer.Exit(code=1) from exc
     if not reply.ok:
-        err_console.print(reply.error or "board write failed", markup=False, soft_wrap=True)
+        err_console.print(reply.error or "board request failed", markup=False, soft_wrap=True)
         raise typer.Exit(code=1)
     return reply
 
@@ -505,6 +505,75 @@ def board_label(
         typer.echo(json.dumps({**reply.result, "replayed": reply.replayed}, ensure_ascii=False))
     else:
         typer.echo(f"updated labels on {reply.result['task_id']}")
+
+
+@board_app.command("search")
+def board_search(
+    words: Annotated[list[str], typer.Argument(help="Words a task's ID, title or description all hold")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
+) -> None:
+    """Search the board's tasks through the running engine: ID, title and status, open ones first."""
+    from pydantic import ValidationError
+
+    from dopflow.board import SearchRequest
+    sock = _require_board_socket()
+    try:
+        req = SearchRequest(words=words)
+    except ValidationError as exc:
+        err_console.print(_validation_message(exc), markup=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+    result = _send_board(sock, req).result
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    for task in result["tasks"]:
+        typer.echo(f"{task['id']}  {task['status']}  {task['title']}")
+    if result["left_out"]:
+        typer.echo(f"{result['left_out']} more matching tasks left out")
+    if result["done_unread"]:
+        typer.echo(f"{result['done_unread']} done tasks could not be read and were not searched")
+    if not result["done_searched"]:
+        typer.echo("done tasks were not searched")
+
+
+def _indented(text: str, by: str = "  ") -> str:
+    """`text` with `by` in front of every line that is not empty."""
+    return "\n".join(by + line if line else line for line in text.split("\n"))
+
+
+@board_app.command("show")
+def board_show(
+    task_id: Annotated[str, typer.Argument(metavar="ID", help="Task ID")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
+) -> None:
+    """Show a task's description, criteria and rulings through the running engine."""
+    from pydantic import ValidationError
+
+    from dopflow.board import ShowRequest
+    sock = _require_board_socket()
+    try:
+        req = ShowRequest(task_id=task_id)
+    except ValidationError as exc:
+        err_console.print(_validation_message(exc), markup=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+    result = _send_board(sock, req).result
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    # only dopflow's own lines start at column 0, so the board's text cannot pass for a section
+    typer.echo(f"{result['id']}  {result['status']}  {result['title']}")
+    if result["description"]:
+        typer.echo(f"\nDescription:\n{_indented(result['description'])}")
+    if result["criteria"]:
+        typer.echo("\nCriteria:")
+        for item in result["criteria"]:
+            first, *rest = item["text"].split("\n")
+            typer.echo(f"  #{item['number']} [{'x' if item['checked'] else ' '}] {first}")
+            if rest:
+                typer.echo(_indented("\n".join(rest), "    "))
+    if result["rulings"]:
+        typer.echo("\nRulings:")
+        typer.echo("\n\n".join(_indented(ruling) for ruling in result["rulings"]))
 
 
 @app.command("schema")

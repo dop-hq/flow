@@ -898,3 +898,23 @@ def test_another_refused_write_still_fails(tmp_path: Path) -> None:
     provider = BacklogMdProvider(root, rules=FakeStatusRule(), command=refused)
     with pytest.raises(BacklogError, match="Unchecked"):
         provider.set_status("TASK-1", "done", owner="lane-1")
+
+
+def test_list_done_tasks_reads_completed_and_archived_done_tasks_and_leaves_list_tasks(tmp_path: Path) -> None:
+    board = tmp_path / "backlog"
+    for folder, num, status in (
+        ("tasks", 1, "To Do"),
+        ("completed", 2, "Done"),
+        ("archive/tasks", 3, "Done"),
+        ("archive/tasks", 4, "To Do"),
+    ):
+        (board / folder).mkdir(parents=True, exist_ok=True)
+        (board / folder / f"task-{num} - t.md").write_text(
+            f"---\nid: TASK-{num}\ntitle: t{num}\nstatus: {status}\n---\n", encoding="utf-8"
+        )
+    (board / "completed" / "task-5 - broken.md").write_text("---\nid: [\n---\n", encoding="utf-8")
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule())
+    done = provider.list_done_tasks()
+    assert [t.id for t in done.tasks] == ["TASK-2", "TASK-3"]
+    assert done.unread == 1
+    assert [t.id for t in provider.list_tasks()] == ["TASK-1"]

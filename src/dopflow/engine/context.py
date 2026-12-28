@@ -22,6 +22,7 @@ from dopflow.journal import EventJournal, attempt_ref
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.prompt_files import PLACEHOLDER, prompt_files
 from dopflow.protocols import ChecklistItem, Task, Workspace
+from dopflow.rulings import rulings
 from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec
 from dopflow.unit_plan import details_of
 
@@ -31,19 +32,6 @@ _SNAPSHOT_REF = re.compile(r"\{\{\s*snapshots\.([A-Za-z0-9_-]+)\s*\}\}")
 
 
 _REQUIRES_LLM = re.compile(r"^llm\((.+)\)$", re.IGNORECASE)
-
-
-_RULING_START = re.compile(r"(?:Ruling|Operator)\b")
-
-
-def _rulings(notes: Any) -> list[str]:
-    """The ruling paragraphs of a task's notes (`meta["notes"]`, one string or a list of notes):
-    each blank-line separated paragraph that starts with `Ruling` or `Operator` (case-sensitive)."""
-    if not notes:
-        return []
-    texts = [notes] if isinstance(notes, str) else [str(n) for n in notes]
-    paragraphs = (p.strip() for text in texts for p in re.split(r"\n\s*\n", text))
-    return [p for p in paragraphs if _RULING_START.match(p)]
 
 
 def prompt_bases(mod: ModuleSpec, dirs: Sequence[Path], cwd: Path | None) -> tuple[Path, ...]:
@@ -651,7 +639,7 @@ class ContextMixin(EngineHost):
                         "title": task.title,
                         "description": task.description,
                         "criteria": [c.text for c in task.criteria],
-                        "rulings": _rulings(task.meta.get("notes")),
+                        "rulings": rulings(task.meta.get("notes")),
                     }
                 )
         return found

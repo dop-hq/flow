@@ -349,7 +349,7 @@ A created task passes the [intake](#intake) like any other before a run takes it
 ## Agent board channel
 
 During an agent session, the engine runs a local board broker on a private Unix domain socket and passes its path in `$DOP_SOCKET`.
-The agent writes to the board through `"$DOP_BIN" board …`, so sessions stay independent of any board CLI or provider environment variable ([ADR-0001](../adr/0001-architecture.md) P5).
+The agent reads and writes the board through `"$DOP_BIN" board …`, so sessions stay independent of any board CLI or provider environment variable ([ADR-0001](../adr/0001-architecture.md) P5).
 
 ```mermaid
 sequenceDiagram
@@ -375,6 +375,23 @@ Available subcommands (each accepts `--json` to print the full JSON response):
 - `dop board comment <text|-> [--task <id>]`: posts a comment through `TaskProvider.add_comment` on the session's task or `--task`.
 - `dop board note <text|-> [--task <id>]`: appends a note through `TaskProvider.append_note` without changing the task's status or labels; fails on a provider without `append_note`.
 - `dop board label [--add <label>] [--remove <label>] [--task <id>]`: edits labels through `TaskProvider.edit_labels`; at least one `--add` or `--remove` is required.
+
+Two subcommands read the board, from any access level:
+
+- `dop board search <words…>`: prints ID, status and title of the tasks whose ID, title and description together hold every word, case aside; the words are plain text, not a pattern.
+  Open tasks come first, at most 50 are printed, and a last line says how many matches were left out.
+  No match prints no task and exits 0.
+- `dop board show <id>`: prints the task with its description, acceptance criteria and [rulings](workflow.md#what-each-side-of-a-wave-reads); of the notes it prints nothing else.
+  The board's text is indented under the headings `Description:`, `Criteria:` and `Rulings:`, so it cannot pass for a section of its own.
+  An unknown ID exits 1 with one line.
+  An ID holding `/`, `\`, a space or a control character is looked up among the tasks search covers and is never passed to `get_task`.
+
+Both answer from `TaskProvider`, print without control characters, journal nothing, take no board lock and do not sync the board.
+Search covers the tasks of `list_tasks` and, through the optional `TaskProvider.list_done_tasks`, the done tasks a board keeps elsewhere, which never join the tasks of a run.
+`backlog-md` answers it with `completed/` and the done tasks of `archive/tasks/`; `yaml` holds every task in `list_tasks`.
+A last line says how many done tasks could not be read, such as a file that does not parse.
+With a provider without `list_done_tasks`, search says that done tasks were not searched.
+`show` reads through `get_task`.
 
 A wave step has no task of its own, so `comment`, `note` and `label` require `--task` there while `create` works as usual.
 The engine serialises all board writes across parallel lanes through one engine-wide lock so concurrent lanes produce no lost or interleaved writes.

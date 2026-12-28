@@ -30,6 +30,7 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - Task
         - TaskSpec
         - CreatedTask
+        - DoneTasks
         - Workspace
         - FileChange
         - LaneDiff

@@ -9,6 +9,9 @@ event and returns the provider's result (such as the real ID of a created task).
 On resume of an interrupted execution (or after an account-limit retry), the broker loads the
 execution's already-journaled successful `board_write` events and returns their recorded results
 without calling the `TaskProvider` again, so a resumed session does not repeat journaled writes.
+
+`board search|show` are reads: the broker answers them from the `TaskProvider` without the board
+lock and without a journal event.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import selectors
 import shutil
 import socket
@@ -38,12 +42,19 @@ from pydantic import (
 )
 
 from dopflow.journal import BoardWriteEvent, EventJournal
-from dopflow.protocols import CreatedTask, TaskProvider, TaskSpec
+from dopflow.plain_console import printable
+from dopflow.protocols import CreatedTask, DoneTasks, Task, TaskProvider, TaskSpec
+from dopflow.rulings import rulings
 
 SOCKET_ENV = "DOP_SOCKET"
 """Environment variable naming the running session's board broker Unix domain socket."""
 
 _MAX_MESSAGE_BYTES = 1_048_576
+_MAX_MATCHES = 50
+# terminal escapes aside (`printable`), the characters that reorder or break a line in a viewer
+_REORDERING = re.compile("[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
+# an ID a provider could take for a path, or that is more than one word, never reaches `get_task`
+_UNSAFE_ID = re.compile(r"[/\\\s\x00-\x1f\x7f-\x9f]")
 _SERVER_CONN_TIMEOUT_S = 30.0
 _CLIENT_TIMEOUT_S = 150.0
 _UNIX_PATH_LIMIT = 104  # conservative AF_UNIX sun_path ceiling across macOS (104) and Linux (108)
@@ -160,8 +171,36 @@ class LabelRequest(BaseModel):
         return self
 
 
+class SearchRequest(BaseModel):
+    """Broker request for `dop board search`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["search"] = "search"
+    words: list[str]
+
+    @model_validator(mode="after")
+    def _has_a_word(self) -> SearchRequest:
+        self.words = [word for text in self.words for word in text.split()]
+        if not self.words:
+            raise ValueError("search requires at least one word")
+        return self
+
+
+class ShowRequest(BaseModel):
+    """Broker request for `dop board show`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["show"] = "show"
+    task_id: str = Field(min_length=1)
+
+
+ReadRequest = SearchRequest | ShowRequest
+WriteRequest = CreateRequest | CommentRequest | NoteRequest | LabelRequest
+
 BoardRequest = Annotated[
-    CreateRequest | CommentRequest | NoteRequest | LabelRequest,
+    CreateRequest | CommentRequest | NoteRequest | LabelRequest | SearchRequest | ShowRequest,
     Field(discriminator="op"),
 ]
 
@@ -177,7 +216,7 @@ class BoardResponse(BaseModel):
     error: str | None = None
 
 
-def request_key_of(req: BoardRequest, target_task_id: str | None) -> str:
+def request_key_of(req: WriteRequest, target_task_id: str | None) -> str:
     """Canonical sha256 fingerprint of a validated board write request for resume deduplication."""
     if req.key is not None:
         payload: dict[str, Any] = {"op": req.op, "key": req.key}
@@ -194,6 +233,83 @@ def request_key_of(req: BoardRequest, target_task_id: str | None) -> str:
         }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# ------------------------------------------------------------------ reads
+
+
+def _clean(value: str) -> str:
+    """Outside text without control characters; its line breaks stay."""
+    return _REORDERING.sub("", printable(value.replace("\r\n", "\n").replace("\t", " ")))
+
+
+def _line(value: str) -> str:
+    """Outside text as one line without control characters."""
+    return " ".join(_clean(value).split())
+
+
+def _summary(task: Task) -> dict[str, Any]:
+    return {"id": _line(task.id), "title": _line(task.title), "status": task.status}
+
+
+def _listed(tasks: TaskProvider) -> tuple[dict[str, Task], set[str], DoneTasks | None]:
+    """The active tasks and the done ones the board keeps elsewhere, by ID, an active one winning;
+    the IDs only kept elsewhere; and what `list_done_tasks` returned, None without that method."""
+    found = {task.id: task for task in tasks.list_tasks()}
+    list_done = getattr(tasks, "list_done_tasks", None)
+    done: DoneTasks | None = list_done() if list_done is not None else None
+    kept: set[str] = set()
+    for task in done.tasks if done is not None else []:
+        if task.id not in found:
+            found[task.id] = task
+            kept.add(task.id)
+    return found, kept, done
+
+
+def _search(tasks: TaskProvider, words: Sequence[str]) -> dict[str, Any]:
+    """The tasks whose id, title or description holds every one of `words`, case aside: open ones
+    first, at most `_MAX_MATCHES`, `left_out` counting the rest."""
+    found, kept, done = _listed(tasks)
+    wanted = [word.casefold() for word in words]
+    matches = [
+        task
+        for task in found.values()
+        if all(word in f"{task.id}\n{task.title}\n{task.description}".casefold() for word in wanted)
+    ]
+    matches.sort(key=lambda task: task.status == "done" or task.id in kept)
+    return {
+        "tasks": [_summary(task) for task in matches[:_MAX_MATCHES]],
+        "left_out": max(0, len(matches) - _MAX_MATCHES),
+        "done_searched": done is not None,
+        "done_unread": done.unread if done is not None else 0,
+    }
+
+
+def _show(tasks: TaskProvider, task_id: str) -> dict[str, Any]:
+    """One task with its description, criteria and rulings.
+
+    Raises:
+        BoardError: the board holds no task `task_id`.
+    """
+    unknown = BoardError(f"task not found: {_line(task_id)}")
+    if _UNSAFE_ID.search(task_id):
+        listed = _listed(tasks)[0].get(task_id)
+        if listed is None:
+            raise unknown
+        task = listed
+    else:
+        try:
+            task = tasks.get_task(task_id)
+        except KeyError as exc:
+            raise unknown from exc
+    return {
+        **_summary(task),
+        "description": _clean(task.description),
+        "criteria": [
+            {"number": c.number, "text": _clean(c.text), "checked": c.checked} for c in task.criteria
+        ],
+        "rulings": [_clean(r) for r in rulings(task.meta.get("notes"))],
+    }
 
 
 # ------------------------------------------------------------------ broker server
@@ -406,7 +522,20 @@ class BoardBroker:
             req = _REQUEST_ADAPTER.validate_python(payload)
         except ValidationError as exc:
             return BoardResponse(ok=False, error=_format_validation_error(exc))
+        if isinstance(req, SearchRequest | ShowRequest):
+            return self._read(req)
         return self._dispatch(req)
+
+    def _read(self, req: ReadRequest) -> BoardResponse:
+        """Answer a read. It takes no board lock and journals nothing."""
+        if self._tasks is None:
+            return BoardResponse(ok=False, error="no task provider is configured for this run")
+        try:
+            if isinstance(req, SearchRequest):
+                return BoardResponse(ok=True, result=_search(self._tasks, req.words))
+            return BoardResponse(ok=True, result=_show(self._tasks, req.task_id))
+        except Exception as exc:  # noqa: BLE001 - provider errors are returned to the session
+            return BoardResponse(ok=False, error=_line(str(exc)) or type(exc).__name__)
 
     def _resolve_target(self, explicit: str | None, op: str) -> str:
         if explicit is not None:
@@ -424,7 +553,7 @@ class BoardBroker:
                 return self._prior.pop(idx)
         return None
 
-    def _dispatch(self, req: BoardRequest) -> BoardResponse:
+    def _dispatch(self, req: WriteRequest) -> BoardResponse:
         try:
             target = None if isinstance(req, CreateRequest) else self._resolve_target(req.task_id, req.op)
         except BoardError as exc:
@@ -471,7 +600,7 @@ class BoardBroker:
             )
             return BoardResponse(ok=True, result=result, replayed=False)
 
-    def _apply(self, req: BoardRequest, target: str | None) -> tuple[dict[str, Any], str | None, list[str]]:
+    def _apply(self, req: WriteRequest, target: str | None) -> tuple[dict[str, Any], str | None, list[str]]:
         if self._tasks is None:
             raise BoardError("no task provider is configured for this run")
         if isinstance(req, CreateRequest):

@@ -8,6 +8,11 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dop board search <words>` and `dop board show <id>` let a running node, read-only ones included, read the board through the task provider.
+  `TaskProvider` gains the optional `list_done_tasks()`, which returns the new `DoneTasks` and which `backlog-md` and `yaml` implement, and `CONTRACT_VERSION` is `4.9` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.8` keep loading.
+  Migration: none.
+- A note paragraph that starts with `Author ruling` is a ruling, like one that starts with `Ruling` or `Operator`.
+  Migration: none.
 - `dop status` shows the node of a unit that waits for the quota of an account, the reason and when the wait ends, and `dop status --json` gains the optional `quota_wait` of such a unit.
   Migration: none; the key is added to the rows.
 - The unit rows of `dop status --json` hold the `account`, `harness`, `model` and `effort` of the current attempt.

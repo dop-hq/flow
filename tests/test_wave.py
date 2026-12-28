@@ -1118,7 +1118,9 @@ def test_a_landed_task_carries_its_description_and_only_the_ruling_paragraphs_of
         "Plan: build it in two steps.\n\n"
         "Ruling (author, 2026-12-17): one walk per wave,\nheadless.\n\n"
         "Operator, 2026-12-18 (build round): leave the trial open.\n\n"
+        "Author ruling (2026-12-19): keep the dots.\n\n"
         "Rulings are listed elsewhere.\n\n"
+        "Author rulings are pending.\n\n"
         "Built 2026-12-18: the Operator said nothing new."
     )
     tasks = _tasks(
@@ -1133,6 +1135,7 @@ def test_a_landed_task_carries_its_description_and_only_the_ruling_paragraphs_of
     assert one["rulings"] == [
         "Ruling (author, 2026-12-17): one walk per wave,\nheadless.",
         "Operator, 2026-12-18 (build round): leave the trial open.",
+        "Author ruling (2026-12-19): keep the dots.",
     ]
     assert two["rulings"] == ["Ruling: a list", "Operator: of notes"]
     assert three["rulings"] == []

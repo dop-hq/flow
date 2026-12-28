@@ -143,6 +143,15 @@ Preferring `dop output` gives immediate schema feedback while the session can st
 
 Pattern B implements [ADR-0001](../adr/0001-architecture.md) P5 (`dop board`, [Agent board channel](../reference/tasks.md#agent-board-channel)).
 The engine runs a local broker on a private Unix domain socket exposed to each agent session as `$DOP_SOCKET`.
+The session looks up what the board already holds before it creates a task or asks a question:
+
+```bash
+"$DOP_BIN" board search auth schema   # ID, status and title of the matching tasks
+"$DOP_BIN" board show TASK-42         # description, criteria and rulings of one
+```
+
+Both are reads: they journal nothing and work from a `read-only` node ([Agent board channel](../reference/tasks.md#agent-board-channel)).
+
 During the session, the agent calls `"$DOP_BIN" board …` (`create`, `comment`, `note`, `label`) instead of a provider-specific CLI:
 
 ```bash
@@ -165,7 +174,7 @@ Outside a running engine, `dop board` fails with a clear error.
 
 | Concern | Pattern A (`file-tasks`) | Pattern B (`dop board`) |
 |---|---|---|
-| Board operations | Create new tasks from `TaskSpec` drafts | Create, comment, note, and label |
+| Board operations | Create new tasks from `TaskSpec` drafts | Search, show, create, comment, note, and label |
 | When the board mutates | After the session and any review gate pass | Live during the session |
 | Failed or rejected attempt | Leaves the board untouched | Earlier writes already landed on the board |
 | Visibility in `workflow.yaml` / `dop diagram` | Explicit `file-tasks` step (P4) | Implicit inside the agent session |

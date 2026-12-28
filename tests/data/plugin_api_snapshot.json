@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.8",
+  "contract_version": "4.9",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -380,6 +380,21 @@
         "task": {
           "required": true,
           "type": "dopflow.protocols.Task"
+        }
+      },
+      "kind": "model"
+    },
+    "DoneTasks": {
+      "fields": {
+        "tasks": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[dopflow.protocols.Task]"
+        },
+        "unread": {
+          "default": "0",
+          "required": false,
+          "type": "int"
         }
       },
       "kind": "model"
