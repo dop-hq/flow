@@ -311,7 +311,8 @@ A run that waits for a lock or an account's slot shows it in its lane row, such 
 In place of the step time, the row shows how long the wait has lasted, and it shows no session activity or log line until the wait ends.
 Without a running scheduler, the latest run shows the same text on a `Waiting:` line.
 A wait shows only while a process owns the run and ends with the run or its resume.
-It also shows a node that waits for an account's reset ([scheduler.md](scheduler.md)), and every run parked on quota or through an `exec` module's `park_on_exit` with its reason.
+A node that waits for an account's quota shows as [Quota waits](#quota-waits) describes.
+`dop status` also shows every run parked on quota or through an `exec` module's `park_on_exit` with its reason.
 The header counts done units with the failed and the parked ones apart.
 `dop status` also shows the running wave, or else the wave of the latest run (that run, or the wave run that started it): the wave run, whether it runs, and a chain of the wave's pools and its own steps in journal order, such as `build-lanes ✓ 11/13 → verify-after-lanes● 12m`.
 A pool shows its landed units over all its units, a step the marks of the lane breadcrumb (`✓` done, `✗` failed, `⏸` waiting, `●` running) and, from the second attempt, its attempt number, so a repair call such as `wave-repair#1` appears in the chain.
@@ -326,6 +327,18 @@ When unfinished runs exist (runs without `run_completed`), `dop status` lists th
 `dop status` writes nothing.
 Besides the runs directory it reads the machine's slots directory.
 
+### Quota waits
+
+While a run waits for the quota of an account ([scheduler.md](scheduler.md#accounts-quotas-and-limits)), its lane row names the node that waits, the reason and the local time at which the wait is expected to end, such as `build/challenge waiting: parked on agy-claude: 5h quota 87% (>= 80%) · until 17:30`, with the weekday when that is another day.
+In place of the step time, the row shows how long the wait has lasted, and it shows no session activity or log line until the wait ends.
+A wave step outside a pool shows the same in its `wave` row.
+Without a running scheduler, the latest run shows the same text on a `Waiting:` line.
+
+`quota_wait` of a unit in `dop status --json` holds the same: `node_id`, `reason` without control characters and line breaks, `since` and `until` as epoch seconds.
+It is read from the run's last `node_waiting` without `parks_step` that carries a reset time (`resets_at`) or a duration (`wait_seconds`): `since` is the time of that event, `until` its reset time, else `since` plus the duration.
+The wait lasts only while a process owns the run.
+It ends when the node starts, completes or fails, when the run ends or is resumed, and when the run goes on to wait for something else, such as a lock or a free slot of an account.
+
 ### dop status --json
 
 `dop status --json` prints one JSON object once and never redraws, also on a terminal.
@@ -336,7 +349,7 @@ Its keys:
 - `live`: `true` while a scheduler runs, `false` otherwise;
 - `started_at`, `updated_at`, `stopped_at`: UTC times, `null` when unknown;
 - `stop_reason`: why it stopped, `null` while it runs;
-- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started), `account`, `harness`, `model` and `effort` (those of the current attempt at that node, `model` as the runner reported it, else the requested one; each `null` when unknown, as for a step without an agent) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began;
+- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started), `account`, `harness`, `model` and `effort` (those of the current attempt at that node, `model` as the runner reported it, else the requested one; each `null` when unknown, as for a step without an agent) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began, and, only while its run waits for the quota of an account, `quota_wait`: `{node_id, reason, since, until}` ([Quota waits](#quota-waits));
 - `waiting`: the tasks that wait to start, each with `id`, `title` and `reason`;
 - `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, `shared`, utilization and reset time of each window, `blocked`, `reason`, …); with `shared: true`, `active` counts the sessions of every `dop` process on the machine; `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown;
 - `slots`: only while a run on the machine holds one, each account and listed lock with a held slot: `kind` (`account` or `lock`), `name`, `in_use` and `holders`, each with `run_id`, `task_id` and `node_id`.

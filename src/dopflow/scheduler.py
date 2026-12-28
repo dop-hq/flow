@@ -571,7 +571,7 @@ def _unit_json(runs_dir: Path, unit_id: str, info: dict[str, Any]) -> dict[str, 
         state = EventJournal(runs_dir / str(run_id)).reconstruct()
         node = current_node(state)
         route = _route_json(state)
-        waits = _lock_wait_json(runs_dir, str(run_id), state)
+        waits = _wait_json(runs_dir, str(run_id), state)
     return {
         "id": unit_id,
         "title": info.get("title"),
@@ -597,10 +597,15 @@ def _route_json(state: RunState | None) -> dict[str, Any]:
     }
 
 
-def _lock_wait_json(runs_dir: Path, run_id: str, state: RunState) -> dict[str, Any]:
-    """The `lock_wait` key of a unit whose run waits for a lock; no key otherwise."""
-    wait = _status_view.live_lock_wait(runs_dir, run_id, state)
-    return {} if wait is None else {"lock_wait": wait.model_dump()}
+def _wait_json(runs_dir: Path, run_id: str, state: RunState) -> dict[str, Any]:
+    """The `lock_wait` and `quota_wait` keys of a unit whose run waits for a lock or for the quota of
+    an account; no key otherwise."""
+    lock = _status_view.live_lock_wait(runs_dir, run_id, state)
+    quota = _status_view.live_quota_wait(runs_dir, run_id, state)
+    return {
+        **({} if lock is None else {"lock_wait": lock.model_dump()}),
+        **({} if quota is None else {"quota_wait": quota.model_dump()}),
+    }
 
 
 def status_json(runs_dir: Path) -> dict[str, Any]:
@@ -609,7 +614,8 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
     directory (`dopflow.slots`); writes nothing.
 
     Keys: workflow, live, started_at, updated_at, stopped_at, stop_reason, units (id, title,
-    status, lane, run_id, current_node, account, harness, model, effort, error, and `lock_wait` while its run waits for a lock), waiting (id, title, reason) and accounts (`active`
+    status, lane, run_id, current_node, account, harness, model, effort, error, `lock_wait` while its run waits for a lock and
+    `quota_wait` (node_id, reason, since, until) while it waits for an account's quota), waiting (id, title, reason) and accounts (`active`
     of a `shared` one counts every dop process of the machine); `slots` while any run on the machine holds
     one (kind, name, in_use, holders); for a
     running or the latest wave also `wave`: run_id, workflow, status, live, step and pools (node_id,
@@ -687,7 +693,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
                 "current_node": current_node(state),
                 **_route_json(state),
                 "error": state.error,
-                **_lock_wait_json(runs_dir, journal.run_id, state),
+                **_wait_json(runs_dir, journal.run_id, state),
             }
         )
     return {

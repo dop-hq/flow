@@ -3515,6 +3515,8 @@ def status(
         StatusOptions,
         live_footer,
         live_lock_wait,
+        live_quota_wait,
+        quota_wait_text,
         silent_step_warnings,
         slots_in_use,
         slots_text,
@@ -3630,6 +3632,9 @@ def status(
         )
     if lock_wait := live_lock_wait(runs_dir, journal.run_id, state):
         console.print(f"[yellow]Waiting:[/yellow] {escape(lock_wait.text)}", highlight=False, soft_wrap=True)
+    if quota_wait := live_quota_wait(runs_dir, journal.run_id, state):
+        text = quota_wait_text(quota_wait, time.time())
+        console.print(f"[yellow]Waiting:[/yellow] {escape(text)}", highlight=False, soft_wrap=True)
     if state.error:
         console.print(f"[red]Error:[/red] {escape(state.error)}", highlight=False, soft_wrap=True)
     if state.closed_reason:

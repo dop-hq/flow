@@ -303,6 +303,7 @@ class RoutingMixin(EngineHost):
                 probe = await self.router.wait_for_release()
                 continue
             slot_wait.drop()
+            announced_busy = False  # a slot wait after this quota wait is journaled anew
             w = wait_s or 0
             if not announced:
                 journal.append(

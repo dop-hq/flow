@@ -31,6 +31,7 @@ from dopflow.journal import (
     NodeRecord,
     NodeStartedEvent,
     NodeWaitingEvent,
+    QuotaWait,
     ResumeConfigChangedEvent,
     RunClosedEvent,
     RunCompletedEvent,
@@ -359,6 +360,16 @@ def _last_session_line(
 def live_lock_wait(runs_dir: Path, run_id: str, state: RunState) -> LockWait | None:
     """The lock the run `run_id` waits for, or None: a wait lasts only while a process owns the run."""
     return state.lock_wait if state.lock_wait is not None and run_owned(runs_dir, run_id) else None
+
+
+def live_quota_wait(runs_dir: Path, run_id: str, state: RunState) -> QuotaWait | None:
+    """The quota the run `run_id` waits for, or None: a wait lasts only while a process owns the run."""
+    return state.quota_wait if state.quota_wait is not None and run_owned(runs_dir, run_id) else None
+
+
+def quota_wait_text(wait: QuotaWait, now: float) -> str:
+    """The node that waits, why, and the local time at which the wait is expected to end."""
+    return f"{wait.node_id} waiting: {wait.reason} · until {_local_clock(wait.until, now)}"
 
 
 def slots_in_use() -> list[SlotUse]:
@@ -810,12 +821,18 @@ def render_status(
 
     # 3. Active lanes (compact full-width 2-3 line rows: readable at 80 cols and 200 cols alike)
     wave_current = current_record(wave_state) if wave_state is not None else None
+    wave_quota = live_quota_wait(runs_dir, wave_run_id, wave_state) if wave_state is not None else None
     if wave_current is not None and wave_current.status not in {"running", "waiting"}:
         wave_current = None
-    if running or wave_current is not None:
+    if running or wave_current is not None or wave_quota is not None:
         lanes_text_block = Text()
         lanes_text_block.append("Active Lanes", style="bold")
-        if wave_state is not None and wave_current is not None:
+        if wave_quota is not None:
+            lanes_text_block.append("\nwave", style="bold cyan")
+            lanes_text_block.append(f"  {quota_wait_text(wave_quota, now)}", style="yellow")
+            lanes_text_block.append(f" · waiting {_compact_age(max(0, int(now - wave_quota.since)))}", style="dim")
+            lanes_text_block.append(f"\n  └─ run {wave_run_id}", style="dim")
+        elif wave_state is not None and wave_current is not None:
             _append_wave_row(lanes_text_block, runs_dir / wave_run_id, wave_state, wave_current, now, opts, _decoder)
         for unit_id in running:
             info = units[unit_id]
@@ -828,6 +845,18 @@ def render_status(
                 if run_state is not None and isinstance(run_id, str)
                 else None
             )
+            quota = (
+                live_quota_wait(runs_dir, run_id, run_state)
+                if run_state is not None and isinstance(run_id, str)
+                else None
+            )
+            # while the run waits, no step is running: the wait has its own time
+            waits_since = (
+                _age_seconds(wait.since, now) if wait is not None
+                else max(0, int(now - quota.since)) if quota is not None
+                else None
+            )
+            waits = wait is not None or quota is not None
 
             lanes_text_block.append("\n")
             lanes_text_block.append(f"{lane_name}", style="bold cyan")
@@ -840,6 +869,8 @@ def render_status(
                 lanes_text_block.append("starting…", style="dim")
             if wait is not None:
                 lanes_text_block.append(f"  {wait.text}", style="yellow")
+            elif quota is not None:
+                lanes_text_block.append(f"  {quota_wait_text(quota, now)}", style="yellow")
             elif current is not None and current.status == "waiting" and current.waiting_reason:
                 lanes_text_block.append(f"  waiting: {waiting_text(current)}", style="yellow")
 
@@ -851,14 +882,13 @@ def render_status(
                 now,
             )
             lanes_text_block.append(f"  run {run_elapsed}", style="dim")
-            # while the run waits for a lock, no step is running: the wait has its own time
-            node_age = _age_seconds(current.started_at, now) if current is not None and wait is None else None
-            if wait is not None:
-                lanes_text_block.append(f" · waiting {_since(wait.since, now)}", style="dim")
+            node_age = _age_seconds(current.started_at, now) if current is not None and not waits else None
+            if waits:
+                lanes_text_block.append(f" · waiting {_compact_age(waits_since)}", style="dim")
             elif node_age is not None:
                 lanes_text_block.append(f" · step {_compact_age(node_age)}", style="dim")
 
-            if wait is None and current is not None and current.node_type == "agent" and current.status == "running":
+            if not waits and current is not None and current.node_type == "agent" and current.status == "running":
                 log_age = _session_log_age_seconds(runs_dir / run_id, current, now) if isinstance(run_id, str) else None
                 if log_age is not None:
                     lanes_text_block.append(" · ", style="dim")
@@ -889,7 +919,7 @@ def render_status(
                     lanes_text_block.append(" · ", style="dim")
                 lanes_text_block.append(piece, style=style)
 
-            if opts.show_tail and isinstance(run_id, str) and current is not None and wait is None:
+            if opts.show_tail and isinstance(run_id, str) and current is not None and not waits:
                 tail_line = _last_session_line(runs_dir / run_id, current, _decoder)
                 if tail_line:
                     lanes_text_block.append(f"\n  › {tail_line}", style="italic dim")

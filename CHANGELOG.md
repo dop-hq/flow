@@ -8,6 +8,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dop status` shows the node of a unit that waits for the quota of an account, the reason and when the wait ends, and `dop status --json` gains the optional `quota_wait` of such a unit.
+  Migration: none; the key is added to the rows.
 - The unit rows of `dop status --json` hold the `account`, `harness`, `model` and `effort` of the current attempt.
   Migration: none; the keys are added to the rows.
 - `dop plan` and `dop run` take `--intake <field>=<value>` and `<field>!=<value>`, repeatable and comma-separated, which narrow the workflow's `intake:` by task fields and task metadata, with shell completion.

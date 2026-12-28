@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, TypeAdapter
 from dopflow.actor import Actor, git_actor
 from dopflow.jsonl import append_line, read_records
 from dopflow.ownership import OwnedElsewhere, run_lock
+from dopflow.plain_console import printable
 from dopflow.processes import process_identity
 from dopflow.protocols import TaskPark, TokenUsage
 from dopflow.schema import RouteOverride
@@ -1674,6 +1675,30 @@ class LockWait(BaseModel):
         return lock_wait_text(self.kind, self.lock, self.holders)
 
 
+class QuotaWait(BaseModel):
+    """The wait of a run for the quota of an account; `since` and `until`, the expected end, are epoch
+    seconds."""
+
+    node_id: str
+    reason: str
+    since: int
+    until: int
+
+
+def _quota_wait(ev: NodeWaitingEvent) -> QuotaWait | None:
+    """The quota wait `ev` opens, or None: a park of a failed step and a wait with neither a reset
+    time nor a duration (a full account, a parking exit code) wait for no quota."""
+    if ev.parks_step or (ev.resets_at is None and ev.wait_seconds is None):
+        return None
+    since = int(datetime.fromisoformat(ev.ts).timestamp())
+    return QuotaWait(
+        node_id=ev.node_id,
+        reason=printable(" ".join(ev.reason.split())),
+        since=since,
+        until=ev.resets_at if ev.resets_at is not None else since + (ev.wait_seconds or 0),
+    )
+
+
 class PendingThen(BaseModel):
     """A `goto … then:` jump that must happen once the goto target finishes."""
 
@@ -1716,6 +1741,8 @@ class RunState(BaseModel):
     nodes: dict[str, NodeRecord] = Field(default_factory=dict)
     # the lock the run waits for, as its journal ends; a process that died leaves it standing
     lock_wait: LockWait | None = None
+    # the quota the run waits for, as its journal ends; a process that died leaves it standing
+    quota_wait: QuotaWait | None = None
     node_order: list[str] = Field(default_factory=list)
     start_counts: dict[str, int] = Field(default_factory=dict)
     sticky_by_node: dict[str, StickyRoute] = Field(default_factory=dict)
@@ -1888,6 +1915,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             finished = False
             state.status = "running"
             state.lock_wait = None
+            state.quota_wait = None
             state.error = None
             state.closed_reason = None
             # an end an earlier segment reached is not this segment's end
@@ -1942,6 +1970,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.sticky_by_node.pop(key, None)  # a new attempt has a route of its own
             unended.add(key)
             attempts[key] = ev.attempt
+            if state.quota_wait is not None and state.quota_wait.node_id == ev.node_id:
+                state.quota_wait = None
             if ev.harness and ev.model:
                 new_sticky = StickyRoute(
                     account=ev.account,
@@ -2003,6 +2033,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, NodeWaitingEvent):
             state.lock_wait = None  # it waits for something else now; a wait for a slot is journaled after
+            state.quota_wait = _quota_wait(ev)
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
                 rec.status = "waiting"
@@ -2015,6 +2046,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 rec.duration_ms += ev.duration_ms
 
         elif isinstance(ev, LockWaitingEvent):
+            state.quota_wait = None
             prev = state.lock_wait
             same = prev is not None and (prev.kind, prev.lock, prev.node_id) == (ev.kind, ev.lock, ev.node_id)
             state.lock_wait = LockWait(
@@ -2031,6 +2063,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             unended.discard(node_key(ev.node_id, ev.task_id))
+            if state.quota_wait is not None and state.quota_wait.node_id == ev.node_id:
+                state.quota_wait = None
             rec = state.nodes.get(node_key(ev.node_id, ev.task_id))
             if rec is not None:
                 rec.tokens += ev.tokens
@@ -2097,6 +2131,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
         elif isinstance(ev, RunCompletedEvent):
             finished = True
             state.lock_wait = None
+            state.quota_wait = None
             # each `run_completed` carries the run's whole duration, earlier segments included
             state.duration_ms = ev.duration_ms
             state.status = "completed" if ev.ok else "parked" if ev.park is not None else "failed"
@@ -2118,6 +2153,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
         elif isinstance(ev, RunClosedEvent):
             finished = True
             state.lock_wait = None
+            state.quota_wait = None
             state.status = "closed"
             state.closed_reason = ev.reason
             state.finished_at = ev.ts

@@ -191,6 +191,7 @@ A unit run lands on the wave lane whatever `--no-land` says.
 
 A session that ends on an account limit (`end_kind: limit`) is no failed attempt.
 The node journals `node_waiting` with the reason and reset time, waits for the account's reset, and continues its own session on the same account.
+`dop status` shows such a wait, with its expected end, while it lasts ([runs.md](runs.md#quota-waits)).
 The reset is the one of the window that blocks the account: with the weekly limit spent it is the weekly reset, also when the five-hour window resets sooner.
 It does so at most `policy.limit_retries` times (default 3, at least 1) per node attempt; after that the node fails.
 
