@@ -45,7 +45,7 @@ Root schema of workflow.yaml.
 
 ### EdgeSpec
 
-Bounded edge triggered by failure or review findings. `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings` loop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the loop ends once an attempt has at least as many blocking findings as the attempt before; a loop that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on (`exhausted: pass`), except that with `fail_severity` an actionable finding at or above `fail_severity` still fails the flow as exhausted. `park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max` times, the run parks on the failing step instead of failing, and a resume runs that step again.
+Bounded edge triggered by failure or review findings. `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings` loop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the loop ends once the edge was taken on an attempt and the next one has at least as many blocking findings; a loop that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on (`exhausted: pass`), except that with `fail_severity` an actionable finding at or above `fail_severity` still fails the flow as exhausted. `park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max` times, the run parks on the failing step instead of failing, and a resume runs that step again.
 
 - `goto` (string | null)
 - `call` (string | null)

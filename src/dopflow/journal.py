@@ -831,7 +831,7 @@ class LoopEndedEvent(_BaseEvent):
     """An `on_findings` loop ended without taking its edge, with the findings it leaves open.
 
     `reason`: `no_blocking` (no finding at or above `min_severity`), `stagnation` (as many blocking
-    findings as the attempt before) or `max` (the edge was taken `max` times). `outcome` is `pass`
+    findings as the attempt before, whose findings the edge had sent back) or `max` (the edge was taken `max` times). `outcome` is `pass`
     when the flow goes on and `fail` when the loop fails it.
     """
 

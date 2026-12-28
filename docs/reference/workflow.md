@@ -895,7 +895,7 @@ flowchart LR
 `review` runs when the lane's diff names a file.
 Its blocking findings send the flow back to `implement`, which reads them as `{{review.findings}}`, and the flow then comes to `review` again.
 The edge is taken at most 3 times.
-It stops earlier when a review has no finding of severity `medium` or higher to act on, or has no fewer of them than the review before.
+It stops earlier when a review has no finding of severity `medium` or higher to act on, or when a review that answers the findings the edge sent back has no fewer of them than the review before.
 The flow goes on to `commit` once a review delivers no blocking finding; a loop that ends on stagnation or `max` fails the flow, because `exhausted` is `fail` by default.
 
 After each review attempt that delivers findings, the engine decides the `on_findings` edge in this order:
@@ -906,7 +906,7 @@ flowchart TB
     W -->|no| ON["flow goes on"]
     W -->|yes| B{"blocking findings?"}
     B -->|"none: no_blocking"| ON
-    B -->|some| S{"stop_on_stagnation and<br/>no fewer than before?"}
+    B -->|some| S{"stop_on_stagnation, edge sent<br/>the attempt before back and<br/>no fewer than then?"}
     S -->|no| M{"edge taken<br/>max times?"}
     S -->|"yes: stagnation"| X{"loop ends:<br/>exhausted, fail_severity"}
     M -->|"yes: max"| X
@@ -918,7 +918,10 @@ flowchart TB
 `on_fail` is taken when the step fails.
 `on_findings` is taken when the step's review delivers findings, and goes back only for blocking findings: actionable findings (`actionable` is not `false`) with severity at or above `min_severity` (`high > medium > low`, default `low`).
 Findings with `actionable: false` do not trigger retries or count toward stagnation, while remaining in `loop_ended` (`open_findings`) and residual board notes.
-It ends when the edge was taken `max` times or, with `stop_on_stagnation: true`, when an attempt has at least as many blocking findings as the one before.
+It ends when the edge was taken `max` times or, with `stop_on_stagnation: true`, on stagnation: an attempt has at least as many blocking findings as the one before.
+Stagnation is judged only between two attempts of which the later one answers the findings of the earlier one, that is, when this step's own `on_findings` edge was taken on the attempt before.
+An attempt that the edge of another step led to, such as a gate or a second review, takes the edge as long as `max` allows when the edge was not taken on the attempt before it.
+The journal's `edge_taken` events decide this, so a resume decides the same.
 Stagnation is checked before `max`, so `loop_ended` names `stagnation` when both apply.
 A failed attempt that a [wave resume](runs.md#wave-resume) runs again is not the one before: the rerun compares with the attempt ahead of it.
 An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (`exhausted: pass`).

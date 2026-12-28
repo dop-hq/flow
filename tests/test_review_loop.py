@@ -227,6 +227,83 @@ def test_fewer_blocking_findings_keep_looping(tmp_path: Path) -> None:
     assert _loop_ends(outcome) == []
 
 
+def _challenged_wf(edge: dict[str, Any]) -> WorkflowSpec:
+    """`review` and then `challenge`, each sending its findings back to `impl`."""
+    data = _wf(edge).model_dump(mode="json", exclude_none=True)
+    data["modules"]["challenge"] = {"type": "exec", "cmd": "challenge", "outputs": ["review.findings"]}
+    data["flows"]["build"].insert(2, {"use": "challenge", "on_findings": {"goto": "impl", "max": 1}})
+    return WorkflowSpec.model_validate(data)
+
+
+def _run_challenged(
+    tmp_path: Path,
+    reviews: list[list[dict[str, Any]]],
+    *,
+    crash_at_review: int | None = None,
+    edge: dict[str, Any] | None = None,
+) -> tuple[Any, list[str]]:
+    """A run of `_challenged_wf` whose first challenge finds one medium and every later one nothing.
+    With `crash_at_review` the process dies in that review and a second engine resumes the run."""
+    wf = _challenged_wf(edge or {"max": 4, "stop_on_stagnation": True, "fail_severity": "high"})
+    queues = {"rev": list(reviews), "challenge": [[_f("medium", "challenged")], [], [], []]}
+    calls: list[str] = []
+    crash = [crash_at_review]
+
+    async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        if cmd == "rev" and crash[0] == calls.count("rev") + 1:
+            crash[0] = None
+            raise RuntimeError("simulated process crash")
+        calls.append(cmd)
+        if cmd in queues:
+            return ExecResult(0, stdout=json.dumps({"findings": queues[cmd].pop(0)}))
+        return ExecResult(0)
+
+    def make_engine() -> StepEngine:
+        return StepEngine(wf, runs_dir=tmp_path / "runs", workspace=FakeWorkspaceProvider(tmp_path), exec_runner=runner)
+
+    if crash_at_review is not None:
+        with pytest.raises(RuntimeError, match="simulated process crash"):
+            asyncio.run(make_engine().run(only_task="TASK-1"))
+    outcome = asyncio.run(make_engine().run(only_task="TASK-1"))
+    assert outcome.resumed is (crash_at_review is not None)
+    return outcome, calls
+
+
+@pytest.mark.parametrize("crash_at_review", [None, 3])
+def test_findings_after_another_steps_edge_are_sent_back(tmp_path: Path, crash_at_review: int | None) -> None:
+    reviews = [[], [_f("high", "new")], []]
+    outcome, calls = _run_challenged(tmp_path, reviews, crash_at_review=crash_at_review)
+    assert outcome.ok, outcome.error
+    assert calls == ["impl", "rev", "challenge", "impl", "rev", "impl", "rev", "challenge", "commit"]
+    assert [e.reason for e in _loop_ends(outcome) if e.step_id == "review"] == []
+
+
+def test_another_steps_edge_after_a_round_of_its_own_is_no_answer(tmp_path: Path) -> None:
+    reviews = [[_f("high", "a")], [], [_f("high", "new")], []]
+    outcome, calls = _run_challenged(tmp_path, reviews)
+    assert outcome.ok, outcome.error
+    assert calls.count("rev") == 4
+
+
+def test_max_bounds_a_loop_that_another_steps_edge_started(tmp_path: Path) -> None:
+    edge = {"max": 1, "stop_on_stagnation": True}
+    reviews = [[_f("high", "a")], [], [_f("high", "new")]]
+    outcome, calls = _run_challenged(tmp_path, reviews, edge=edge)
+    assert not outcome.ok
+    assert calls.count("rev") == 3
+    assert [e.reason for e in _loop_ends(outcome) if e.step_id == "review"] == ["max"]
+
+
+@pytest.mark.parametrize("crash_at_review", [None, 3])
+def test_stagnation_ends_a_loop_that_another_steps_edge_started(tmp_path: Path, crash_at_review: int | None) -> None:
+    reviews = [[], [_f("high", "a")], [_f("high", "a")]]
+    outcome, calls = _run_challenged(tmp_path, reviews, crash_at_review=crash_at_review)
+    assert not outcome.ok
+    assert calls.count("rev") == 3
+    ends = [e for e in _loop_ends(outcome) if e.step_id == "review"]
+    assert [(e.attempt, e.reason) for e in ends] == [(3, "stagnation")]
+
+
 # ------------------------------------------------------------------ max
 
 
