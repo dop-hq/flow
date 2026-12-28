@@ -459,6 +459,12 @@
           "minimum": 1,
           "title": "Limit Retries",
           "type": "integer"
+        },
+        "silent_step_after_min": {
+          "default": 20,
+          "minimum": 0,
+          "title": "Silent Step After Min",
+          "type": "integer"
         }
       },
       "title": "PolicyOptions",

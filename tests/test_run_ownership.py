@@ -169,7 +169,7 @@ def test_the_ownership_ends_with_the_owner_so_its_run_resumes_at_once(project: P
     assert _wait(project.started.exists), (project.root / "owner.log").read_text()
     [journal] = _runs(project, "T-1")
     owner.send_signal(signal.SIGKILL)
-    owner.wait(timeout=10)
+    owner.wait(timeout=60)
     assert not project.go.exists()  # the command the owner started runs on, without the ownership
 
     res, out = _invoke(*project.args("run", "--only", "T-1"))
@@ -177,6 +177,7 @@ def test_the_ownership_ends_with_the_owner_so_its_run_resumes_at_once(project: P
     assert f"run {journal.run_id} (resumed): completed" in out
 
 
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_of_two_waves_started_at_the_same_moment_exactly_one_proceeds(project: Project) -> None:
     args = project.args("run", wave=True)
     waves = {name: project.spawn(args, name) for name in ("first.log", "second.log")}

@@ -50,6 +50,7 @@ flowchart TB
 The core is the package `dopflow` without its adapters:
 
 - `schema.py` parses `workflow.yaml` and `policy.yaml` into Pydantic models and checks the graph; `validation.py` adds the checks that read prompt files.
+  `workflow_files.py` reads a workflow file before the models see it: the bases it `extends`, its environment variables and which file states each key ([workflow.md](workflow.md#extending-a-workflow)).
 - `scheduler.py` runs `dop run` without `--only` on a workflow without a pool: it asks the task provider for the units the intake admits and runs one `StepEngine` run per unit, each in its own lane ([scheduler.md](scheduler.md)).
 - `engine/` holds `StepEngine`, which walks one task through the entry flow and the land flow: steps, edges and loops, agent and exec nodes, declared outputs, task transitions, and resume from the journal.
   Its `wave` module runs a wave workflow as one wave run whose pools start one `StepEngine.run` per unit ([scheduler.md](scheduler.md#waves)).
@@ -57,13 +58,18 @@ The core is the package `dopflow` without its adapters:
 - `journal.py` appends every event of a run to `events.jsonl` and rebuilds the run's state from it on resume ([runs.md](runs.md)).
 - `jsonl.py` reads and appends the line-per-record files under the runs directory, so a half-written last line never ends up inside one ([runs.md](runs.md#the-journal)).
 - `ownership.py` holds the file locks by which one process owns a run, its lane and the runs directory ([runs.md](runs.md#run-ownership)).
-- `board.py` runs the local Unix-socket broker (`$DOP_SOCKET`) that validates, serialises and journals live `dop board` writes from agent sessions through the `TaskProvider` ([tasks.md](tasks.md#agent-board-channel)).
+- `slots.py` holds the file locks by which every `dop` process of a machine shares the `max_concurrent` of an account and the counts under `locks` ([policy.md](policy.md#limits-across-runs)).
+- `board.py` runs the local Unix-socket broker (`$DOP_SOCKET`) that serves `dop board` to agent sessions from the `TaskProvider`: it validates, serialises and journals live writes, and answers `search` and `show` without the board lock or a journal event ([tasks.md](tasks.md#agent-board-channel)).
+- `rulings.py` holds the one rule for which paragraphs of a task's notes are rulings, shared by the prompts (`engine/context.py`) and `dop board show`.
 - `rules.py` decides a task's canonical status, the intake and the units ([tasks.md](tasks.md)).
 - `findings.py` gives each review finding its id and checks that a verdict names a finding of the run ([workflow.md](workflow.md#finding-ids-and-verdicts)); `findings_store.py` and `findings_view.py` collect residual findings from journals and power `dop findings` ([runs.md](runs.md#dop-findings)).
-- `report.py`, `audit.py`, `tail.py` and `session_view.py` read journals for `dop report`, `dop audit`, `dop tail` and `dop session`; `diagram.py` renders a workflow for `dop diagram`.
+- `report.py`, `audit.py`, `tail.py` and `session_view.py` read journals for `dop report`, `dop audit`, `dop tail` and `dop session`, and `session_outline.py` builds the [`dop session outline`](runs.md#dop-session-outline) document from the read models of `run_read.py`; `diagram.py` renders a workflow for `dop diagram`.
+- `diff_command.py` is `dop diff`: it picks from a run's journals its lane or its landed commit and prints the diff the `WorkspaceProvider` reads ([runs.md](runs.md#dop-diff)).
 - `run_read.py` reads a wave or run from its journals into read models (lanes, attempts, prompts, session logs), and a workflow for review with its modules, prompt templates, output readers, `dop validate` findings and routing, for companion tools such as a live wave view; `dopflow.plugin` exports them.
 - `feedback.py` reads and appends the human verdicts of `dop feedback` and aggregates them for the reports, `compare.py` sets experiment arms side by side for `dop compare`, and `expectations.py` reads the expectation files and resolves a wave run's range for `dop expectations` ([runs.md](runs.md#dop-expectations)), and `skill_audit.py` sums the skill audit rows for `dop skill-audit` ([runs.md](runs.md#dop-skill-audit)).
 - `cli.py` is the `dop` command.
+  It imports what a command needs when that command runs, so a tab press stays quick.
+  `choices.py` holds the values its options take, and `completion.py` the value completers, and `completion_shells.py` the shell protocols ([shell-completion.md](shell-completion.md)).
 
 Test commands such as `pytest` stay external: an `exec` node runs them, and dopflow reads their exit code and declared outputs.
 

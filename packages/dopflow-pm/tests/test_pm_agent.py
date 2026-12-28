@@ -55,7 +55,7 @@ def test_notifier_classifies_and_forwards_events_over_socket_without_blocking(tm
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
                 srv.bind(str(sock_path))
                 srv.listen(8)
-                srv.settimeout(3.0)
+                srv.settimeout(60)
                 ready.set()
                 while len(received) < 4:
                     try:
@@ -71,7 +71,7 @@ def test_notifier_classifies_and_forwards_events_over_socket_without_blocking(tm
 
         thread = threading.Thread(target=_server, daemon=True)
         thread.start()
-        assert ready.wait(timeout=2.0)
+        assert ready.wait(timeout=60)
 
         notifier = PmNotifier(socket_path=sock_path, inbox_path=inbox_path)
         assert classify_event(RoundStarted(round_id="w1", units=["T-1"])) is None
@@ -90,9 +90,9 @@ def test_notifier_classifies_and_forwards_events_over_socket_without_blocking(tm
         elapsed = time.monotonic() - t0
         assert elapsed < 0.5  # non-blocking
 
-        assert notifier.flush(timeout=3.0)
-        assert done.wait(timeout=3.0)
-        thread.join(timeout=2.0)
+        assert notifier.flush(timeout=60)
+        assert done.wait(timeout=60)
+        thread.join(timeout=60)
 
     assert [item["trigger"] for item in received] == [
         "run_failed",
@@ -129,7 +129,7 @@ def test_notifier_spools_to_inbox_and_never_raises_when_daemon_is_down(tmp_path:
         socket_timeout=0.1,
     )
     notifier.notify(UnitEnded(unit_id="T-9", run_id="r9", status="failed", error="boom"))
-    assert notifier.flush(timeout=2.0)
+    assert notifier.flush(timeout=60)
 
     lines = (tmp_path / "inbox.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1

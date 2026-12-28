@@ -654,7 +654,7 @@ def test_dop_resume_forwards_route_override_options(tmp_path: Path, monkeypatch:
 
     # wave resume receives the override options
     waved: list[dict[str, Any]] = []
-    monkeypatch.setattr("dopflow.cli._is_wave_workflow", lambda _: True)
+    monkeypatch.setattr("dopflow.cli._is_wave_workflow", lambda _, **__: True)
     monkeypatch.setattr("dopflow.cli._run_wave", lambda **kw: waved.append(kw))
     res = CliRunner().invoke(
         app,

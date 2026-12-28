@@ -48,6 +48,7 @@ def test_critical_path_starts_the_head_of_the_longest_chain_before_leaves_that_s
     assert (pool.order, pool.order_source) == ("critical-path", "workflow")
 
 
+@pytest.mark.order_free
 def test_ties_go_to_more_dependants_then_board_order() -> None:
     def t(i: str, *deps: str) -> Task:
         return Task(id=i, title=i, dependencies=list(deps))
@@ -98,7 +99,7 @@ def test_a_resume_keeps_the_order_the_pool_started_with_unless_order_is_given_ag
     wf = _workflow("critical-path")
     first = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), Execs())
     first.order = "board"
-    run_id = _interrupt(first)
+    run_id = _interrupt(first, hung="T-2", ended=("T-1",))
 
     def pool_orders() -> list[Any]:
         return [e for e in _events(tmp_path / "runs" / run_id / "events.jsonl") if isinstance(e, PoolOrderEvent)]
@@ -110,7 +111,7 @@ def test_a_resume_keeps_the_order_the_pool_started_with_unless_order_is_given_ag
 
     tasks = _tasks(tmp_path / "tasks2.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3", "dependencies": ["T-2"]})
     again = _engine(wf, tmp_path / "x", tasks, HangingHarness(hang={"T-2"}), Execs())
-    run_id = _interrupt(again)
+    run_id = _interrupt(again, hung="T-2", ended=("T-1",))
     changed = _engine(wf, tmp_path / "x", tasks, FakeHarness(), Execs())
     changed.order = "board"
     assert _wave(changed).ok
@@ -118,6 +119,7 @@ def test_a_resume_keeps_the_order_the_pool_started_with_unless_order_is_given_ag
     assert (event.order, event.order_source) == ("board", "cli")
 
 
+@pytest.mark.order_free
 def test_validate_refuses_an_unknown_order(tmp_path: Path) -> None:
     data = _data()
     data["flows"]["build"][1]["order"] = "random"
@@ -128,6 +130,7 @@ def test_validate_refuses_an_unknown_order(tmp_path: Path) -> None:
     assert "order" in res.output
 
 
+@pytest.mark.order_free
 def test_plan_shows_the_pool_start_order_with_each_rank(tmp_path: Path) -> None:
     path = tmp_path / "wave.yaml"
     path.write_text(yaml.safe_dump(_data()), encoding="utf-8")
@@ -145,6 +148,7 @@ def test_plan_shows_the_pool_start_order_with_each_rank(tmp_path: Path) -> None:
     assert "board (--order): L1 (rank 1" in " ".join(board.output.split())
 
 
+@pytest.mark.order_free
 def test_order_is_refused_without_a_pool(tmp_path: Path) -> None:
     flat = {
         "name": "flat",
@@ -159,6 +163,7 @@ def test_order_is_refused_without_a_pool(tmp_path: Path) -> None:
     assert "wave run" in " ".join(res.output.split())
 
 
+@pytest.mark.order_free
 @pytest.mark.parametrize("command", ["run", "resume"])
 def test_a_detached_wave_run_passes_order_to_the_process_it_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str

@@ -8,6 +8,7 @@ A harness without a decoder shows its log lines raw.
 from __future__ import annotations
 
 import json
+import stat
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from dopflow.journal import (
     NodeWaitingEvent,
     RunClosedEvent,
     RunCompletedEvent,
+    RunStartedEvent,
     UnitRunStartedEvent,
     node_key,
     parse_event,
@@ -83,6 +85,17 @@ class _Session:
                 yield SessionLine(self.node_id, self.task_id, " ".join(text.split()), raw=raw)
 
 
+def may_be_file(path: Path) -> bool:
+    """Whether `path` is a file, or may be one that cannot be examined, such as one below a folder
+    that cannot be entered; reading that one raises the error."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def session_log_path(run_dir: Path, log_path: str) -> Path:
     """Where a `node_started` log path lies now: under the run's own `logs/`, or at the journaled
     path when that is absolute (older journals). A relative journaled path names the file relative
@@ -90,7 +103,7 @@ def session_log_path(run_dir: Path, log_path: str) -> Path:
     a relative path never resolves against it."""
     path = Path(log_path)
     own = run_dir / "logs" / path.name
-    return path if not own.is_file() and path.is_absolute() and path.is_file() else own
+    return path if not may_be_file(own) and path.is_absolute() and may_be_file(path) else own
 
 
 @dataclass(frozen=True)
@@ -116,9 +129,13 @@ class _Follower:
         """What arrived since the last poll, and whether anything did."""
         out: list[JournalEvent | SessionLine] = []
         changed = False
-        for line in self.journal.read():
+        events = [parse_event(json.loads(line)) for line in self.journal.read()]
+        # an end a later `run_started` follows was resumed past: only the latest one ends the run
+        bounds = (RunStartedEvent, RunCompletedEvent, RunClosedEvent)
+        latest = next((ev for ev in reversed(events) if isinstance(ev, bounds)), None)
+        end = None if isinstance(latest, RunStartedEvent) else latest
+        for ev in events:
             changed = True
-            ev = parse_event(json.loads(line))
             node_id = getattr(ev, "node_id", None)
             key = node_key(node_id, getattr(ev, "task_id", None)) if node_id is not None else None
             ending = isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent | NodeStartedEvent)
@@ -127,9 +144,11 @@ class _Follower:
             if isinstance(ev, RunCompletedEvent | RunClosedEvent):
                 for session in self.sessions.values():
                     out.extend(session.drain())
-                out.append(ev)
-                self.done = True
-                return out, True
+                self.sessions.clear()
+                if ev is end:
+                    out.append(ev)
+                    self.done = True
+                    return out, True
             out.append(ev)
             # only a node that ran on a harness has a session; an exec node's log is no session
             if isinstance(ev, NodeStartedEvent) and ev.harness and ev.log_path and key is not None:
@@ -153,7 +172,8 @@ def follow_run(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[JournalEvent | SessionLine | Quiet]:
-    """Journal events and session lines of the run in `run_dir`, in arrival order, until `run_completed`.
+    """Journal events and session lines of the run in `run_dir`, in arrival order, until `run_completed`
+    or `run_closed`; of a resumed run the last one, past those of its earlier segments.
 
     The session log of a node that ran on a harness (`node_started.harness` set) is followed from
     its `node_started` on; other nodes' logs (an exec node's output) are not followed; the lines it holds when the node
@@ -196,7 +216,7 @@ def follow_wave(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[JournalEvent | SessionLine | UnitItem | Quiet]:
-    """The wave run in `run_dir` and its unit runs, in arrival order, until the wave run's
+    """The wave run in `run_dir` and its unit runs, in arrival order, until the wave run's last
     `run_completed` or `run_closed`. A unit run is followed from the wave journal's
     `unit_run_started` on, from its start; each of its items comes as a `UnitItem` naming its unit.
     The unit runs' items that arrived by the wave's end come before it."""

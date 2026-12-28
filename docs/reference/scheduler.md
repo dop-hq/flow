@@ -4,6 +4,7 @@
 
 - A workflow whose entry flow reaches a `pool` step is a wave workflow, and `dop run` runs it as one wave run ([Waves](#waves)).
 - A workflow without a pool runs in scheduler mode: without `--only` the scheduler works through the board, one lane and one run per unit, and `dop run --only <task-id>` runs one task.
+`<task-id>` is any spelling the task board knows, such as `task-7` for `TASK-7` on a Backlog.md board: the lane, the journal and the board name the task as the board spells it, and an id the board does not know stops the run before a run directory or lane exists.
 
 The `scheduler` key of `workflow.yaml` holds `land`, `land_branch`, `release_landed` and `concurrency`.
 
@@ -66,6 +67,7 @@ A unit run:
   the units of a pool are cut from the same wave-lane head, so a land flow that fast-forwards rebases onto `{{base.ref}}` first, as `examples/build.yaml`'s `merge` does, or every unit after the first fails to land;
 - lands on the wave lane through `scheduler.land` even with `--no-land`, which skips only the wave's own landing on its base;
   unit runs targeting the same wave branch serialize their `scheduler.land` flow so at most one unit runs `scheduler.land` against that target branch at a time while other units keep running their pool flow in parallel, and the lock is released on every exit path (success, failure, park or cancellation).
+  A unit run that has to wait for its turn journals the wait, and `dop status` shows the branch and the run that holds it ([runs.md](runs.md#dop-status)).
 
 A unit run that fails, runs out of attempts or parks its task leaves its siblings running.
 Its unit does not land, and its lane stays with its commits.
@@ -92,7 +94,7 @@ A unit run that parks without an account limit, through an `exec` module's `park
 - Once nothing else can run, the wave run parks, naming each unit set aside with the reason.
 - A resume continues a unit run set aside after the pool's other units.
   When it parks again, the pool sets it aside again.
-- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`.
+- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`, unless later runs completed all its unit had left to do ([Units that later runs completed](runs.md#units-that-later-runs-completed)).
 
 A unit run that parks on an account limit ([Accounts, quotas and limits](#accounts-quotas-and-limits)) is resumable, and its pool decides what follows:
 
@@ -132,6 +134,7 @@ Before the first node of a unit run, the engine leaves those commits out, so the
 ## Lanes and concurrency
 
 The scheduler first continues interrupted runs of the workflow, oldest first.
+It leaves a unit run of a wave to its wave run, and a run that a later one overtook as it is ([runs.md](runs.md#resuming-a-workflow-with-extends)).
 Then it starts every unit the intake admits and the start rules let start ([tasks.md](tasks.md)).
 Its own lanes and the board's `in_progress` tasks count as running, as in `dop plan`.
 It runs at most `scheduler.concurrency` (an integer of at least 1) units at once, else 1.
@@ -143,6 +146,7 @@ With `dop run --route '*=<accounts>'`, only the accounts the `*` route names, th
 Every lane's unit run, and a wave run's unit runs, apply the same `--prefer`, `--route` and `--allow-harness`.
 
 All lanes share one router, so a node whose accounts are all at `max_concurrent` waits until a slot is released.
+The count covers every `dop` process on the machine, so the slot can be held by another run ([policy.md](policy.md#limits-across-runs)).
 A failing unit applies its `failure` or `exhausted` transition and the others go on.
 A unit whose task parks applies its `parked` transition and the others go on as well ([tasks.md](tasks.md#parking-a-task)).
 `units` other than `by: task` stop the scheduler with that reason.
@@ -153,10 +157,41 @@ It stops when the intake admits no further task and no unit runs, or when every 
 `dop stop --now`, a second Ctrl-C or SIGTERM leaves running sessions interrupted.
 `dop run` or `dop resume` (interrupted runs only) continues them without repeating finished units.
 
+### A lane from start to release
+
+A lane goes from its acquisition through the entry flow and the land flow to its release, and stays whenever that way ends early:
+
+```mermaid
+flowchart TB
+    A["acquire lane-&lt;task-id&gt; or wave-&lt;run-id&gt;"] --> E["entry flow<br/>(unit run: the pool's flow)"]
+    E -->|"ok"| L["scheduler.land flow"]
+    E -->|"ok, wave run with a land flow<br/>and no unit landed: land_skipped"| C
+    E -->|"failed or exhausted"| K["worktree and branch stay"]
+    E -->|"no scheduler.land, or --no-land"| K
+    E -->|"task.park"| K
+    E -->|"run parks"| I["run interrupted"]
+    L -->|"run parks"| I
+    I -.->|"dop resume, if it stopped here"| E
+    I -.->|"dop resume, if it stopped here"| L
+    L -->|"failed, exhausted or task.park"| K
+    L -->|"ok: landed"| C{"release_landed, and the worktree clean,<br/>on the lane branch, merged into the base?"}
+    C -->|"no"| K
+    C -->|"yes"| X["released: git worktree remove, git branch -d"]
+```
+
+The run acquires its lane, cut from the base (a unit lane from the wave lane's head), and walks the entry flow, or a unit run its pool's flow, on it, then the `scheduler.land` flow.
+A run that parks without `task.park`, such as on an account limit or through `park_on_exit`, stays interrupted with its lane, and `dop resume` continues it at the waiting node, in whichever flow it stopped.
+A run that fails, runs out of attempts or parks its task keeps the worktree and branch, and so does a run with `--no-land` or without `scheduler.land`.
+A wave run with a land flow (`scheduler.land`, without `--no-land`) in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
+A wave run with `--no-land` journals `land_skipped` too, once its entry flow ends ok, and keeps its wave lane.
+[Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
+A unit run lands on the wave lane whatever `--no-land` says.
+
 ## Accounts, quotas and limits
 
 A session that ends on an account limit (`end_kind: limit`) is no failed attempt.
 The node journals `node_waiting` with the reason and reset time, waits for the account's reset, and continues its own session on the same account.
+`dop status` shows such a wait, with its expected end, while it lasts ([runs.md](runs.md#quota-waits)).
 The reset is the one of the window that blocks the account: with the weekly limit spent it is the weekly reset, also when the five-hour window resets sooner.
 It does so at most `policy.limit_retries` times (default 3, at least 1) per node attempt; after that the node fails.
 
@@ -350,7 +385,95 @@ The body contains:
 ### dopflow.yaml's land flow and the resolve flow
 
 dopflow.yaml's own `land` flow rebases the lane onto `{{base.ref}}` (`rebase`, whose exit code says whether it conflicts) and then merges.
-On a conflict it calls the `resolve` flow:
+
+Landing with this flow is a sequence between the engine, the lane and the checkout the lane lands on (`{{base.dir}}`):
+
+```mermaid
+sequenceDiagram
+    participant E as engine
+    participant L as lane worktree
+    participant B as base.dir
+    Note over E: unit run: holds the land lock of its target branch throughout
+    E->>L: rebase onto base.ref
+    alt conflict
+        E->>L: resolve flow
+    else rebased and rebase.moved
+        E->>L: gate (red: repair-lane flow)
+    end
+    E->>B: base-clean waits for no uncommitted edits in the way
+    E->>B: merge --ff-only lane.branch (lock: base)
+    Note over E,B: a merge that fails goes back to rebase
+    E->>B: base-tree compares the landed tree with gate.tree
+    opt wave run (run.id == wave.id)
+        opt gate.base_due
+            E->>B: base-gate (lock: base, red: repair-base flow)
+        end
+        E->>E: wave-pr pushes and opens the pull request (lock: base)
+        E->>E: close-prs
+    end
+```
+
+The steps of the `land` flow and their loops are drawn from `dop diagram dopflow.yaml --format mermaid`.
+
+```mermaid
+flowchart LR
+    subgraph land["Flow: land"]
+        direction LR
+        land__rebase["rebase (exec)"]
+        land__gate["gate (exec)"]
+        land__base_clean["base-clean (exec)"]
+        land__merge["merge (exec)"]
+        land__base_tree["base-tree (exec)"]
+        land__base_gate["base-gate (exec)"]
+        land__wave_pr["wave-pr (exec)"]
+        land__close_prs["close-prs (exec)"]
+        land__rebase -- "when: rebase.moved" --> land__gate
+        land__gate --> land__base_clean
+        land__base_clean --> land__merge
+        land__merge --> land__base_tree
+        land__base_tree -- "when: gate.base_due" --> land__base_gate
+        land__base_gate -- "when: run.id == wave.id" --> land__wave_pr
+        land__wave_pr -- "when: run.id == wave.id" --> land__close_prs
+        land__call_rebase_fail_resolve["resolve (call)"]
+        land__rebase -. "fail (max 2)" .-> land__call_rebase_fail_resolve
+        land__call_rebase_fail_resolve -. "then" .-> land__base_clean
+        land__call_gate_fail_repair_lane["repair-lane (call)"]
+        land__gate -. "fail (max 2)" .-> land__call_gate_fail_repair_lane
+        land__call_gate_fail_repair_lane -. "then" .-> land__base_clean
+        land__merge -. "fail (max 3)" .-> land__rebase
+        land__call_base_gate_fail_repair_base["repair-base (call)"]
+        land__base_gate -. "fail (max 2, park)" .-> land__call_base_gate_fail_repair_base
+        land__call_base_gate_fail_repair_base -. "then" .-> land__base_clean
+    end
+```
+
+A step with a `when:` is skipped when the condition does not hold, and the flow goes on with the next one.
+Each dotted edge is taken at most its `max` times, and `base-gate`'s `park` parks the run when that is spent.
+The `repair-lane` and `repair-base` flows are described below.
+
+The `resolve` flow, drawn the same way:
+
+```mermaid
+flowchart LR
+    subgraph resolve["Flow: resolve"]
+        direction LR
+        resolve__resolve_conflicts["resolve-conflicts (agent, worktree-write)"]
+        resolve__rebase_check["rebase-check (exec)"]
+        resolve__gate["gate (exec)"]
+        resolve__resolve_review["resolve-review (agent, read-only)"]
+        resolve__lane_commit_message["lane-commit-message (agent, read-only)"]
+        resolve__reword_last_commit["reword-last-commit (exec)"]
+        resolve__resolve_conflicts --> resolve__rebase_check
+        resolve__rebase_check --> resolve__gate
+        resolve__gate --> resolve__resolve_review
+        resolve__resolve_review -- "when: run.id != wave.id" --> resolve__lane_commit_message
+        resolve__lane_commit_message -- "when: run.id != wave.id" --> resolve__reword_last_commit
+        resolve__rebase_check -. "fail (max 2)" .-> resolve__resolve_conflicts
+        resolve__resolve_review -. "findings (max 2)" .-> resolve__resolve_conflicts
+    end
+```
+
+On a conflict `rebase` calls the `resolve` flow, at most twice:
 
 - an agent with `prompts/resolve-conflicts.md` finishes the rebase;
 - `rebase-check` confirms no rebase is open, no conflict marker is left, and no uncommitted change (outside `.backlog/`) remains;
@@ -375,7 +498,7 @@ So the gate after a clean rebase has `on_fail: {call: repair-lane, then: base-cl
 `land/gate` has `when: rebase.moved`: after a rebase that moved nothing ("is up to date") it is skipped.
 `rebase` compares HEAD with `{{attempt.start_head}}`, the HEAD from when the node first started since it last completed ([workflow.md](workflow.md#placeholders)).
 So a rebase that a resume repeats, because dopflow died after it moved the lane, still reports `rebase.moved` and the gate runs.
-The skip is safe because `build/gate` already checked what `land/gate` would check: the `gate` module first marks the files `scripts/commit.sh` will commit with `git add --intent-to-add` (`scripts/intent-to-add.sh`; ignored files stay unmarked), so a git-based check such as `git grep` sees a new, still untracked file at `build/gate`, and the committed tree is the tree the gate checked.
+The skip is safe because `build/gate` already checked what `land/gate` would check: the `gate` module (`scripts/gate.sh`) first marks the files `scripts/commit.sh` will commit with `git add --intent-to-add` (`scripts/intent-to-add.sh`; ignored files stay unmarked), so a git-based check such as `git grep` sees a new, still untracked file at `build/gate`, and the committed tree is the tree the gate checked.
 
 The flow ends with the lane gated green, so `base-clean` and the merge follow as after a clean rebase.
 A lane repair that runs out fails the run, which applies `exhausted`.
@@ -387,8 +510,25 @@ A commit to the base that `base-clean` waited for moves the base, so it takes th
 
 A lane worktree holds only tracked files, while the base checkout also holds ignored ones (`.dopflow/runs/`, caches) and the operator's uncommitted edits.
 So a test can pass in the lane and fail where the merge landed.
-After the wave merges onto its integration branch, `base-gate` (`when: "run.id == wave.id"`) therefore runs the same pytest and ruff commands in `{{base.dir}}`, the integration branch's worktree, under `lock: base` so no other lane merges meanwhile.
+After the wave merges onto its integration branch, `base-gate` (`when: "gate.base_due"`) therefore runs the same pytest and ruff commands in `{{base.dir}}`, the integration branch's worktree, under `lock: base` so no other lane merges meanwhile.
 It runs them with `PYTHONDONTWRITEBYTECODE=1`, `uv run --frozen`, `-p no:cacheprovider` and `ruff --no-cache`, so it writes no cache and does not re-resolve the lock file.
+
+`base-gate` is skipped when `{{base.dir}}` holds the tree `wave/gate` checked, which is the case after a rebase that moved nothing; the journal holds the decision as `when_evaluated` with `holds: false`.
+
+- In the wave flow, the step `gate` runs the module `wave-gate`: the checks and exit code of `gate`, plus the output `gate.tree`, the tree hash of `HEAD` of the wave lane that the checks ran on.
+  It reads the lane at the start and at the end of the checks, in the same node that runs them.
+- `gate.tree` is recorded when the checks pass, the lane holds no uncommitted or untracked file at either reading, and both readings give the same tree.
+- `gate.tree` stays empty when a commit that changes the tree reaches the lane while the checks run, and when the lane is dirty at either reading.
+  The files `gate` marks with `git add --intent-to-add` count as uncommitted, so a new file that nobody committed leaves it empty.
+- A red `wave/gate` records no tree and ends the run before anything lands.
+  A resume runs it again and records the tree it passes on, a repair committed on the wave lane included.
+- A cancelled `wave/gate` gives its checks up to 10 seconds to end and records no tree.
+- A `wave/gate` that completed is not run again by a resume, so it keeps its `gate.tree`: a commit that reaches the wave lane afterwards makes the landed tree differ.
+- After the merge, `base-tree` delivers `gate.base_due`: false in a unit run, and false in the wave run only when the tree hash of `HEAD` in `{{base.dir}}` equals `gate.tree` and `git status --porcelain` there is empty.
+- `base-gate` therefore runs when `wave/gate` was skipped, when no tree was recorded, and when the landed tree differs: the rebase brought in base commits, a resolution or a repair changed the lane, or a rebase that a resume repeats brought the lane onto a tree the gate has not seen.
+- The gates of the land flow (`land/gate`, the resolve and repair flows) record no tree, so `base-gate` runs after every rebase that changes the tree.
+
+A skipped `base-gate` checks no ignored file of `{{base.dir}}`; `wave/gate` checked the same tree with the ignored files of the wave lane.
 
 When `base-gate` fails, `on_fail: {call: repair-base, then: base-clean, max: 2, park: true}` calls the `repair-base` flow.
 Right after the fast-forward the lane branch is the base commit.
@@ -402,7 +542,7 @@ A repair that fails, or runs out after two rounds, parks the wave run on `base-g
 The likely cause is then uncommitted or host-only state in the base checkout: fix it and run `dop resume`, which gates the base again, applies `landed` and releases the wave lane.
 
 dopflow.yaml lands each wave on the integration branch `wave/<wave id>` (`scheduler.land_branch`), never on the local `main`.
-After `base-gate`, the wave run's land flow goes on (`when: "run.id == wave.id"`):
+After `base-gate`, run or skipped, the wave run's land flow goes on (`when: "run.id == wave.id"`):
 
 - `wave-pr` pushes the integration branch and, unless a pull request from it exists already (a resumed wave), opens one onto `main` with `scripts/wave-pr.py`, then marks it ready;
 - `close-prs` closes each pull request a landed unit fetched (`pr:<nr>` tasks, [Landing pull requests in a wave](../recipes/pr-landing.md)), at the head its unit run pinned, naming the wave's pull request, and deletes its branch on `origin` when it lives in the same repository; one whose head moved stays open with its branch.

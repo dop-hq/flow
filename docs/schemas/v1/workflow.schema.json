@@ -39,7 +39,7 @@
     },
     "EdgeSpec": {
       "additionalProperties": false,
-      "description": "Bounded edge triggered by failure or review findings.\n\n`min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings`\nloop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the\nloop ends once an attempt has at least as many blocking findings as the attempt before; a loop\nthat ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on\n(`exhausted: pass`), except that with `fail_severity` an actionable finding at or above\n`fail_severity` still fails the flow as exhausted.\n\n`park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max`\ntimes, the run parks on the failing step instead of failing, and a resume runs that step again.",
+      "description": "Bounded edge triggered by failure or review findings.\n\n`min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings`\nloop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the\nloop ends once the edge was taken on an attempt and the next one has at least as many blocking\nfindings; a loop that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on\n(`exhausted: pass`), except that with `fail_severity` an actionable finding at or above\n`fail_severity` still fails the flow as exhausted.\n\n`park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max`\ntimes, the run parks on the failing step instead of failing, and a resume runs that step again.",
       "properties": {
         "goto": {
           "anyOf": [
@@ -1081,6 +1081,10 @@
   "additionalProperties": false,
   "description": "Root schema of workflow.yaml.",
   "properties": {
+    "extends": {
+      "type": "string",
+      "description": "The workflow file this one is merged over, relative to this file; mappings merge key by key and every other value replaces the base's. Environment variables are expanded."
+    },
     "version": {
       "default": 1,
       "title": "Version",
@@ -1178,11 +1182,18 @@
       "type": "object"
     }
   },
-  "required": [
-    "name",
-    "modules",
-    "flows"
-  ],
   "title": "WorkflowSpec",
-  "type": "object"
+  "type": "object",
+  "if": {
+    "required": [
+      "extends"
+    ]
+  },
+  "else": {
+    "required": [
+      "name",
+      "modules",
+      "flows"
+    ]
+  }
 }

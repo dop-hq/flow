@@ -332,6 +332,7 @@ def _run_wave_criteria(
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_skips_landed_with_open_human_criteria(tmp_path: Path) -> None:
     provider = FakeTaskProvider([_task(human=True)])
     outcome = _run_wave_criteria(tmp_path, provider, {"TASK-0001": _all_met_for_task(human=True)})
@@ -348,6 +349,7 @@ def test_wave_landing_skips_landed_with_open_human_criteria(tmp_path: Path) -> N
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_skips_landed_with_unmet_agent_criteria(tmp_path: Path) -> None:
     provider = FakeTaskProvider([_task()])
     outcome = _run_wave_criteria(tmp_path, provider, {"TASK-0001": CRITERIA})
@@ -362,6 +364,7 @@ def test_wave_landing_skips_landed_with_unmet_agent_criteria(tmp_path: Path) -> 
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_applies_landed_when_human_checks_criteria_before_wave_land(tmp_path: Path) -> None:
     provider = FakeTaskProvider([_task(human=True)])
 
@@ -380,6 +383,7 @@ def test_wave_landing_applies_landed_when_human_checks_criteria_before_wave_land
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_applies_landed_when_all_criteria_met(tmp_path: Path) -> None:
     provider = FakeTaskProvider([_task()])
     outcome = _run_wave_criteria(tmp_path, provider, {"TASK-0001": _all_met_for_task(human=False)})
@@ -388,6 +392,7 @@ def test_wave_landing_applies_landed_when_all_criteria_met(tmp_path: Path) -> No
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_same_rule_without_can_check_criteria(tmp_path: Path) -> None:
     caps = {"can_create", "can_sync"}
 
@@ -427,6 +432,7 @@ def test_wave_landing_same_rule_without_can_check_criteria(tmp_path: Path) -> No
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_resume_preserves_met_criteria_without_can_check_criteria(tmp_path: Path) -> None:
     provider = FakeTaskProvider([_task()], capabilities={"can_create", "can_sync"})
     first = _run_wave_criteria(
@@ -441,6 +447,7 @@ def test_wave_resume_preserves_met_criteria_without_can_check_criteria(tmp_path:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_does_not_reuse_stale_verdict_from_earlier_wave_run(tmp_path: Path) -> None:
     caps = {"can_create", "can_sync"}
     # Wave 1: all agent criteria met -> landed and done
@@ -460,6 +467,7 @@ def test_wave_landing_does_not_reuse_stale_verdict_from_earlier_wave_run(tmp_pat
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_landing_journals_landed_held_even_without_note_or_comment_support(tmp_path: Path) -> None:
     class MuteTasks(FakeTaskProvider):
         append_note = None  # type: ignore[assignment]

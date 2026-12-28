@@ -113,12 +113,13 @@ dop plan [OPTIONS] [workflow]
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
-- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, a named key wins over *. Repeatable
+- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--base-ref`: Git base ref for worktree inspection
+- `--intake`: For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or <field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable
 
 ## `dop run`
 
@@ -134,7 +135,7 @@ dop run [OPTIONS] [workflow]
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
-- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, a named key wins over *. Repeatable
+- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
@@ -149,10 +150,11 @@ dop run [OPTIONS] [workflow]
 - `--log`: Print each journal event live, one line each: node start with runner, model and session log path; completion with duration, tokens, cost and outputs; failures, denials, edges taken. The runner's own stream stays in the session log file named on the node's start line. Outputs print as summaries, paths relative to the run directory, lines cut to the terminal width.
 - `--log-full`: Like --log, but print declared outputs whole as JSON and never cut a line.
 - `--detach`: Start the scheduler in a new session, without a terminal and with stdin closed, print its pid and log file and return once it has registered; the scheduler keeps running when the calling shell ends. It writes its --log output to <runs-dir>/scheduler-<time>.log.
+- `--intake`: For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or <field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable
 
 ## `dop resume`
 
-Continue every interrupted run of the workflow in parallel lanes, without picking new tasks. A wave workflow continues its interrupted wave run, or else its failed wave run once you repaired the wave lane, from the journal; it starts no new wave. A run another process has in progress is refused.
+Continue every interrupted run of the workflow in parallel lanes, without picking new tasks. A wave workflow continues its interrupted wave run, or else its failed wave run once you repaired the wave lane, from the journal; it starts no new wave. A workflow file with extends continues the unfinished runs it started, as what they started as: the wave run, then the runs outside a wave. A run another process has in progress is refused.
 
 ```text
 dop resume [OPTIONS] [workflow]
@@ -163,7 +165,7 @@ dop resume [OPTIONS] [workflow]
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
-- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, a named key wins over *. Repeatable
+- `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
@@ -219,19 +221,22 @@ dop move [OPTIONS] {task_id}
 
 ## `dop reset`
 
-Start a task's edge round counts from 1 again on its next run. Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`; the next `dop run` of `task_id` consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round count at 0 (the first edge taken counts as 1).
+Start a task's edge round counts from 1 again on its next run. Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's board spells it; an id the board does not know is refused. The next `dop run` of the task consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round count at 0 (the first edge taken counts as 1).
 
 ```text
 dop reset [OPTIONS] {task_id}
 ```
 
 - `task_id`: Task id whose edge round counts to start from 1 again
+- `--workflow, -w`: Path to workflow.yaml
+- `--tasks`: Path to tasks.yaml or Backlog.md root
+- `--repo`: Repository root
 - `--reason, -r`: Optional reason for resetting the task's rounds
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop status`
 
-Show the running scheduler, or else the latest run reconstructed from `events.jsonl`, and any unfinished runs. While a scheduler runs: a compact header with progress bar and totals, active lanes with flow breadcrumbs and recent session activity, accounts with quota bars, waiting tasks, recent events and unfinished runs, redrawn every two seconds on a terminal (scroll with arrows/PgUp/PgDn/Home/End/j/k, toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes it, `q` leaves) and printed once otherwise. `--json` prints one object once, also on a terminal: workflow, live, started_at, updated_at, stopped_at, stop_reason, units, waiting and accounts, and for a console `rows`, one per unit with its step, times, cost and detail lines, and `summary`, the lines above them; without a live scheduler it describes the latest run with `live: false`, and with no runs the empty object. `--json --watch` prints that object as one line at once and again after each change, until it is interrupted or nobody reads it. `--json --context` prints `{stages, next}` including optional burst profile/cost state and host load. Reads only files under the runs directory, and only `s` writes one.
+Show the running scheduler, or else the latest run reconstructed from `events.jsonl`, and any unfinished runs. While a scheduler runs: a compact header with progress bar and totals, active lanes with flow breadcrumbs and recent session activity, accounts with quota bars, waiting tasks, recent events and unfinished runs, redrawn every two seconds on a terminal (scroll with arrows/PgUp/PgDn/Home/End/j/k, toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes it, `q` leaves) and printed once otherwise. Either view lists the account and lock slots in use by every run on the machine. `--json` prints one object once, also on a terminal: workflow, live, started_at, updated_at, stopped_at, stop_reason, units, waiting and accounts, slots while a run on the machine holds one, and for a console `rows`, one per unit with its step, times, cost and detail lines, and `summary`, the lines above them; without a live scheduler it describes the latest run with `live: false`, and with no runs the empty object, apart from slots. `--json --watch` prints that object as one line at once and again after each change, until it is interrupted or nobody reads it. `--json --context` prints `{stages, next}` including optional burst profile/cost state and host load. Reads the files under the runs directory and of the machine's slots directory (`$XDG_STATE_HOME/dopflow/slots`, else `~/.local/state/dopflow/slots`), and only `s` writes one, under the runs directory.
 
 ```text
 dop status [OPTIONS]
@@ -244,7 +249,7 @@ dop status [OPTIONS]
 
 ## `dop tail`
 
-Follow a run: one line per journal event and per step of its agent sessions, as they arrive. Journal events print as `dop run --log` prints them. Each agent node's session log is followed from the node's start, one line per step (tool call, first line of assistant text) as the node's runner adapter decodes it; a runner without a decoder shows its raw log lines. Lines are cut to the terminal width on a terminal. Exits after `run_completed`, at once for a run that already completed, after printing it whole. A run without `run_completed` is followed until Ctrl-C, so a `dop resume` of it shows; after two minutes without a new line, stderr says the run may be interrupted. Reads only files under the runs directory. A wave run is followed with its unit runs: their events and session lines come in arrival order, each line starting with `[<unit>]`, and the wave's own lines without it; it ends with the wave run. Without a run id, follows the one open run: a run without `run_completed`, counting only the live scheduler's runs while a scheduler runs. With two or more open runs it lists them (run id, task, current node) and exits with code 2; pass a run id. With none open it prints the run that started last.
+Follow a run: one line per journal event and per step of its agent sessions, as they arrive. Journal events print as `dop run --log` prints them. Each agent node's session log is followed from the node's start, one line per step (tool call, first line of assistant text) as the node's runner adapter decodes it; a runner without a decoder shows its raw log lines. Lines are cut to the terminal width on a terminal. Exits after `run_completed` (of a resumed run the last one), at once for a run that already completed, after printing it whole. A run without `run_completed` is followed until Ctrl-C, so a `dop resume` of it shows; after two minutes without a new line, stderr says the run may be interrupted. Reads only files under the runs directory. A wave run is followed with its unit runs: their events and session lines come in arrival order, each line starting with `[<unit>]`, and the wave's own lines without it; it ends with the wave run. Without a run id, follows the one open run: a run without `run_completed`, counting only the live scheduler's runs while a scheduler runs. With two or more open runs it lists them (run id, task, current node) and exits with code 2; pass a run id. With none open it prints the run that started last.
 
 ```text
 dop tail [OPTIONS] [run_id]
@@ -349,17 +354,30 @@ dop report [OPTIONS] [run_ids]...
 
 ## `dop audit`
 
-Show the run that made a commit: its report for the commit's task and that task's journal. The task and run come from the commit's `Dopflow:` trailer, `Dopflow: <task id> | <run id> | …`. A commit without it is looked up in the journals: the oldest run with a node that moved the lane's HEAD (commit, rebase) or the base HEAD (merge) to it. Run journals stay on the machine that ran them; a run not under `--runs-dir` exits with code 1. A commit of a unit run also names the wave run it belongs to. `--json` prints `{commit, run_id, wave_run, task, found_by, report, events}`. When the feedback file exists, the report shows the task's current human verdicts. Reads `git log`, the runs directory and the feedback file; writes nothing. An attempt reference (`dop session list` and the board comments print them) prints that attempt's full declared outputs from the run's journal instead, for a parked or failed run without a commit too; `--json` prints `{ref, run_id, task, node, attempt, outcome, error, outputs}`. It needs only the runs directory, not the worktree the run started from.
+Show the run that made a commit: its report for the commit's task and that task's journal. A range `a..b` (as `git log` reads it, merge commits included) gives the evidence of every commit in it, oldest first, such as `v1.1..v1.2`: run, task, task meta, run configuration, gate and review results, and journaled configuration changes and acceptances, as Markdown. `--json` prints an array with one object per commit: the keys of a single commit plus `subject`, or `{commit, subject, reason}` for a commit whose run journal is not found, which does not change the exit code. An empty range exits 0; `a...b` is refused. The task and run come from the commit's `Dopflow:` trailer, `Dopflow: <task id> | <run id> | …`. A commit without it is looked up in the journals: the oldest run with a node that moved the lane's HEAD (commit, rebase) or the base HEAD (merge) to it. Run journals stay on the machine that ran them; a run not under `--runs-dir` exits with code 1. A commit of a unit run also names the wave run it belongs to. `--json` prints `{commit, run_id, wave_run, task, found_by, report, events}`. When the feedback file exists, the report shows the task's current human verdicts. Reads `git log`, the runs directory and the feedback file; writes nothing. An attempt reference (`dop session list` and the board comments print them) prints that attempt's full declared outputs from the run's journal instead, for a parked or failed run without a commit too; `--json` prints `{ref, run_id, task, node, attempt, outcome, error, outputs}`. It needs only the runs directory, not the worktree the run started from.
 
 ```text
 dop audit [OPTIONS] {rev}
 ```
 
-- `rev`: The commit (a sha or any git revision), or a node attempt `<run>/<task>/<node>#<attempt>`
+- `rev`: The commit (a sha or any git revision), a range `a..b`, or a node attempt `<run>/<task>/<node>#<attempt>`
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--repo`: Repo the commit is in
 - `--json`: Print the audit as JSON
 - `--feedback`: Feedback file with human verdicts (default: $DOP_FEEDBACK, else paths.feedback of the policy)
+
+## `dop diff`
+
+Print what a run has changed so far, as Markdown: a file list with line counts, then one diff block per file. An unfinished run shows its lane against the base it started from: commits, uncommitted and new files together. A landed run shows its landed commit, as does a run whose lane is gone. Exits 1 with a message when there is neither. Only reads, so an agent may be working in the lane.
+
+```text
+dop diff [OPTIONS] {run_id}
+```
+
+- `run_id`: The run, as `dop status` and `dop report` name it
+- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy)
+- `--repo`: Repo the run's lane belongs to
+- `--policy`: policy.yaml that places runs and lanes (default: the one in effect)
 
 ## `dop wave`
 
@@ -422,7 +440,7 @@ dop wave move [OPTIONS] {task_id}
 
 ## `dop board`
 
-Write to the task board through the running dopflow engine (needs DOP_SOCKET).
+Search, show and write the task board through the running dopflow engine (needs DOP_SOCKET).
 
 ```text
 dop board [OPTIONS] COMMAND [ARGS]...
@@ -483,6 +501,28 @@ dop board label [OPTIONS]
 - `--add, -a`: Label to add (repeatable)
 - `--remove, -r`: Label to remove (repeatable)
 - `--task, -t`: Target task ID (default: the session's task)
+- `--json`: Print the result as JSON
+
+### `dop board search`
+
+Search the board's tasks through the running engine: ID, title and status, open ones first.
+
+```text
+dop board search [OPTIONS] {words}...
+```
+
+- `words`: Words a task's ID, title or description all hold
+- `--json`: Print the result as JSON
+
+### `dop board show`
+
+Show a task's description, criteria and rulings through the running engine.
+
+```text
+dop board show [OPTIONS] {ID}
+```
+
+- `task_id`: Task ID
 - `--json`: Print the result as JSON
 
 ## `dop session`
@@ -551,6 +591,17 @@ dop session log [OPTIONS] {SESSION}
 
 - `ref`: A session as `dop session list` names it: <run>/<task>/<node>#<attempt>
 - `--full`: Print each tool's whole output
+- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+
+### `dop session outline`
+
+Print every attempt of a run as one JSON document for a yard-tui `show = "outline"` window. One section per attempt in journal order, agent and exec steps alike, with the entries Input (the prompt as sent, or the command; from the second attempt on what changed stands first), Session (the log, tool output shortened as `dop session log` does) and Output (declared outputs, findings, exit code and error). `live` is true while a process runs the run. Reads the run directory; writes nothing.
+
+```text
+dop session outline [OPTIONS] {run_id}
+```
+
+- `run_id`: A run; a wave run shows its own steps and names its unit runs
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop findings`

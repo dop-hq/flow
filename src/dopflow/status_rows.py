@@ -33,6 +33,7 @@ from dopflow.journal import (
     RunStartedEvent,
     RunState,
     _compact_tokens,
+    current_record,
     format_duration,
     list_run_journals,
     node_key,
@@ -45,7 +46,6 @@ from dopflow.scheduler import status_json
 from dopflow.session_view import clean
 from dopflow.status_view import (
     _account_reset_until,
-    _current_record,
     _last_session_line,
     _load_run_state_with_live,
     _local_clock,
@@ -360,7 +360,7 @@ class StatusReader:
         if not live and run_id and status in {"running", "waiting"}:
             status = "interrupted"  # its journal has no end and no process runs it
         going = status in {"running", "waiting"}
-        rec = _current_record(state) if status not in {"ok", "completed"} else None
+        rec = current_record(state) if status not in {"ok", "completed"} else None
         attempts = _attempts(events)
         latest = {at.key: at for at in attempts}
         at = latest.get(node_key(rec.node_id, rec.task_id)) if rec is not None else None

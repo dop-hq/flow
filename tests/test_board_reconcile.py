@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from test_wave import Execs, FakeHarness, _data, _engine, _events
+from waits import BOUND_S, until
 
 from dopflow.engine import NoWaveToResume, StepEngine
 from dopflow.journal import (
@@ -25,7 +26,7 @@ from dopflow.schema import WorkflowSpec
 from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 from dopflow.wave_commands import WaveAddCommand, append_wave_command, read_wave_commands
 
-pytestmark = pytest.mark.usefixtures("pool_order")
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
 
 
 class Crash(BaseException):
@@ -300,8 +301,10 @@ def test_a_wave_command_that_cannot_read_the_board_is_retried_beside_the_running
                 board.get_task("T-2").status = "ready"
                 board.unreadable["T-2"] = failures
                 append_wave_command(run_dir, WaveAddCommand(node_id="build/lanes", unit="T-2", task_id="T-2"))
-                while not any(e.event == "wave_command_done" for e in read_wave_commands(run_dir)):
-                    await asyncio.sleep(0.01)
+                await until(
+                    lambda: any(e.event == "wave_command_done" for e in read_wave_commands(run_dir)),
+                    "the wave command to be done",
+                )
                 gate.set()
             return await super()._run_session(req, on_event)
 
@@ -310,7 +313,7 @@ def test_a_wave_command_that_cannot_read_the_board_is_retried_beside_the_running
     eng.wave_poll_s = 0.02
 
     with caplog.at_level(logging.WARNING, logger="dopflow.engine.wave"):
-        outcome = asyncio.run(asyncio.wait_for(eng.run_wave(), timeout=20))
+        outcome = asyncio.run(asyncio.wait_for(eng.run_wave(), timeout=BOUND_S))
 
     assert outcome.ok, outcome.error
     assert gate.is_set()

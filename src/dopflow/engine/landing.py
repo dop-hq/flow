@@ -3,14 +3,16 @@ residual findings note, the run summary note, and the lane's release."""
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
 from dopflow.engine.context import _nested, render_template
 from dopflow.engine.errors import _RunParked
 from dopflow.engine.host import EngineHost
+from dopflow.engine.locks import Hold, TrackedLock
+from dopflow.engine.run_files import _lane_readable
 from dopflow.engine.run_state import BoardReplay, LiveRun
 from dopflow.journal import (
     AttemptCommentEvent,
@@ -32,7 +34,7 @@ from dopflow.journal import (
     runner_label,
     wave_lane_heads,
 )
-from dopflow.notifiers import git_hunks, notify_all, reanchor_findings
+from dopflow.notifiers import exported_runs_dir, git_hunks, notify_all, reanchor_findings
 from dopflow.protocols import (
     NotifierEvent,
     RoundEnded,
@@ -97,7 +99,8 @@ class LandingMixin(EngineHost):
         def failed(notifier: str, kind: str, error: str) -> None:
             journal.append(NotifierFailedEvent(notifier=notifier, notified=kind, error=error))
 
-        notify_all(self.notifiers, event, on_failure=failed)
+        with exported_runs_dir(self.runs_dir):
+            notify_all(self.notifiers, event, on_failure=failed)
 
     def _guarded_notify(self, journal: EventJournal, build: Callable[[], list[NotifierEvent]]) -> None:
         """Build the events with `build` and notify each; a failure to build is journaled like a
@@ -114,7 +117,7 @@ class LandingMixin(EngineHost):
 
     def _head_of(self, ws: Workspace) -> str | None:
         head = getattr(self.workspace, "head", None)
-        return head(ws) if head is not None else None
+        return head(ws) if head is not None and _lane_readable(ws.path) else None
 
     def _resolved_base(self, ws: Workspace) -> RunBase:
         """The base of a starting run, as `ws`, the first workspace cut from it, resolved it."""
@@ -179,14 +182,21 @@ class LandingMixin(EngineHost):
             return True
         return bool(contains(ws.model_copy(update={"path": checkout}), base.commit))
 
-    def _land_lock(self, ws: Workspace) -> asyncio.Lock:
+    def _land_turn(self, run: LiveRun, *, flow_name: str) -> AbstractAsyncContextManager[Hold]:
+        """The turn of the unit run `run` to run the land flow `flow_name` on its target branch;
+        a wait for it is journaled."""
+        return self._holding(
+            self._land_lock(run.ws), run, kind="land", name=run.ws.base_name or self.base_ref, node_id=flow_name
+        )
+
+    def _land_lock(self, ws: Workspace) -> TrackedLock:
         """Per-target-branch lock serializing concurrent unit `scheduler.land` runs onto the same
         wave/base branch."""
         base_dir = ws.base_dir.resolve() if ws.base_dir is not None else None
         key = (base_dir, ws.base_name or self.base_ref)
         lock = self._land_locks.get(key)
         if lock is None:
-            lock = asyncio.Lock()
+            lock = TrackedLock()
             self._land_locks[key] = lock
         return lock
 

@@ -59,6 +59,7 @@ async def _exec(cmd: str, cwd: Path, env: dict[str, str], **kwargs: object) -> E
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_the_build_example_lands_a_new_and_an_edited_file_on_the_base(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     items = [{"id": "T-1", "title": "add a module", "status": "ready", "tier": "standard"}]

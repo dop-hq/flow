@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from dopflow.engine.locks import Hold
 from dopflow.journal import (
     EventJournal,
     ExecutionRecord,
@@ -20,6 +21,7 @@ from dopflow.journal import (
     when_key,
 )
 from dopflow.protocols import Task, Workspace
+from dopflow.schema import SessionMode
 
 
 def met_agent_criteria(task: Task, review_criteria: Any, *, package: bool = False) -> MetCriteria:
@@ -143,6 +145,8 @@ class LiveRun:
     """True for a run that starts, False for one that resumes."""
     cursors: dict[str, int] = field(default_factory=dict)
     """Per node key, which journaled execution the walk is at."""
+    taken_parks: set[int] = field(default_factory=set)
+    """The parks (indexes in `replay.parks`) whose superseded executions the walk has taken up."""
     switch_cursors: dict[str, int] = field(default_factory=dict)
     """Per switch node key, which journaled `switch_taken` event the walk is at."""
     when_cursors: dict[str, int] = field(default_factory=dict)
@@ -151,13 +155,18 @@ class LiveRun:
     """Node keys of the module steps whose latest attempt failed. Such a step runs when the walk comes
     to it again, whatever its `when:` says."""
     outputs: dict[str, Any] = field(default_factory=dict)
-    force_resume_nodes: set[str] = field(default_factory=set)
-    """Node keys whose next attempt resumes their session (`session: resume` on an edge)."""
+    land_hold: Hold | None = None
+    """The run's turn to land while its land flow runs, which names the node it is at to the runs that wait."""
+    edge_sessions: dict[str, SessionMode] = field(default_factory=dict)
+    """Per node key, the `session` of the `goto` edge that sent the walk back to it; it wins over the
+    module's `session` for the node's next attempt."""
     edge_counts: dict[str, int] = field(default_factory=dict)
     """Cumulative edges taken per `<node key>:<edge kind>`. Counts start from the task's carried
     rounds (seeded on fresh and resumed passes alike), and a resume re-takes the journaled edges on
     top of them so `max` holds across resumes and across runs."""
     live_sessions: dict[str, str] = field(default_factory=dict)
+    """Per node key, the latest session on the node's route, bound since the node's last start of a new
+    session."""
     live_routes: dict[str, StickyRoute] = field(default_factory=dict)
     route_history: list[tuple[str, str | None]] = field(default_factory=list)
     """`(kind, account)` of each agent node that ran or replayed in this run, in execution order."""
@@ -174,6 +183,14 @@ class LiveRun:
     """Per pool step (`<flow>/<step id>`), how many times the walk has run it: the wave journal's
     pass of that number, when it has one, is what a resume continues."""
 
+    def bind_route(self, nkey: str, route: StickyRoute) -> None:
+        """Take `route` as the one node `nkey` runs on. A session belongs to its harness and account,
+        so a change of either drops the node's session."""
+        old = self.live_routes.get(nkey)
+        if old is not None and (old.harness, old.account) != (route.harness, route.account):
+            self.live_sessions.pop(nkey, None)
+        self.live_routes[nkey] = route
+
     def record_account(self, kind: str, account: str | None) -> None:
         """Record that an agent node of route `kind` ran on `account` (or None without an account)."""
         self.route_history.append((kind, account))
@@ -186,15 +203,26 @@ class LiveRun:
                 return account
         return default
 
-    def next_execution(self, nkey: str) -> tuple[int, ExecutionRecord | None]:
+    def next_execution(
+        self, nkey: str, passed: Callable[[str, int, ExecutionRecord], None] | None = None
+    ) -> tuple[int, ExecutionRecord | None]:
         """Advance the walk to the next execution of node `nkey`: its attempt number, and its
         journaled record when the journal holds one. Superseded and retried executions are passed
-        by; their attempt numbers stay taken and their edge rounds stay spent."""
+        by; their attempt numbers stay taken and their edge rounds stay spent.
+
+        The first time a superseded execution is passed, `passed` is called with the node key, attempt
+        number and record of every execution its park superseded, of this and other nodes, in start
+        order: their routes and sessions stay their nodes'."""
         history = self.replay.executions.get(nkey, [])
         pos = self.cursors.get(nkey, 0)
         while pos < len(history) and (history[pos].superseded or history[pos].retried):
             for key, count in history[pos].spent_rounds.items():
                 self.edge_counts[key] = max(self.edge_counts.get(key, 0), count)
+            park = history[pos].park
+            if passed is not None and park is not None and park not in self.taken_parks:
+                self.taken_parks.add(park)
+                for key, attempt in self.replay.parks[park]:
+                    passed(key, attempt, self.replay.executions[key][attempt - 1])
             pos += 1
         self.cursors[nkey] = pos + 1
         return pos + 1, history[pos] if pos < len(history) else None

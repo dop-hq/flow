@@ -19,6 +19,7 @@ Commands to see a workflow:
 A key the format does not declare fails validation, and the error names it with its path, such as `flows.build.0.on_finding`.
 
 - `name`: the workflow's name (required).
+- `extends`: a base workflow this file is merged over ([Extending a workflow](#extending-a-workflow)).
 - `description`: what the workflow does, for the people who read it ([Descriptions](#descriptions)).
 - `entry`: the flow a run starts with (default `build`).
 - `modules`: reusable node definitions, by name.
@@ -39,6 +40,64 @@ A key the format does not declare fails validation, and the error names it with 
 - `rounds`: whether edge round counts carry across runs of the same task.
   `rounds.across_runs`: `keep` (default) or `reset`; `dop validate` rejects any other value.
   `keep` starts each edge's round count at the count the task's latest earlier run reached, so `max` holds across runs; `reset` starts every new run from 1.
+
+## Extending a workflow
+
+A workflow file with `extends` states only what differs from a base workflow, so several repositories share one development workflow:
+
+```yaml
+extends: $DOP_HOME/home/dev.dopflow.yaml
+tasks:
+  options:
+    board: .              # relative to this file
+intake:
+  labels: ["repo:burst"]  # a list replaces the base's
+modules:
+  gate:
+    cmd: sh $DOP_HOME/home/scripts/gate.sh burst  # the gate keeps the base's other keys
+```
+
+`extends` names one file, relative to the file that states it or absolute.
+A base may extend another base, and the nearer file wins; a chain that reaches a file twice is a cycle and an error.
+
+```mermaid
+flowchart LR
+    RUN["file being run<br/>home/burst/dopflow.yaml"] -->|extends| BASE["base<br/>home/dev.dopflow.yaml"]
+    BASE -->|extends| ROOT["base of the base"]
+    ROOT --> MERGED["merged workflow<br/>validated, run, journaled"]
+    BASE --> MERGED
+    RUN --> MERGED
+```
+
+The merge follows two rules:
+
+- Mappings merge key by key, at every depth.
+- Every other value, lists included, replaces the base's; so a file that changes one step of a flow states the whole list.
+
+The merged workflow passes the same validation as a single file, so a file in the chain need not be a valid workflow alone.
+An error of `dop validate` or of a run's setup names the files that state the key it is about: one file for a value, every file that adds to a mapping.
+`dop validate` also reports a base that does not exist, a cycle and an unset variable, each naming the file that states it.
+
+Paths in the merged workflow resolve so:
+
+- A relative `tasks.options.board` is relative to the file that states it.
+- A relative prompt path is looked up next to the file being run first, then next to each base in turn ([Prompts](#prompts)).
+  A prompt file next to the run file therefore replaces the base's file of the same name.
+- A command in `cmd` runs in the lane, not next to the file that states it, so a base calls its own scripts by a path such as `$DOP_HOME/home/scripts/gate.sh`.
+
+A run journals the merged workflow, and a resume of the run runs that copy, so changes to any of the files apply to new runs only ([runs.md](runs.md#resuming-a-workflow-with-extends)).
+
+### Environment variables
+
+Three places expand `$NAME` and `${NAME}` from the environment of the `dop` process, with or without `extends`:
+
+- `extends`;
+- `tasks.options.board`;
+- a `prompt` or `resume_prompt` value that is a path: one without whitespace outside its `{{...}}` placeholders.
+
+An unset variable is an error that names the file and the key, and so is another shell form such as `${NAME:-default}`.
+A variable anywhere else stays as written: prompt text keeps its `$`, and the shell expands the variables of a `cmd`.
+Expansion happens once, as the file is read, so no `$` in a task, label or output value is ever expanded.
 
 ## Modules
 
@@ -115,9 +174,10 @@ Module keys:
   `dop plan` shows the level per node; [policy.md](policy.md) describes how it is enforced.
 - `requires`: what the node asks the router for, such as `llm(task:{{task.tier}})` or `llm(review:{{task.tier}})` ([policy.md](policy.md)).
 - `outputs`: the outputs the node declares (see [Outputs](#outputs)).
-- `lock: <name>`: the node holds a named lock while it runs, bounding how many nodes with that lock run at once across all lanes of one scheduler process.
+- `lock: <name>`: the node holds a named lock while it runs, bounding how many nodes with that lock run at once: across all lanes of one `dop` process, and for a lock `policy.yaml` lists under `locks`, across every run on the machine ([policy.md](policy.md#limits-across-runs)).
   The count comes from `locks:` in `policy.yaml` ([policy.md](policy.md#locks)) and defaults to 1.
   A step's `lock` wins over its module's, and `dop plan` shows each node's lock and its count.
+  A node that has to wait journals the wait, and `dop status` shows the lock and who holds it ([runs.md](runs.md#dop-status)).
 - `interactive: true` (`exec` only): when `dop run` is attached to a terminal, the command gets its stdin, stdout and stderr, interactive nodes take turns on it, and `--log` lines wait until the command ends; without a terminal (`--detach`, a pipe), `on_detached` decides what happens.
   Its streams then reach neither the log nor the flow, so an interactive module declares no `outputs`.
   Every other `exec` command runs with stdin closed.
@@ -125,6 +185,7 @@ Module keys:
   `run` starts the command with stdin closed so it decides its own default.
   `skip` skips the node without running its command and journals a `node_skipped` warning naming the node and reason; the node counts as completed, so a resumed run does not run it again, and the warning stays in `dop report` and `dop status` across later starts.
   `fail` refuses `dop run --detach` and `dop resume --detach` before starting, naming the blocking interactive steps, and fails the node when a run reaches it without a terminal.
+  For a workflow file with `extends`, `dop resume --detach` checks the journaled workflow of the wave run it continues and of every run outside a wave that it continues or that waits for that wave run.
   `dop run --detach` and `dop resume --detach` also warn before starting when a workflow has reachable `interactive: true` steps with `run` or `skip`, naming each step and its mode.
   Setting `on_detached` other than `run` on a module without `interactive: true` fails validation.
 - `park_on_exit: <code 1..255>` (`exec` only): when the command exits with this code, the node journals `node_waiting` with its stderr or stdout as `reason` and parks the run interrupted instead of failing it.
@@ -133,11 +194,17 @@ Module keys:
   In a wave, the pool sets a parked unit run aside and goes on with its other units, and the wave run parks once nothing else can run ([scheduler.md](scheduler.md#waves)).
 - `retry_on_exit: {codes: [<code 1..255>, …], max: 3, wait_seconds: 60}` (`exec` only): when the command exits with one of the `codes`, it runs again after `wait_seconds`, in the same attempt, at most `max` times (1..20).
   Each rerun adds a `# exit N: retry i/max` line to the node's log, and the attempt's end event records the last run's exit code.
+  The command runs again also when that line cannot be written, such as on a full disk.
   When the command still ends with a listed code after `max` reruns, the node parks the run exactly as `park_on_exit` does, so a code that says the machine and not the work was at fault never reaches an `on_fail` edge.
   A code is not listed in both `retry_on_exit` and `park_on_exit`.
-- `resume_prompt` (`agent` only): a second prompt, a file name or inline text like `prompt`, sent in place of `prompt` when the node's session continues after a `goto` with `session: resume` ([Prompts](#prompts)).
+- `resume_prompt` (`agent` only): a second prompt, a file name or inline text like `prompt`, sent in place of `prompt` when the node runs again and continues its session ([Prompts](#prompts)).
 - `prompt_source`: where the prompt file is read from (default `workflow`, see [Prompts](#prompts)).
-- `session`: `fresh` (default) starts a new session per attempt; `resume` continues the node's previous session.
+- `session`: `fresh` (default) starts a new session per attempt; `resume` continues the node's previous session whenever the node runs again in the run.
+  A `session` on the `goto` edge that sends the flow back to the node wins over the module's for that attempt ([Edges and loops](#edges-and-loops)).
+  A first attempt has no previous session and starts a new one.
+  An attempt that starts a new session ends the use of the earlier one, also when it fails before the runner names its session: a later attempt continues only a session named since then, and else starts a new one with the full `prompt`.
+  An attempt that fails before any session starts, such as when its disposable checkout cannot be made, keeps the earlier one.
+  A session belongs to its harness and account, so a node that moves to another one (`--harness`, a takeover or restart after an account limit) starts a new session.
 - `residual_findings`: what happens to the findings an `on_findings` loop of this review leaves open (below `min_severity`, with `actionable: false`, or still open when it ends with `exhausted: pass`).
   `note` (default) posts them as one board note at the end of the run; `ignore` leaves them in the journal only.
 
@@ -145,6 +212,25 @@ Module keys:
 
 A flow is a list of steps, run in order.
 A flow with a description is a mapping instead, its steps under `steps` ([Descriptions](#descriptions)).
+A run starts with the `entry` flow, a unit run with the flow its pool runs; a flow's steps use modules, run further flows or file board tasks, and the `scheduler.land` flow runs when a lane lands.
+
+```mermaid
+flowchart LR
+    ENTRY["entry: build"] --> S1
+    subgraph BUILD["flows.build"]
+        S1["step<br/>use: prepare"] --> S2["step<br/>type: pool<br/>run: unit"]
+        S2 --> S3["step<br/>type: subflow<br/>run: checks"]
+    end
+    S2 -->|"once per unit"| UNIT["flows.unit<br/>step use: implement"]
+    S3 --> CHECKS["flows.checks<br/>step use: lint"]
+    S1 -->|use| PREPARE["modules.prepare<br/>type: exec"]
+    UNIT -->|use| IMPLEMENT["modules.implement<br/>type: agent"]
+    CHECKS -->|use| LINT["modules.lint<br/>type: exec"]
+```
+
+A module is defined once under `modules`, and any number of steps in any flow use it.
+A flow is defined once under `flows`, and it runs when `entry`, `scheduler.land`, a control step, an edge's `call` or an experiment arm names it.
+
 A step either uses a module (`use: <module>`) or is a control step:
 
 - `type: subflow` with `run: <flow>` runs another flow.
@@ -332,6 +418,7 @@ Keys of a `switch` step:
 A `switch` step takes no other key.
 Reading `by` before any node produced it fails the flow.
 The engine journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before the chosen flow's first node; a resumed run continues in the journaled target flow.
+A `switch` reached again by the next attempt of a [parked step](#parking-on-a-failed-step), or of a node that failed a resumed wave, chooses its flow from the output of that pass.
 `dop plan` lists the switch step and walks each case flow; `dop diagram` draws it as a diamond with edges labelled by the values that lead to each flow.
 
 ## Pools and waves
@@ -401,7 +488,7 @@ flowchart LR
 - A later wave, or a later run of the unit, takes the unit's tasks the intake admits again, in a unit run of its own on the same lane, so it continues on the kept lane, without commits of other work ([scheduler.md](scheduler.md#kept-unit-lanes)), and splits those tasks anew.
   A task of the unit that an earlier unit run passed counts as met for a dependency on it, while its board status has not reached `done` yet.
 - An experiment picks its arm per task ([policy.md](policy.md#experiments)): each pass walks the flow of its own tasks' arm, and a package holds tasks of one arm.
-- The scheduler mode, `dop run` without a pool in the workflow, still refuses `units.by` other than `task`.
+- Scheduler mode, `dop run` on a workflow without a pool, refuses `units.by` other than `task`, attached or with `--detach`.
 
 ### Packages
 
@@ -534,7 +621,7 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 ### What each side of a wave reads
 
 - A wave step, one of the entry flow outside a pool's flow or of the land flow in the wave run, reads `{{wave.id}}` (the wave run's id), `{{wave.units}}` (the wave's unit IDs), `{{wave.land_branch}}` (the rendered `scheduler.land_branch`, empty when unset), `run.*`, the outputs of the wave steps before it and each finished pool's outputs; its `{{task.*}}` is empty and `$DOP_TASK_ID` holds the wave id.
-- `{{wave.landed_tasks}}` in a wave step: the tasks that landed on the wave lane so far, a JSON list of `{"id", "title", "description", "criteria", "rulings"}` read from the task provider when a template names it (`rulings` holds the paragraphs of the task's notes, `meta["notes"]` as a string or a list of notes, that start with `Ruling` or `Operator`, case-sensitive, and nothing else of the notes, `[]` for a provider without notes; `[]` before the first landing, the `id` alone for a task the provider cannot read); empty in a unit run.
+- `{{wave.landed_tasks}}` in a wave step: the tasks that landed on the wave lane so far, a JSON list of `{"id", "title", "description", "criteria", "rulings"}` read from the task provider when a template names it (`rulings` holds the paragraphs of the task's notes, `meta["notes"]` as a string or a list of notes, that start with `Ruling`, `Operator` or `Author ruling`, case-sensitive, and nothing else of the notes, `[]` for a provider without notes; `[]` before the first landing, the `id` alone for a task the provider cannot read); empty in a unit run.
 - The land flow runs on both sides, once for each landing unit run and once for the wave: a prompt file that only the land flow runs reads `{{task.*}}`, `{{unit.*}}` and the outputs of the unit's nodes such as `{{plan.brief}}`, and all of them are empty when the wave itself lands.
 - A unit run reads its pass's task as `{{task.*}}`, its package as `{{package.*}}`, its unit as `{{unit.id}}`, `{{unit.tasks}}` and `{{unit.details}}`, `{{wave.id}}`, `{{wave.units}}` and `{{wave.land_branch}}`, and the outputs of the wave steps that ended before its pool, under their keys.
 - After a pool ends, `<pool id>.landed` and `<pool id>.not_landed` hold the unit IDs that landed on the wave lane and those that did not, such as `when: "build-lanes.not_landed"` or `{{build-lanes.landed}}`.
@@ -553,6 +640,28 @@ So does an output no step delivered, such as one whose step a `when:` skipped; g
 
 ## Prompts
 
+A `prompt` or `resume_prompt` value that names an existing file is read from that file.
+Any other value is the prompt text itself, of any length.
+A relative path starts at the workflow directory, and with `prompt_source: lane` at the lane worktree first.
+The workflow directory is that of the file being run.
+With `extends`, a path that names no file there is looked up in the directory of each base in turn, whichever file states the prompt ([Extending a workflow](#extending-a-workflow)).
+A lane that a node removed or left unreadable is skipped, so the path starts at the workflow directory.
+A prompt file in the lane that cannot be examined or read as UTF-8 gives way to a readable UTF-8 file of that path in the workflow directory or the directory of a base.
+A prompt file that cannot be read and has no such replacement fails the node with an error that names the path and the cause.
+A path may name environment variables ([Environment variables](#environment-variables)).
+A value without a placeholder is the author's, so it names a file anywhere, also by an absolute path or one with `..`.
+A value with a placeholder may hold task text, so it names only a file that lies, with `..` and links resolved, in one of these places:
+
+- the workflow directory, the directory of a base, or the lane worktree with `prompt_source: lane`;
+- the folder that the literal text before the first placeholder names, such as `../shared` in `../shared/split-{{unit.id}}.md`.
+
+Every other rendered value is the prompt text, also one that names a path dopflow cannot examine, such as one below a directory without access.
+With `prompt_source: lane`, two cases count as a prompt file that cannot be read instead: the folder that the literal text before the first placeholder names lies in the lane and cannot be entered, or the value names a path inside the lane that cannot be examined and its placeholders put no whitespace into it.
+A link that loops is such a path, with or without a placeholder.
+A file of the workflow directory that the lane does not hold has no replacement from a base: it fails the node when it cannot be read.
+The rendered prompt may be of any size the runner accepts.
+Linux caps one argument of a process at 128 KiB, so the `claude` and `agy` adapters pass a prompt of 131072 bytes or more on stdin: `claude -p` reads it as is, and `agy` reads it as one `--input-format stream-json` user message.
+A runner adapter that cannot pass such a prompt fails the node with an error that names the prompt's size.
 A module's prompt file is read from the workflow directory, which no node's agent writes, so an agent cannot change the instructions of a later node.
 `prompt_source: lane` on a module reads the lane worktree first, for a task that changes the prompts themselves.
 `dop plan` shows the source per module.
@@ -570,7 +679,7 @@ modules:
 The engine sends `resume_prompt` in place of `prompt` only when all of these hold:
 
 - the module has a `resume_prompt`;
-- an `on_fail` or `on_findings` edge with `goto` and `session: resume` sent the flow back to the node;
+- the node runs again with `session: resume`, from the `goto` edge that sent the flow back or else from the module;
 - the node's session id is resumed on the account it started on.
 
 Every other start sends the full `prompt`: a first attempt, a takeover or restart on another account (including one after an account limit), and the fresh session after the runner no longer knows the session id (`resume_failed`).
@@ -591,7 +700,7 @@ In `exec` commands every `{{placeholder}}` is shell-quoted automatically.
 Don't wrap placeholders in quotes yourself (`echo {{task.title}}`, not `echo '{{task.title}}'`).
 
 Templates reach the task as `{{task.*}}` (`id`, `title`, `tier`, `description`, `criteria`, `dod`, …), its unit as `{{unit.id}}` and `{{unit.tasks}}` (the task IDs of the unit; one for a unit of one task), and its package as `{{package.*}}` ([Packages](#packages)).
-Agent sessions and exec nodes get the task id as `$DOP_TASK_ID`, and the IDs of the tasks of their package, comma-separated, as `$DOP_TASK_IDS`, and agent sessions also get `$DOP_SOCKET` for `dop board` ([tasks.md](tasks.md#agent-board-channel)).
+Agent sessions and exec nodes get the run id as `$DOP_RUN_ID` (a `dop` started with it counts its limits within its own process, [policy.md](policy.md#limits-across-runs)), the task id as `$DOP_TASK_ID`, and the IDs of the tasks of their package, comma-separated, as `$DOP_TASK_IDS`, and agent sessions also get `$DOP_SOCKET` for `dop board` ([tasks.md](tasks.md#agent-board-channel)).
 Exec nodes also get `$DOP_EXEC_META_FILE`, a path inside `$TMPDIR` where an external runner such as `dop-burst` may write `{"cost_usd": <number>}` so the journal and `dop report` include remote compute cost.
 They also get `$TMPDIR`, a private directory for each node attempt under the OS temp directory (`<tempdir>/dopflow/<run-id>/<flow>_<node>-<attempt>`), outside the repository and workspace tree, created before the node starts and removed when it ends.
 Parallel lanes never share scratch files in `/tmp`, and tools run inside `$TMPDIR` do not walk up into the repository.
@@ -738,19 +847,94 @@ A round count belongs to `(task, node, edge kind)` across runs: with `rounds.acr
 When the earlier run's commits are no longer in the lane, the run warns, journals `work_discarded` and counts from 1 again; `dop reset <task>` starts a task's rounds from 1 on purpose ([runs.md](runs.md#dop-reset)).
 Further keys:
 
-- `then: <step>`: with `call`, where the flow continues once the called flow ends ok.
-- `session: resume`: with `goto`, the target step continues its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)).
+- `then: <step>`: where the flow continues once the edge's target ends ok.
+  With `call`, the target is the called module or flow; without `then`, the step that took the edge runs again.
+  A `then` that names a module and no step of the flow runs that module, and the flow goes on after the step that took the edge.
+  With `goto`, the target is the step named by `goto`, which has to be a module step for `then` to apply; without `then`, the flow goes on with the step after it.
+  A `then` that names a module runs it, and the flow goes on after the `goto` step.
+  `dop diagram` draws each `call` edge with a called node of its own and an arrow from it, labelled `then` when `then` is set.
+  For a `goto` edge it draws the `then` arrow from the `goto` step, labelled with the edge it belongs to.
+- `session`: with `goto`, `resume` makes the target step continue its previous session, and a module with a `resume_prompt` sends that in place of its `prompt` ([Prompts](#prompts)); `fresh` starts a new session.
+  It wins over the target module's `session`, which decides for an edge without one.
 - `when`: an expression; the edge is taken only when it holds, and a resume keeps the decision ([When a condition is decided](#when-a-condition-is-decided)).
 - `park: true`: on an `on_fail` edge with `call`, the run parks on the failing step instead of failing when the called module or flow fails, or when the edge was already taken `max` times ([Parking on a failed step](#parking-on-a-failed-step)).
+
+A review loop is an `on_findings` edge from a review step back to the step that fixes, as in this workflow:
+
+```yaml
+name: reviewed
+modules:
+  implement:
+    type: agent
+    prompt: "Do {{task.title}}. Open findings: {{review.findings}}"
+  review:
+    type: agent
+    access: read-only
+    prompt: "Review the diff against {{base.ref}}."
+    outputs: [review.findings]
+  commit:
+    type: exec
+    cmd: git add -A && git commit -m {{task.id}}
+flows:
+  build:
+    - use: implement
+    - use: review
+      when: diff.files
+      on_findings: { goto: implement, max: 3, min_severity: medium, stop_on_stagnation: true }
+    - use: commit
+```
+
+`dop diagram <workflow.yaml> --format mermaid` draws it with the step's condition on the arrow into `review` and the edge's bound on the dotted arrow:
+
+```mermaid
+flowchart LR
+    subgraph build["Flow: build"]
+        direction LR
+        build__implement["implement (agent, worktree-write)"]
+        build__review["review (agent, read-only)"]
+        build__commit["commit (exec)"]
+        build__implement -- "when: diff.files" --> build__review
+        build__review --> build__commit
+        build__review -. "findings (max 3)" .-> build__implement
+    end
+```
+
+`review` runs when the lane's diff names a file.
+Its blocking findings send the flow back to `implement`, which reads them as `{{review.findings}}`, and the flow then comes to `review` again.
+The edge is taken at most 3 times.
+It stops earlier when a review has no finding of severity `medium` or higher to act on, or when a review that answers the findings the edge sent back has no fewer of them than the review before.
+The flow goes on to `commit` once a review delivers no blocking finding; a loop that ends on stagnation or `max` fails the flow, because `exhausted` is `fail` by default.
+
+After each review attempt that delivers findings, the engine decides the `on_findings` edge in this order:
+
+```mermaid
+flowchart TB
+    R["review delivers findings"] --> W{"edge when holds<br/>or is unset?"}
+    W -->|no| ON["flow goes on"]
+    W -->|yes| B{"blocking findings?"}
+    B -->|"none: no_blocking"| ON
+    B -->|some| S{"stop_on_stagnation, edge sent<br/>the attempt before back and<br/>no fewer than then?"}
+    S -->|no| M{"edge taken<br/>max times?"}
+    S -->|"yes: stagnation"| X{"loop ends:<br/>exhausted, fail_severity"}
+    M -->|"yes: max"| X
+    M -->|no| T["take the edge:<br/>goto or call"]
+    X -->|"pass, nothing open at fail_severity"| ON
+    X -->|"fail, or open at fail_severity"| F["flow fails"]
+```
 
 `on_fail` is taken when the step fails.
 `on_findings` is taken when the step's review delivers findings, and goes back only for blocking findings: actionable findings (`actionable` is not `false`) with severity at or above `min_severity` (`high > medium > low`, default `low`).
 Findings with `actionable: false` do not trigger retries or count toward stagnation, while remaining in `loop_ended` (`open_findings`) and residual board notes.
-It ends when the edge was taken `max` times or, with `stop_on_stagnation: true`, when an attempt has at least as many blocking findings as the one before.
+It ends when the edge was taken `max` times or, with `stop_on_stagnation: true`, on stagnation: an attempt has at least as many blocking findings as the one before.
+Stagnation is judged only between two attempts of which the later one answers the findings of the earlier one, that is, when this step's own `on_findings` edge was taken on the attempt before.
+An attempt that the edge of another step led to, such as a gate or a second review, takes the edge as long as `max` allows when the edge was not taken on the attempt before it.
+The journal's `edge_taken` events decide this, so a resume decides the same.
+Stagnation is checked before `max`, so `loop_ended` names `stagnation` when both apply.
 A failed attempt that a [wave resume](runs.md#wave-resume) runs again is not the one before: the rerun compares with the attempt ahead of it.
 An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (`exhausted: pass`).
 With `fail_severity` (`high`, `medium` or `low`, default unset), a loop that ends on `stagnation` or `max` with `exhausted: pass` still fails the flow as exhausted when at least one actionable finding at or above `fail_severity` remains open.
 The journal records the reason (`loop_ended`) and the findings left open, and `dop run` names their count.
+It records them once per attempt: a resume that comes to an ended loop again journals no second `loop_ended`, and journals the one the journal lacks when the run stopped before it.
 `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` belong to `on_findings` only; on `on_fail` they fail validation.
 
 ### Parking on a failed step
@@ -764,11 +948,33 @@ flows:
       on_fail: { call: repair-base, then: base-clean, max: 2, park: true }
 ```
 
+With `park: true`, the run waits on the failed step in two cases, the called module or flow fails or the edge was already taken `max` times, and other failures of the edge fail the flow:
+
+```mermaid
+stateDiagram-v2
+    [*] --> step: the step runs
+    step --> goes_on: ok
+    step --> repair: fails
+    repair --> step: ok, no then
+    repair --> goes_on: ok, continues at then
+    repair --> parked: fails
+    step --> parked: fails, edge already taken max times
+    step --> failed: fails, edge when does not hold
+    repair --> failed: ok, then module fails
+    parked --> step: dop resume
+```
+
+An edge whose `when` does not hold is not taken, so the step's failure fails the flow.
+A module that `then` names and that fails after an ok call fails the flow too.
 A parked run journals `node_waiting` on the failing step, with `parks_step: true` and the step's and the repair's failure as `reason`.
 It ends interrupted: no `run_completed`, no `failure` or `exhausted` transition, and its lane stays.
 
 `dop resume` runs the failed step again, not the repair.
 When the step passes, the flow goes on from it.
+The step's next attempt follows its [`session`](#modules) as a rerun without a park does: with `resume` it continues the latest attempt's session on that attempt's account.
+The same holds for an agent node of the called flow.
+As the resume passes the failed step, it takes up every attempt the park left behind, the called flow's included, in the order they started: their accounts count for later [`after` routes](policy.md#conditional-branches-after-and-fallback-accounts-fallback), also when the step passes and the called flow does not run again.
+A `session` on a `goto` edge taken after the resume wins over the module's also for the target's first attempt since the resume.
 When it fails again, the edge is taken as before and the called flow starts from its first step; rounds taken before the park stay counted, so an edge at its `max` parks the run again at once.
 
 `park` on a `goto` edge or an `on_findings` edge fails validation.
@@ -800,6 +1006,7 @@ modules:
 
 `dop validate` loads the workflow and checks, among others:
 
+- every base that `extends` names exists, the chain has no cycle, and every variable of an expanded place is set ([Extending a workflow](#extending-a-workflow));
 - the entry flow and the `scheduler.land` flow exist, and the land flow is not the entry flow;
 - every key is one the format declares;
 - every flow has at least one step, step ids are unique per flow (a step without `id` takes its module's name, else its flow's), and every `use`, `run`, `goto`, `call` and `then` names something that exists;

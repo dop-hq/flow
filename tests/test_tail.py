@@ -9,6 +9,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+import dopflow.tail
 from dopflow import cli
 from dopflow.cli import app
 from dopflow.harnesses import register_harness, unregister_harness
@@ -178,7 +179,7 @@ def _record_follow(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
         followed.append(run_dir)
         yield from ()
 
-    monkeypatch.setattr(cli, "follow_run", fake_follow)
+    monkeypatch.setattr(dopflow.tail, "follow_run", fake_follow)
     return followed
 
 
@@ -364,7 +365,7 @@ def test_tail_cli_prints_the_quiet_hint_on_stderr(runs_dir: Path, monkeypatch: p
     def fake_follow(run_dir: Path, **_: object):
         yield Quiet(120)
 
-    monkeypatch.setattr(cli, "follow_run", fake_follow)
+    monkeypatch.setattr(dopflow.tail, "follow_run", fake_follow)
     res = CliRunner().invoke(app, ["tail", RUN_ID, "--runs-dir", str(runs_dir)])
     assert res.exit_code == 0
     assert "the run may be interrupted" in res.stderr and "dop resume" in res.stderr
@@ -401,3 +402,32 @@ def test_an_exec_node_log_is_no_session(tmp_path: Path) -> None:
     journal.append(RunCompletedEvent(run_id=journal.run_id, ok=True))
     seen = list(follow_run(run_dir, decoder_for=lambda _: None, sleep=lambda _: None))
     assert not [s for s in seen if isinstance(s, SessionLine)]
+
+
+def _resumed_run(tmp_path: Path) -> tuple[Path, list[str]]:
+    """A run that failed, got a board write made up later, and was resumed to a second end."""
+    run_dir, journal, review_log = _review_run(tmp_path)
+    (run_dir / "logs" / "build_review-1.jsonl").write_text("".join(review_log))
+    failed = journal[-1].replace('"ok": true', '"ok": false')
+    late = next(ln for ln in journal if '"node_completed"' in ln and "build/review" in ln)
+    resumed = journal[0].replace('"resumed": false', '"resumed": true')
+    return run_dir, [*journal[:-1], failed, late, resumed, journal[-1]]
+
+
+def test_tail_of_a_resumed_run_goes_past_the_earlier_run_completed(tmp_path: Path) -> None:
+    run_dir, journal = _resumed_run(tmp_path)
+    (run_dir / "events.jsonl").write_text("".join(journal))
+    seen = list(follow_run(run_dir, decoder_for=lambda _: None, sleep=lambda _: pytest.fail("not done")))
+    events = [getattr(s, "event", None) for s in seen if not isinstance(s, SessionLine)]
+    assert len(events) == len(journal)
+    assert [getattr(s, "ok", None) for s in seen if getattr(s, "event", None) == "run_completed"] == [False, True]
+    assert getattr(seen[-1], "event", None) == "run_completed"
+
+
+def test_tail_follows_a_resumed_run_until_its_new_run_completed(tmp_path: Path) -> None:
+    run_dir, journal = _resumed_run(tmp_path)
+    (run_dir / "events.jsonl").write_text("".join(journal[:-1]))  # resumed and running
+    steps = [lambda: (run_dir / "events.jsonl").write_text("".join(journal))]
+    seen = list(follow_run(run_dir, decoder_for=lambda _: None, sleep=lambda _: steps.pop(0)()))
+    assert not steps
+    assert getattr(seen[-1], "ok", None) is True

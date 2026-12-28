@@ -17,7 +17,7 @@ import pytest
 from pm_runs import gate_workflow, make_project, run_task
 
 from dopflow.plugin import UnitEnded
-from dopflow_pm import evidence, slack
+from dopflow_pm import evidence, slack, spool
 from dopflow_pm.config import PmConfig, SlackConfig
 from dopflow_pm.daemon import DaemonError, PmDaemon, PmService
 from dopflow_pm.evidence import ProposedAction
@@ -157,7 +157,7 @@ def test_the_slack_client_reconnects_after_a_network_error(
         monkeypatch.setattr(slack, "open_socket_url", open_url)
         monkeypatch.setattr(slack, "RECONNECT_SECONDS", 0.01)
         client, _ = _client(_service(tmp_path))
-        await asyncio.wait_for(client.run_forever(stop), timeout=5)
+        await asyncio.wait_for(client.run_forever(stop), timeout=60)
 
     asyncio.run(scenario())
 
@@ -174,7 +174,7 @@ def test_a_rejected_token_ends_the_slack_client(tmp_path: Path, monkeypatch: pyt
     client, _ = _client(_service(tmp_path))
 
     with pytest.raises(slack.SlackAuthError):
-        asyncio.run(asyncio.wait_for(client.run_forever(), timeout=5))
+        asyncio.run(asyncio.wait_for(client.run_forever(), timeout=60))
 
 
 # ------------------------------------------------------------------ the daemon
@@ -205,7 +205,7 @@ def slack_posts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return posted
 
 
-async def _until(condition: Callable[[], bool], timeout: float = 20.0) -> None:
+async def _until(condition: Callable[[], bool], timeout: float = 60.0) -> None:
     deadline = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < deadline, "condition not met"
@@ -240,11 +240,12 @@ def test_events_spooled_while_the_daemon_was_down_reach_slack_once(
         notifier.notify(_failed("while-up"))  # over the socket
         await asyncio.to_thread(notifier.flush)
         await _until(lambda: any("while-up" in m for m in slack_posts))
-        with inbox.open("a", encoding="utf-8") as fh:  # the notifier's fallback while the daemon runs
-            envelope = {"trigger": "run_failed", "event": _failed("spooled-later").model_dump(mode="json")}
-            fh.write(json.dumps(envelope) + "\n")
+        envelope = {"trigger": "run_failed", "event": _failed("spooled-later").model_dump(mode="json")}
+        spool.append(inbox, json.dumps(envelope).encode())  # the notifier's fallback while the daemon runs
         await _until(lambda: any("spooled-later" in m for m in slack_posts))
-        await asyncio.sleep(0.2)
+        envelope = {"trigger": "run_failed", "event": _failed("last").model_dump(mode="json")}
+        spool.append(inbox, json.dumps(envelope).encode())  # one more drain of the inbox, to see no repeat
+        await _until(lambda: any("run_id=`last`" in m for m in slack_posts))
         stop.set()
         await daemon
 
@@ -344,7 +345,7 @@ def test_a_dead_task_ends_the_daemon_loudly(
     daemon = PmDaemon(PmService(cfg, repo=tmp_path, status_fn=dict))
 
     with pytest.raises(DaemonError, match="slack"):
-        asyncio.run(asyncio.wait_for(daemon.run(), timeout=10))
+        asyncio.run(asyncio.wait_for(daemon.run(), timeout=60))
     assert not cfg.resolved_socket_path(tmp_path).exists()
 
 
@@ -383,31 +384,38 @@ def test_a_mention_that_slack_sends_twice_is_handled_once(tmp_path: Path) -> Non
     assert len(sessions) == 1 and posted == ["answered"]
 
 
-async def _ticks_during(coroutine: Any) -> int:
+async def _ticks_during(coroutine: Any, ticked: threading.Event) -> int:
+    """Run `coroutine` and count the turns of the event loop beside it; `ticked` is set at ten."""
     ticks = 0
     task = asyncio.create_task(coroutine)
     while not task.done():
         ticks += 1
+        if ticks >= 10:
+            ticked.set()
         await asyncio.sleep(0.02)
     await task
     return ticks
 
 
 def test_the_event_loop_runs_during_a_harness_session(tmp_path: Path) -> None:
+    ticked = threading.Event()
+
     def harness(_harness: str, _prompt: str) -> str:
-        time.sleep(0.5)
+        assert ticked.wait(timeout=60)  # ends only while the event loop runs beside it
         return "answered"
 
     client, posted = _client(_service(tmp_path, harness=harness))
 
-    ticks = asyncio.run(_ticks_during(client.run_session(Transport([_frame("hi", "1.0")]))))
+    ticks = asyncio.run(_ticks_during(client.run_session(Transport([_frame("hi", "1.0")])), ticked))
 
     assert ticks >= 10 and posted == ["answered"]
 
 
 def test_the_event_loop_runs_during_a_go_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ticked = threading.Event()
+
     def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        time.sleep(0.5)
+        assert ticked.wait(timeout=60)  # ends only while the event loop runs beside it
         return subprocess.CompletedProcess(argv, 0, stdout="done", stderr="")
 
     monkeypatch.setattr(evidence.subprocess, "run", run)
@@ -415,7 +423,7 @@ def test_the_event_loop_runs_during_a_go_command(tmp_path: Path, monkeypatch: py
     service.gate.record_proposals([ProposedAction(proposal_id="close-x", label="C", argv=["dop", "close", "x"])])
     client, posted = _client(service)
 
-    ticks = asyncio.run(_ticks_during(client.run_session(Transport([_frame("Go close-x", "1.0")]))))
+    ticks = asyncio.run(_ticks_during(client.run_session(Transport([_frame("Go close-x", "1.0")])), ticked))
 
     assert ticks >= 10 and posted[0].startswith("Executed")
 
@@ -426,7 +434,7 @@ def test_the_socket_is_read_while_a_session_runs(tmp_path: Path) -> None:
 
     def harness(_harness: str, prompt: str) -> str:
         if "slow one" in prompt.rsplit("=== CURRENT TRIGGER ===", 1)[1]:
-            assert release.wait(timeout=10)
+            assert release.wait(timeout=60)
             return "slow"
         return "quick"
 

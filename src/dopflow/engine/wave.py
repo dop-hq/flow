@@ -33,7 +33,8 @@ from the journal as any run's do. A pool that had started reads its units from t
 evaluates its `items:` again only if it had not, and one with `intake: live` goes on taking in what
 the intake admits: a unit run that ended is skipped and read from its
 journal, a closed one counts as not landed and its task gets `failure`, an interrupted one continues
-with its sessions, and a unit that had not started starts.
+with its sessions, and a unit that had not started starts. A unit that later runs completed is left
+out instead, also when its unit run is closed.
 
 While a wave runs, `<runs-dir>/scheduler.json` names it and its unit runs; `dop status` reads it.
 """
@@ -47,7 +48,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +57,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 
 from dopflow import __version__
+from dopflow.choices import PoolIntake, PoolOrder
 from dopflow.engine.edges import _FAILURE_KEYS, truncate_tail
 from dopflow.engine.errors import (
     IntakeRefused,
@@ -92,17 +94,24 @@ from dopflow.journal import (
     RunCompletedEvent,
     RunStartedEvent,
     RunState,
+    UnitFinish,
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
+    extends_run_file,
+    finished_note,
     kept_lane_tasks,
+    landed_passes,
     list_run_journals,
     new_run_id,
     open_unit_runs,
     pool_passes,
     read_state,
+    run_of_workflow,
     run_segments_ms,
     scheduler_alive,
+    unit_finish,
+    unit_run_finish,
     utc_now_iso,
 )
 from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
@@ -111,10 +120,9 @@ from dopflow.processes import process_identity
 from dopflow.protocols import RouteRequest, Task, Workspace
 from dopflow.routing import accounts_cap
 from dopflow.rules import (
-    PoolIntake,
-    PoolOrder,
     Unit,
     in_dependency_order,
+    parse_intake_filters,
     pool_start_order,
     select_tasks,
 )
@@ -243,6 +251,11 @@ def failed_waves(runs_dir: Path) -> list[EventJournal]:
     ]
 
 
+def _close_advice(unit_run: str) -> str:
+    """How the error of a unit the wave left out ends while its unit run `unit_run` is open."""
+    return f"; close it with dop close {unit_run}"
+
+
 def _open_units_note(runs_dir: Path, wave_run: str) -> str:
     """The open unit runs `dop close` closes with the wave run `wave_run`, as a sentence part."""
     units = open_unit_runs(runs_dir, wave_run)
@@ -255,26 +268,44 @@ def _open_units_note(runs_dir: Path, wave_run: str) -> str:
     )
 
 
+def _owner_of(journal: EventJournal) -> tuple[str, str]:
+    """The workflow that started the wave run of `journal`, and what alone continues the run: that
+    workflow, or for a run of a workflow with `extends` the file it started from."""
+    named = f"workflow '{journal.reconstruct().workflow}'"
+    path = extends_run_file(journal.read_events())
+    return (named, "that workflow") if path is None else (f"{named} from {path}", "that file")
+
+
 def interrupted_wave_message(runs_dir: Path, journal: EventJournal) -> str:
     """Why this workflow cannot continue the interrupted wave run of `journal`: another workflow
     started it. Names `dop close`, the open unit runs it closes too, and their tasks' board status."""
-    workflow = journal.reconstruct().workflow
+    started_by, owner = _owner_of(journal)
     return (
-        f"wave run {journal.run_id} of workflow '{workflow}' is interrupted, and only that workflow "
+        f"wave run {journal.run_id} of {started_by} is interrupted, and only {owner} "
         f"continues it; close it with dop close {journal.run_id} to start a new wave"
         + _open_units_note(runs_dir, journal.run_id)
     )
 
 
-def failed_wave_message(runs_dir: Path, journal: EventJournal, *, workflow: str | None = None) -> str:
+def renamed_wave_message(runs_dir: Path, journal: EventJournal, *, workflow: str) -> str:
+    """Why `dop run` starts no wave beside the interrupted wave run of `journal`, which this
+    workflow file started before it was renamed to `workflow`: `dop resume` continues it."""
+    return (
+        f"wave run {journal.run_id} of this workflow file is interrupted and started as workflow "
+        f"'{journal.reconstruct().workflow}', not '{workflow}'; continue it with dop resume, or close it "
+        f"with dop close {journal.run_id} to start a new wave" + _open_units_note(runs_dir, journal.run_id)
+    )
+
+
+def failed_wave_message(runs_dir: Path, journal: EventJournal, *, foreign: bool = False) -> str:
     """Why no wave starts while the wave run of `journal` is failed: repair its wave lane and
-    continue it with `dop resume`, or close it with `dop close`. When another workflow than
-    `workflow` started it, only that workflow continues it, so the message names `dop close`."""
-    started_by = journal.reconstruct().workflow
-    if workflow is not None and started_by != workflow:
+    continue it with `dop resume`, or close it with `dop close`. A `foreign` one, which another
+    workflow started, only that workflow continues, so the message names `dop close`."""
+    if foreign:
+        started_by, owner = _owner_of(journal)
         return (
-            f"wave run {journal.run_id} of workflow '{started_by}' failed and is neither landed nor closed, "
-            f"and only that workflow continues it; close it with dop close {journal.run_id} to start a new wave"
+            f"wave run {journal.run_id} of {started_by} failed and is neither landed nor closed, "
+            f"and only {owner} continues it; close it with dop close {journal.run_id} to start a new wave"
             + _open_units_note(runs_dir, journal.run_id)
         )
     return (
@@ -416,26 +447,37 @@ class WaveMixin(EngineHost):
         if problems:
             raise WaveRefused(f"{problems[0]} (dop validate lists every such read)")
 
+    def _owns(self, journal: EventJournal) -> bool:
+        """Whether the wave run of `journal` is one of this workflow, whatever name its file had when
+        it started (`run_of_workflow`)."""
+        return run_of_workflow(
+            journal, journal.reconstruct(), workflow=self.workflow.name, path=self.workflow_path, any_name=True
+        )
+
     def wave_to_continue(self, *, resume: bool) -> EventJournal | None:
         """The wave run `run_wave` continues instead of starting a wave, or None to start one.
 
         The interrupted wave run of the runs directory comes first. A failed one blocks a new wave;
-        only `resume` continues it, and only one of this workflow (the latest). Raises `WaveRefused`
-        for a wave run that blocks a new wave and that this call does not continue, including a
-        failed one of another workflow that `resume` finds no wave run of its own beside."""
+        only `resume` continues it, and only one of this workflow (the latest). Without `resume`,
+        a wave run this workflow file started under another name is not continued either. Raises
+        `WaveRefused` for a wave run that blocks a new wave and that this call does not continue,
+        including a failed one of another workflow that `resume` finds no wave run of its own
+        beside."""
         waiting = interrupted_waves(self.runs_dir)
         if waiting:
-            if waiting[-1].reconstruct().workflow != self.workflow.name:
+            if not self._owns(waiting[-1]):
                 raise WaveRefused(interrupted_wave_message(self.runs_dir, waiting[-1]))
+            if not resume and waiting[-1].reconstruct().workflow != self.workflow.name:
+                raise WaveRefused(renamed_wave_message(self.runs_dir, waiting[-1], workflow=self.workflow.name))
             return waiting[-1]
         failed = failed_waves(self.runs_dir)
         if not failed:
             return None
         if resume:
-            ours = [j for j in failed if j.reconstruct().workflow == self.workflow.name]
+            ours = [j for j in failed if self._owns(j)]
             if ours:
                 return ours[-1]
-        raise WaveRefused(failed_wave_message(self.runs_dir, failed[-1], workflow=self.workflow.name))
+        raise WaveRefused(failed_wave_message(self.runs_dir, failed[-1], foreign=not self._owns(failed[-1])))
 
     def wave_units(self, only_task: str | None = None) -> list[Unit]:
         """The units of a wave that starts now: the unit holding `only_task`, which the intake must
@@ -488,6 +530,8 @@ class WaveMixin(EngineHost):
                     unit_events = unit_journal.read_events()
                     if unit_journal.reconstruct().status != "interrupted":
                         continue
+                    if unit_run_finish(self.runs_dir, unit_journal, wave_events).overtaken:
+                        continue  # the pool does not continue it
                     first_task_id = (prior.unit_tasks.get(unit_id) or [unit_id])[0]
                     task: Task | None = None
                     if self.tasks is not None:
@@ -538,6 +582,27 @@ class WaveMixin(EngineHost):
         """`run_wave` without the board commit at its end; `own` holds a lock until the wave ends."""
         state_file = _WaveStateFile(self, "")
         state_file.refuse_if_taken()  # first: a wave another process runs is no interrupted one
+        pending: EventJournal | None = None
+        with contextlib.suppress(WaveRefused):  # raised again below, after the workflow's own refusals
+            pending = self.wave_to_continue(resume=resume)
+        if pending is not None:
+            kept = parse_intake_filters(pending.reconstruct().intake_filters)
+            if self.intake_filters and set(self.intake_filters) != set(kept):
+                started = f"--intake {','.join(map(str, kept))}" if kept else "no --intake"
+                raise WaveRefused(
+                    f"wave run {pending.run_id} waits to be continued and started with {started}, not with "
+                    f"--intake {','.join(map(str, self.intake_filters))}; continue it without --intake, or "
+                    f"close it first with dop close {pending.run_id}"
+                )
+            if kept != self.intake_filters:  # a continued wave keeps the filters it started with
+                return await self._with_intake(kept)._run_wave(only_task=only_task, resume=resume, own=own)
+        if pending is not None and (engine := self._continuing(pending)) is not self:
+            # the journaled workflow alone decides: its refusals are not this workflow's to overrule
+            try:
+                return await engine._run_wave(only_task=only_task, resume=resume, own=own)
+            finally:
+                if engine.tasks is not self.tasks:
+                    engine._commit_board(f"dopflow wave run {pending.run_id}", scope="wave")
         self.refuse_wave()
         self.reconcile_board()
         waiting = self.wave_to_continue(resume=resume)
@@ -548,6 +613,8 @@ class WaveMixin(EngineHost):
                 f"wave run {waiting.run_id} waits to be continued, which dop run does without --only; "
                 f"--only starts a new wave, so close it first with dop close {waiting.run_id}"
             )
+        if only_task is not None:
+            only_task = self._read_task(only_task).id  # the board's spelling, which the units hold
         if self.router is None:
             self.default_harness()  # stops before the first node when no harness resolves
         actor = self.actor()
@@ -636,7 +703,10 @@ class WaveMixin(EngineHost):
         # the wave's stand-in task: it keys the wave's nodes and is no board task
         task = Task(id=journal.run_id, title=f"wave {journal.run_id}")
         workflow_file = (
-            _keep_source(journal.run_dir, "workflow", self.workflow_path, self.workflow_source)
+            _keep_source(
+                journal.run_dir, "workflow", self.workflow_path, self.workflow_source,
+                extends=self.workflow.extends_files,
+            )
             if self.workflow_path is not None and self.workflow_source is not None
             else None
         )
@@ -665,6 +735,7 @@ class WaveMixin(EngineHost):
                 wave_unit_tasks=unit_tasks or None,
                 wave_only=only_task,
                 worktree=ws.path.name or None,
+                intake_filters=[str(f) for f in self.intake_filters] or None,
                 actor=actor,
                 recorded_outputs=self.workflow.recorded_outputs or None,
             )
@@ -735,6 +806,10 @@ class WaveMixin(EngineHost):
                     ws = run.ws
                 await self._run_flow(run, flow_name=flow_name)
                 landed = flow_name == land
+            if not self.land and self.workflow.scheduler.land:
+                # journaled only: the wave lane holds the units' work, so it stays (`land_skipped`)
+                flow_name = self.workflow.scheduler.land
+                journal.append(LandSkippedEvent(flow=flow_name, reason=f"--no-land: the land flow '{flow_name}' is skipped"))
         except _FlowFailure as exc:
             ok, error = False, str(exc)
         except _TaskParked as exc:
@@ -1060,6 +1135,64 @@ class WaveMixin(EngineHost):
                 end(result)
 
         resume_runs: dict[str, str] = {}  # interrupted unit runs the pool continues, by unit
+        # units left out as later runs of the workflow file completed them: only a refresh takes them back
+        overtaken: set[str] = set()
+        # when the pool took in each unit added after its start: only runs since then count for it
+        added_at = {
+            ev.unit: ev.ts
+            for ev in run.journal.read_events()
+            if isinstance(ev, PoolUnitAddedEvent) and ev.node_id == nid
+        }
+
+        def finish_of(unit_id: str, unit_run: str | None) -> UnitFinish:
+            """What later runs completed of the unit: of its unit run `unit_run`, else of a unit
+            that started none, since the wave run started. Both count the tasks on the unit's kept
+            lane as the unit's to land."""
+            if unit_run is not None:
+                unit_journal = EventJournal(self.runs_dir / unit_run)
+                return unit_run_finish(self.runs_dir, unit_journal, run.journal.read_events())
+            return unit_finish(
+                self.runs_dir,
+                run.journal,
+                unit_tasks.get(unit_id, [unit_id]),
+                landed=wave.landed_tasks,
+                since=added_at.get(unit_id),
+                unit_id=unit_id,
+                kept=kept.get(unit_id, []),
+            )
+
+        def leave_out(unit_id: str, unit_run: str | None, finish: UnitFinish) -> None:
+            """End a unit of a continued wave without running it, as later runs completed it; an
+            interrupted unit run stays open until `dop close`, and what it landed on the wave lane
+            stays landed."""
+            overtaken.add(unit_id)
+            note = finished_note(finish.by)
+            landed_tasks: list[str] = []
+            met: dict[str, MetCriteria] = {}
+            if unit_run is None:
+                why = f"not started: {note}"
+            else:
+                unit_journal = EventJournal(self.runs_dir / unit_run)
+                state = unit_journal.reconstruct()
+                why = f"unit run {unit_run} is not continued: {note}"
+                if state.status != "closed":
+                    why += _close_advice(unit_run)
+                landed_tasks = landed_passes(unit_journal)
+                reported = state.met_criteria
+                met = {t: m for t, m in reported.items() if t in landed_tasks}
+            end(
+                UnitEnd(
+                    unit_id=unit_id,
+                    pool=step.step_id,
+                    run_id=unit_run,
+                    landed=False,
+                    status="not_started",
+                    error=why,
+                    landed_tasks=landed_tasks,
+                    met_criteria=met,
+                )
+            )
+
         if prior is not None:
             for earlier in prior.earlier_ends:
                 keep_landed(
@@ -1068,6 +1201,8 @@ class WaveMixin(EngineHost):
             pending = []
             for unit_id in units:
                 if (journaled := prior.unit_ends.get(unit_id)) is not None:
+                    if journaled.status == "not_started" and finish_of(unit_id, journaled.run_id).overtaken:
+                        overtaken.add(unit_id)
                     settle(
                         UnitEnd(
                             unit_id=unit_id,
@@ -1075,7 +1210,7 @@ class WaveMixin(EngineHost):
                             run_id=journaled.run_id,
                             landed=journaled.landed,
                             status=journaled.status,
-                            error=journaled.error,
+                            error=self._standing_error(journaled),
                             landed_tasks=_ended_landed_tasks(journaled, unit_tasks.get(unit_id, [unit_id])),
                             met_criteria=dict(journaled.met_criteria),
                         )
@@ -1090,6 +1225,17 @@ class WaveMixin(EngineHost):
                     resume_runs[unit_id] = unit_run
             pending = [*resume_runs, *pending]
             released.update(not_landed)  # the board may have changed while no one watched
+        if not run.fresh:
+            for unit_id in list(pending):
+                finish = finish_of(unit_id, resume_runs.get(unit_id))
+                if finish.overtaken:
+                    pending.remove(unit_id)
+                    leave_out(unit_id, resume_runs.pop(unit_id, None), finish)
+                elif finish.by:
+                    log.warning(
+                        "pool '%s' runs unit %s, though %s: %s not completed",
+                        step.step_id, unit_id, finished_note(finish.by), ", ".join(finish.left),
+                    )
         # unit runs an earlier start of the wave set aside: continued after every other unit
         set_aside = set(prior.set_aside) if prior is not None else set()
 
@@ -1251,6 +1397,8 @@ class WaveMixin(EngineHost):
             ended = {u: unit_tasks.get(u, [u]) for u in units if u in not_landed}
             # a unit that comes back by itself needs a board change since it ended; "" is no task
             waits = {u: "" for u in stopped if source == "intake" and u not in released}
+            if source == "intake":  # the board may still admit what a later run completed
+                waits.update(dict.fromkeys(overtaken, ""))
             found = units_to_take_back(
                 ended,
                 formed,
@@ -1278,6 +1426,7 @@ class WaveMixin(EngineHost):
                     self._wave_units_ended[:] = [r for r in self._wave_units_ended if r.unit_id != unit_id]
                 stopped.pop(unit_id, None)
                 released.discard(unit_id)
+                overtaken.discard(unit_id)
                 waited.pop(unit_id, None)
                 unit_tasks.pop(unit_id, None)
                 tids = [t.id for t in unit]
@@ -1469,7 +1618,7 @@ class WaveMixin(EngineHost):
                     run_id=ev.run_id,
                     landed=ev.landed,
                     status=ev.status,
-                    error=ev.error,
+                    error=self._standing_error(ev),
                     landed_tasks=landed_tasks,
                     met_criteria=dict(ev.met_criteria),
                 )
@@ -1482,6 +1631,15 @@ class WaveMixin(EngineHost):
         run.wave.landed.extend(prior.ended.landed)
         run.outputs[f"{step.step_id}.landed"] = list(prior.ended.landed)
         run.outputs[f"{step.step_id}.not_landed"] = list(prior.ended.not_landed)
+
+    def _standing_error(self, ended: UnitRunEndedEvent) -> str | None:
+        """The error of a journaled unit end as it holds now: without the advice to close its unit
+        run once that run is closed."""
+        if ended.run_id is None or ended.error is None or not ended.error.endswith(_close_advice(ended.run_id)):
+            return ended.error
+        if EventJournal(self.runs_dir / ended.run_id).reconstruct().status != "closed":
+            return ended.error
+        return ended.error.removesuffix(_close_advice(ended.run_id))
 
     def _pool_resume_tasks(
         self, step: StepSpec, units: list[str], prior: PoolPass
@@ -1513,8 +1671,9 @@ class WaveMixin(EngineHost):
 
     def _unit_end_from_journal(self, run: LiveRun, step: StepSpec, tasks: list[Task], run_id: str) -> UnitEnd | None:
         """How the unit run `run_id` of the unit of `tasks` ended, read from its own journal, or None
-        when it is interrupted and continues. A unit run a person closed counts as not landed, and
-        the task it stopped at gets `failure`."""
+        when the pool decides about it: it is interrupted, or a person closed it and later runs
+        completed all its unit had left to do (`unit_run_finish`). Any other unit run a person closed
+        counts as not landed, and the task it stopped at gets `failure` (`_stopped_at`)."""
         journal = EventJournal(self.runs_dir / run_id)
         state = journal.reconstruct()
         unit_id = state.only_task or tasks[0].id
@@ -1539,18 +1698,23 @@ class WaveMixin(EngineHost):
             case "failed":
                 pass
             case "closed":
+                finish = unit_run_finish(self.runs_dir, journal, run.journal.read_events())
+                if finish.overtaken:
+                    return None
                 reason = f": {state.closed_reason}" if state.closed_reason else ""
                 end.status, end.error = "closed", f"unit run {run_id} was closed{reason}"
-                self._fail_closed_unit(run, self._stopped_at(journal, tasks), end)
+                self._fail_closed_unit(run, self._stopped_at(journal, tasks, finish.by), end)
             case _:
                 return None
         return end
 
     @staticmethod
-    def _stopped_at(journal: EventJournal, tasks: list[Task]) -> Task:
-        """The task a closed unit run was working on: the first whose pass did not end ok, else the last."""
+    def _stopped_at(journal: EventJournal, tasks: list[Task], completed: Collection[str]) -> Task:
+        """The task a closed unit run was working on: the first whose pass did not end ok, else the
+        last, of the tasks not in `completed`, those later runs completed."""
         done = set(journal.reconstruct().passed_tasks)
-        return next((t for t in tasks if t.id not in done), tasks[-1])
+        open_tasks = [t for t in tasks if t.id not in completed] or tasks
+        return next((t for t in open_tasks if t.id not in done), open_tasks[-1])
 
     def _fail_closed_unit(self, run: LiveRun, task: Task, end: UnitEnd) -> None:
         """Apply `failure` to the task of a unit run a person closed; a failed board write is

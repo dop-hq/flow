@@ -16,16 +16,33 @@ from pathlib import Path
 
 from dopflow.journal import (
     EventJournal,
+    JournalEvent,
     PolicyChangedEvent,
+    RunStartedEvent,
+    RunState,
     SourceFile,
     TaskAsRead,
     WorkflowChangedEvent,
+    awaits_resume,
+    extends_run_file,
+    list_run_journals,
+    resumable_runs,
+    run_hold,
 )
+from dopflow.ownership import run_owned
 from dopflow.protocols import Task
+from dopflow.schema import WorkflowSpec, journaled_workflow_spec
+from dopflow.workflow_files import current_source
 
 
 def _safe_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "node"
+
+
+def _lane_readable(path: Path) -> bool:
+    """Whether the lane at `path` is a directory dopflow can enter and list. A node can remove its
+    lane or take these permissions away, and then nothing is read from it. Never raises."""
+    return os.path.isdir(path) and os.access(path, os.R_OK | os.X_OK)
 
 
 def _write_prompt(run_dir: Path, nid: str, attempt: int, text: str, limit_waits: int = 0) -> str:
@@ -50,7 +67,9 @@ def _write_prompt(run_dir: Path, nid: str, attempt: int, text: str, limit_waits:
             n += 1
 
 
-def _keep_source(run_dir: Path, kind: str, path: Path, data: bytes | None = None) -> SourceFile:
+def _keep_source(
+    run_dir: Path, kind: str, path: Path, data: bytes | None = None, *, extends: Sequence[Path] = ()
+) -> SourceFile:
     """Hash `data` (the content of `path`, read now when None) and keep a copy of it as
     `artifacts/<kind>-<sha12><suffix>`.
 
@@ -65,7 +84,146 @@ def _keep_source(run_dir: Path, kind: str, path: Path, data: bytes | None = None
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    return SourceFile(path=str(path.resolve()), sha256=digest, copy_path=rel)
+    return SourceFile(
+        path=str(path.resolve()), sha256=digest, copy_path=rel, extends=[str(base) for base in extends] or None
+    )
+
+
+def journaled_spec(run_dir: Path, events: Sequence[JournalEvent]) -> WorkflowSpec | None:
+    """The merged workflow the run of `events` started with, from the copy in its run directory; None
+    for a run of a workflow without `extends`, whose resume reads the file.
+
+    Raises:
+        RuntimeError: the copy is missing, is outside the run directory, no longer holds what the
+            journal names or no longer validates, so the run cannot continue on the workflow it
+            started with.
+    """
+    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    if first is None or first.workflow_file is None or first.workflow_file.extends is None:
+        return None
+    source = first.workflow_file
+    copy = (run_dir / source.copy_path).resolve()
+    data = copy.read_bytes() if copy.is_relative_to(run_dir.resolve()) and copy.is_file() else None
+    if data is None or hashlib.sha256(data).hexdigest() != source.sha256:
+        raise RuntimeError(
+            f"run {run_dir.name}: the merged workflow it started with, {copy}, is missing or changed; "
+            f"close the run with dop close {run_dir.name}"
+        )
+    try:
+        return journaled_workflow_spec(data, source.extends or [])
+    except ValueError as exc:
+        raise RuntimeError(
+            f"run {run_dir.name}: the merged workflow it started with no longer loads: {exc}; "
+            f"close the run with dop close {run_dir.name}"
+        ) from exc
+
+
+def unfinished_extends_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[EventJournal, RunState]]:
+    """The runs `dop resume` looks after (interrupted runs and failed wave runs) that started from
+    `workflow_path` with `extends`, newest first. Unit runs are left out: their wave run continues
+    them."""
+    target = str(workflow_path.resolve())
+    found: list[tuple[EventJournal, RunState]] = []
+    for journal in reversed(list_run_journals(runs_dir)):
+        state = journal.reconstruct()
+        if state.wave_run is not None or not awaits_resume(state):
+            continue
+        if extends_run_file(journal.read_events()) == target:
+            found.append((journal, state))
+    return found
+
+
+def overtaken_unit_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[EventJournal, RunState]]:
+    """The interrupted unit runs started from `workflow_path` with `extends` that no wave continues,
+    as later runs completed what they had left to do (`run_hold`), oldest first. Each stays open
+    until `dop close`."""
+    target = str(workflow_path.resolve())
+    found: list[tuple[EventJournal, RunState]] = []
+    for journal in list_run_journals(runs_dir):
+        state = journal.reconstruct()
+        if state.wave_run is None or state.status != "interrupted":
+            continue
+        if extends_run_file(journal.read_events()) != target:
+            continue
+        if run_hold(runs_dir, journal, resume=True) is not None:
+            found.append((journal, state))
+    return found
+
+
+def _runs_with_settings(
+    runs_dir: Path, workflow_path: Path, *, wave: bool, waiting: bool
+) -> Iterator[EventJournal]:
+    """The runs `dop resume` reads settings from, newest first: the wave runs (`wave`) or the runs
+    outside a wave of `workflow_path` (`unfinished_extends_runs`) that it may continue
+    (`run_hold`). With `waiting`, a run that waits for a wave run counts too: the resume continues
+    it when the wave run ends without overtaking it."""
+    for journal, state in unfinished_extends_runs(runs_dir, workflow_path):
+        if (state.wave_units is not None) != wave:
+            continue
+        hold = run_hold(runs_dir, journal, resume=True)
+        if hold is None or (waiting and not hold.overtaken):
+            yield journal
+
+
+def unfinished_merged_workflow(
+    runs_dir: Path, workflow_path: Path, *, wave: bool, waiting: bool = False
+) -> tuple[str, WorkflowSpec] | None:
+    """The id and merged workflow that `dop resume` reads the settings of its wave run from
+    (`wave`), or those of its runs outside a wave: of the latest such run (`_runs_with_settings`,
+    which `waiting` widens) whose copy loads. A run whose copy does not load is left to the engine
+    to report. None when there is no such run.
+
+    Raises:
+        RuntimeError: no copy of such a run loads (`journaled_spec`).
+    """
+    damaged: RuntimeError | None = None
+    for journal in _runs_with_settings(runs_dir, workflow_path, wave=wave, waiting=waiting):
+        try:
+            spec = journaled_spec(journal.run_dir, journal.read_events())
+        except RuntimeError as exc:
+            damaged = damaged or exc
+            continue
+        if spec is not None:
+            return journal.run_id, spec
+    if damaged is not None:
+        raise damaged
+    return None
+
+
+def resumed_workflows(runs_dir: Path, workflow_path: Path, spec: WorkflowSpec) -> list[WorkflowSpec]:
+    """The workflow of every run outside a wave that `dop resume` of `workflow_path` continues, now
+    or once the wave run it waits for ends: its merged workflow, else `spec`, the one the resume
+    loaded. The resume continues the newest run of each task that may be continued
+    (`resumable_runs`), unless another process runs it. A copy that does not load is left to the
+    engine to report."""
+    newest: dict[str, EventJournal] = {}
+    for journal, state in resumable_runs(
+        runs_dir, workflow=spec.name, workflow_path=workflow_path, resume=True, waiting=True
+    ):
+        if state.only_task:
+            newest.setdefault(state.only_task, journal)
+    found: list[WorkflowSpec] = []
+    for journal in newest.values():
+        if not run_owned(runs_dir, journal.run_id):
+            with contextlib.suppress(RuntimeError):
+                found.append(journaled_spec(journal.run_dir, journal.read_events()) or spec)
+    return found
+
+
+def runs_left_to_resume(runs_dir: Path, workflow_path: Path, *, name: str, is_wave: bool) -> list[str]:
+    """Ids of the unfinished runs started from `workflow_path` with `extends` that `dop run` leaves
+    to `dop resume`, oldest first: the file, which now declares `name` and a pool or not
+    (`is_wave`), no longer has the name or mode they started with. A wave run of a file that still
+    has a pool is left out, as `dop run` continues it or refuses to start a wave beside it, and so
+    is a run another process runs now or a later run overtook (`run_hold`)."""
+    left = [
+        journal.run_id
+        for journal, state in unfinished_extends_runs(runs_dir, workflow_path)
+        if (not is_wave if state.wave_units is not None else is_wave or state.workflow != name)
+        and not run_owned(runs_dir, journal.run_id)
+        and run_hold(runs_dir, journal, resume=False) is None
+    ]
+    return left[::-1]
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -87,7 +245,8 @@ def _journal_source_changes(
     """Journal `workflow_changed` and `policy_changed` when a file on disk differs from what the
     engine parsed. Information, not a branch: the run goes on with what the engine parsed."""
     if workflow_file is not None and workflow_path is not None:
-        on_disk = _file_sha256(workflow_path)
+        source = current_source(workflow_path)
+        on_disk = hashlib.sha256(source).hexdigest() if source is not None else None
         if on_disk != workflow_file.sha256:
             journal.append(
                 WorkflowChangedEvent(

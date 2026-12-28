@@ -81,6 +81,7 @@ def test_a_landed_lane_with_uncommitted_changes_warns(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_a_landed_unit_lane_of_a_wave_with_uncommitted_changes_warns(tmp_path: Path) -> None:
     _check(tmp_path, pool=True)
 

@@ -107,11 +107,11 @@ def test_commit_message_prompt_asks_for_no_trailers() -> None:
 
 
 def _gate_cmd(check: str) -> str:
-    """The shipped `gate` module's command with its test commands replaced by `check`, run by plain
-    `sh`: the host's `dop-burst` branch is cut out, a test never reads the host's scheduler."""
-    cmd = yaml.safe_load((REPO / "dopflow.yaml").read_text(encoding="utf-8"))["modules"]["gate"]["cmd"]
-    head, rest = cmd.split("gate='", 1)
-    tail = rest.split("';", 1)[1]
+    """The shipped gate script with its test commands replaced by `check`, run by plain `sh`: the
+    host's `dop-burst` branch is cut out, a test never reads the host's scheduler."""
+    script = (REPO / "scripts" / "gate.sh").read_text(encoding="utf-8")
+    head, rest = script.split("gate='", 1)
+    tail = rest.split("'\n", 1)[1]
     assert "dop-burst" in tail
     return (head + f"gate={shlex.quote(check)}; exec sh -c \"$gate\"").replace(
         "scripts/intent-to-add.sh", str(REPO / "scripts" / "intent-to-add.sh")

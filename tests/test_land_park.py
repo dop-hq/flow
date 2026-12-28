@@ -107,7 +107,7 @@ def test_base_clean_parks_naming_dirty_files_journals_it_and_scheduler_starts_ne
         return await _lane_edits_other(req)
 
     harness = FakeHarness({"implement": implement, "review": _review, "commit-message": _commit_message})
-    wf = _dopflow_yaml(base_clean_wait="1", concurrency=1)
+    wf = _dopflow_yaml(base_clean_wait="0", concurrency=1)
     engine = _engine(wf, tmp_path, tasks, harness, workspace=GitWorktreeProvider(repo))
 
     outcome = asyncio.run(Scheduler(engine, tasks=tasks, concurrency=1).run())
@@ -161,7 +161,7 @@ def test_dop_resume_continues_parked_run_at_land_flow_without_rerunning_agent_no
             "commit-message": wrap("commit-message", _commit_message),
         }
     )
-    wf = _dopflow_yaml(base_clean_wait="1")
+    wf = _dopflow_yaml(base_clean_wait="0")
     engine = _engine(wf, tmp_path, tasks, harness, workspace=GitWorktreeProvider(repo))
 
     parked = asyncio.run(engine.run(only_task="T-1"))
@@ -192,7 +192,7 @@ def test_dop_status_and_board_comment_name_the_parked_reason(tmp_path: Path) -> 
     harness = FakeHarness(
         {"implement": _lane_edits_readme_and_adds_new, "review": _review, "commit-message": _commit_message}
     )
-    wf = _dopflow_yaml(base_clean_wait="1", concurrency=1)
+    wf = _dopflow_yaml(base_clean_wait="0", concurrency=1)
     engine = _engine(wf, tmp_path, tasks, harness, workspace=GitWorktreeProvider(repo))
 
     outcome = asyncio.run(Scheduler(engine, tasks=tasks, concurrency=1).run())
@@ -223,6 +223,7 @@ def test_dop_status_and_board_comment_name_the_parked_reason(tmp_path: Path) -> 
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_pool_unit_park_on_exit_journals_reason_formats_event_and_prints_parked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

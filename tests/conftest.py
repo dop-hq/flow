@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
-from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pool_orders import ORDERS, one_unit_at_a_time
 
 import dopflow.cli
-from dopflow.harnesses import HARNESS_GROUP, register_harness, unregister_harness
+from dopflow.harnesses import register_harness, unregister_harness
 from dopflow.testing import pool_end_order
 
 
@@ -21,6 +21,13 @@ def _no_user_policy(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.Te
     monkeypatch.setattr(dopflow.cli, "DEFAULT_POLICY_PATH", missing)
     monkeypatch.setattr(dopflow.cli, "LEGACY_POLICY_PATH", missing)
     monkeypatch.delenv("DOP_POLICY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_machine_slots(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """A test never uses the real state directory: the slots of the machine's runs would count for
+    the test's sessions, and the test's for them."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
 
 
 @pytest.fixture(autouse=True)
@@ -52,18 +59,6 @@ def _no_live_board_socket(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_live_usage(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests never shell out to a host's live quota probe (`agy usage`, `claude -p /usage`): live
-    quota state would block accounts in CLI tests. Every installed adapter's `read_usage` answers
-    None; tests that exercise usage reporting give the router their own adapters, and an adapter
-    distribution tests its own probe."""
-    for ep in entry_points(group=HARNESS_GROUP):
-        factory = ep.load()
-        if hasattr(factory, "read_usage"):
-            monkeypatch.setattr(factory, "read_usage", lambda self, bucket=None: None)
-
-
-@pytest.fixture(autouse=True)
 def _one_installed_harness(monkeypatch: pytest.MonkeyPatch) -> None:
     """Runs without policy resolve their harness as on a machine with one harness installed
     (`claude`); tests of several installed harnesses pass their own list."""
@@ -74,7 +69,7 @@ def _one_installed_harness(monkeypatch: pytest.MonkeyPatch) -> None:
         return resolve_harness(override, ["claude"] if installed is None else installed)
 
     monkeypatch.setattr(dopflow.engine.core, "resolve_harness", one)
-    monkeypatch.setattr(dopflow.cli, "resolve_harness", one, raising=False)
+    monkeypatch.setattr(dopflow.harnesses, "resolve_harness", one)
 
 
 class _MeteredAdapter:
@@ -102,20 +97,32 @@ def metered_adapter() -> Iterator[None]:
         unregister_harness("metered")
 
 
-@pytest.fixture(params=["forward", "reverse"])
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "pool_order" in metafunc.fixturenames and not metafunc.definition.get_closest_marker("order_free"):
+        metafunc.parametrize("pool_order", ORDERS, indirect=True)
+
+
+@pytest.fixture
 def pool_order(request: pytest.FixtureRequest) -> Iterator[str]:
     """Run a pool test once with concurrent unit runs ending in start order (`forward`) and once
-    in reverse start order (`reverse`), so an assertion on completion order fails in one pass."""
-    order: str = request.param
-    with pool_end_order(order):
-        yield order
+    in reverse start order (`reverse`), so an assertion on completion order fails in one pass.
+
+    A test marked `order_free`, whose pool never runs two units at once, runs once and fails when
+    two units do run at once."""
+    order: str | None = getattr(request, "param", None)
+    if order is None:
+        with one_unit_at_a_time():
+            yield "forward"
+    else:
+        with pool_end_order(order):
+            yield order
 
 
 @pytest.fixture(autouse=True)
 def _require_pool_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test that enters a pool must run under `pool_end_order` (via the `pool_order` fixture
     or an explicit `with pool_end_order(...)`), so no pool test silently skips forward/reverse
-    coverage."""
+    coverage; `order_free` keeps the fixture and its own guard."""
     from dopflow.engine import wave
 
     real_run_pool = wave.WaveMixin._run_pool
@@ -124,7 +131,8 @@ def _require_pool_order(monkeypatch: pytest.MonkeyPatch) -> None:
         if wave._pool_wait_hook.get() is None:
             raise AssertionError(
                 "Pool test ran without the `pool_order` fixture (or `pool_end_order(...)`); "
-                "add `@pytest.mark.usefixtures('pool_order')` so it runs forward and reversed."
+                "add `@pytest.mark.usefixtures('pool_order')`, so it runs forward and reversed, or once "
+                "with `@pytest.mark.order_free` when its pool never runs two units at once."
             )
         return await real_run_pool(self, *args, **kwargs)
 

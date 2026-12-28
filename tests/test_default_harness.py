@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 import dopflow.cli
+import dopflow.harnesses
 from dopflow.cli import app
 from dopflow.engine import StepEngine
 from dopflow.harnesses import resolve_harness
@@ -95,7 +96,7 @@ def test_plan_shows_the_resolved_harness(tmp_path: Path, monkeypatch: pytest.Mon
     assert result.exit_code == 0, result.output
     assert "Harness: claude (the only installed harness)" in result.output
 
-    monkeypatch.setattr(dopflow.cli, "resolve_harness", lambda o, i=None: resolve_harness(o, ["a", "b"]))
+    monkeypatch.setattr(dopflow.harnesses, "resolve_harness", lambda o, i=None: resolve_harness(o, ["a", "b"]))
     result = CliRunner().invoke(app, args)
     assert "several harnesses are installed (a, b)" in result.output
     result = CliRunner().invoke(app, [*args, "--harness", "b"])
@@ -109,7 +110,7 @@ def test_plan_says_that_no_harness_is_installed(tmp_path: Path, monkeypatch: pyt
         "version: 1\nname: t\nentry: b\nmodules: {m: {type: exec, cmd: 'true'}}\nflows: {b: [{use: m}]}\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(dopflow.cli, "resolve_harness", lambda o, i=None: resolve_harness(o, []))
+    monkeypatch.setattr(dopflow.harnesses, "resolve_harness", lambda o, i=None: resolve_harness(o, []))
     result = CliRunner().invoke(
         app, ["plan", str(wf), "--repo", str(tmp_path), "--runs-dir", str(tmp_path / "r")], env={"COLUMNS": "300"}
     )

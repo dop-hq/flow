@@ -14,17 +14,28 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import yaml
 
-from dopflow.plugin import CanonicalStatus, CreatedTask, Task, TaskSpec
+from dopflow.plugin import CanonicalStatus, CreatedTask, DoneTasks, Task, TaskSpec
 
 if TYPE_CHECKING:
     from dopflow.plugin import TaskProviderWorkflow
+
+
+_FAST_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _load_yaml(text: str) -> Any:
+    """`yaml.safe_load`, through libyaml where PyYAML has it: a large board stays quick to read."""
+    try:
+        return yaml.load(text, Loader=_FAST_LOADER)
+    except yaml.YAMLError:
+        return yaml.safe_load(text)  # the pure parser decides, and words the error
 
 
 class YamlTaskProvider:
     """File-backed TaskProvider reading/writing a simple `tasks.yaml` list."""
 
     name = "yaml"
-    contract_version = "4.6"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.10"  # dopflow.plugin contract this adapter is built against
     capabilities: ClassVar[set[str]] = {"can_create", "can_sync"}
 
     def __init__(self, path: Path) -> None:
@@ -50,7 +61,7 @@ class YamlTaskProvider:
         """The document the file holds, `{}` for a missing or empty one."""
         if not self.path.exists():
             return {}
-        return yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+        return _load_yaml(self.path.read_text(encoding="utf-8")) or {}
 
     def _load(self) -> list[Task]:
         return [_task(item) for item in _items(self._read())]
@@ -90,6 +101,10 @@ class YamlTaskProvider:
         if label := q.get("label"):
             out = [t for t in out if label in t.labels]
         return out
+
+    def list_done_tasks(self) -> DoneTasks:
+        """None: the file holds every task, done ones included."""
+        return DoneTasks()
 
     def get_task(self, task_id: str) -> Task:
         for t in self._tasks:

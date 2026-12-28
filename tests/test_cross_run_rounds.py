@@ -69,12 +69,21 @@ def test_dop_validate_rejects_invalid_rounds_across_runs(tmp_path: Path) -> None
     assert res2.exit_code == 1
 
 
+def _workflow_file(tmp_path: Path) -> Path:
+    """A workflow without a board, so `dop reset` records the id as given."""
+    path = tmp_path / "workflow.yaml"
+    path.write_text(yaml.safe_dump(_minimal_workflow()), encoding="utf-8")
+    return path
+
+
 def test_dop_reset_journals_reset_and_spend_consumes_it(tmp_path: Path) -> None:
     from dopflow.resets import open_resets, read_resets, spend_reset
 
     runs_dir = tmp_path / "runs"
+    wf_path = _workflow_file(tmp_path)
     res = cli_runner.invoke(
-        app, ["reset", "TASK-1", "--runs-dir", str(runs_dir), "--reason", "task text changed"]
+        app,
+        ["reset", "TASK-1", "-w", str(wf_path), "--runs-dir", str(runs_dir), "--reason", "task text changed"],
     )
     assert res.exit_code == 0, res.output
     assert "TASK-1" in res.output
@@ -388,7 +397,10 @@ def test_dop_reset_restarts_rounds_from_one_and_journals_it(tmp_path: Path) -> N
     assert not out1.ok
     assert "max=1 exhausted" in (out1.error or "")
 
-    res = cli_runner.invoke(app, ["reset", "TASK-1", "--runs-dir", str(runs_dir), "--reason", "task changed"])
+    wf_path = _workflow_file(tmp_path)
+    res = cli_runner.invoke(
+        app, ["reset", "TASK-1", "-w", str(wf_path), "--runs-dir", str(runs_dir), "--reason", "task changed"]
+    )
     assert res.exit_code == 0, res.output
     tasks.set_status("TASK-1", "ready")
 

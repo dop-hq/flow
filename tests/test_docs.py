@@ -9,6 +9,9 @@ from pathlib import Path
 
 from tracked_files import tracked
 
+from dopflow.diagram import to_mermaid
+from dopflow.schema import load_workflow
+
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "docs" / "reference"
 PAGES = ["architecture.md", "workflow.md", "tasks.md", "scheduler.md", "policy.md", "runs.md"]
@@ -31,6 +34,7 @@ _RELATIVE_LINK = re.compile(r"\]\((?!https?://|#)[^)]*\)")
 # a sentence end inside a line: `.`, `!` or `?`, a space, then a capital letter or a backtick
 _SECOND_SENTENCE = re.compile(r"[.!?] +[A-Z`]")
 _LIST_NUMBER = re.compile(r"^\s*\d+\. ")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*]|\d+\.) ")
 _CODE_SPAN = re.compile(r"`[^`]*`")
 _LINK_TARGET = re.compile(r"\]\([^)]*\)")
 
@@ -68,6 +72,20 @@ def test_reference_pages_put_one_sentence_per_line() -> None:
         for line in _prose_lines(text):
             bare = _LINK_TARGET.sub("]", _CODE_SPAN.sub("x", _LIST_NUMBER.sub("", line)))
             assert not _SECOND_SENTENCE.search(bare), f"{page}: more than one sentence: {line}"
+
+
+def test_no_list_on_the_runs_page_swallows_the_paragraph_after_it() -> None:
+    # Markdown reads an unindented line right after a list item as part of that item
+    item = fenced = False
+    for line in (REFERENCE / "runs.md").read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("```"):
+            fenced, item = not fenced, False
+        elif not fenced and _LIST_ITEM.match(line):
+            item = True
+        elif not fenced and not line.startswith(" "):
+            swallowed = item and line.strip() and not line.startswith(("#", "|", ">"))
+            assert not swallowed, f"a blank line is missing before {line!r}"
+            item = False
 
 
 def test_agents_and_claude_md_import() -> None:
@@ -280,3 +298,18 @@ def test_recipes_nav_and_agent_board_writes_recipe(tmp_path: Path) -> None:
                 prompt_path.write_text("Task {{task.id}}\n{{review.findings}}\n", encoding="utf-8")
         report = validate_workflow(wf, case_dir)
         assert report.errors == [], f"workflow snippet {i} failed validation: {report.errors}"
+
+
+def test_workflow_page_review_loop_diagram_is_dop_diagram_output(tmp_path: Path) -> None:
+    page = (REFERENCE / "workflow.md").read_text(encoding="utf-8")
+    section = page.split("A review loop is an `on_findings` edge", 1)[1]
+    example = re.search(r"```yaml\n(.*?)```", section, re.DOTALL)
+    shown = re.search(r"```mermaid\n(.*?)```", section, re.DOTALL)
+    assert example and shown
+    path = tmp_path / "workflow.yaml"
+    path.write_text(example.group(1), encoding="utf-8")
+    from dopflow.validation import validate_workflow
+
+    wf = load_workflow(path)
+    assert validate_workflow(wf, tmp_path).errors == []
+    assert shown.group(1) == to_mermaid(wf)

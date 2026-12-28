@@ -22,7 +22,7 @@ Each account takes:
 - `harness`: the runner adapter it runs on, such as `claude` or `agy`.
 - `opt_in`: with `true`, an automatic route takes the account only in a run that allows its harness with `--allow-harness` (default `false`; see [Opt-in accounts](#opt-in-accounts)).
 - `models`: a map from route kind to tier to model, `models[<kind>][<tier>]`; a model is a name or `{model, effort}` (see [Model and effort](#model-and-effort)).
-- `max_concurrent`: how many nodes may run on it at once (at least 1; default unlimited).
+- `max_concurrent`: how many nodes may run on it at once on this machine, over every `dop` process (at least 1; default unlimited; see [Limits across runs](#limits-across-runs)).
 - `stop_at: {five_hour, seven_day}`: the quota utilisation at which the router stops picking it (default 0.92 each; a value above 1 reads as a percentage); `overrides` replaces them for a while (see [Time-limited thresholds](#time-limited-thresholds)).
 - `quota_bucket`: the bucket of agy's usage report the router reads the account's live utilisation from (default none).
 - `billing`: `api` (the default) or `subscription`; on `subscription`, any dollar figure — runner-reported or price-estimated — is journaled as `cost_usd_estimated` (see [Billing and prices](#billing-and-prices)).
@@ -198,7 +198,7 @@ The preference applies to the first choice of an account for a session.
 A node that resumes its session keeps its account and model, and so does an experiment arm; a node with a fresh session (`session: fresh`) chooses again by the route's preference among the free accounts, even when its unit ran earlier nodes on other accounts.
 `node_started` journals the key of the route that chose the account as `route` and the preference as `prefer`, and `dop plan` shows each route's preference and each node's.
 
-When every account is at `max_concurrent`, the node waits until a slot is released.
+When every account is at `max_concurrent`, the node waits until this run or another one releases a slot.
 When every account is blocked, the node waits for the soonest reset ([scheduler.md](scheduler.md) describes the limits of that wait).
 
 `dop run --harness <name>` overrides routing: the router considers only the accounts whose harness is `<name>`, those in the route list first, then the others in declaration order.
@@ -237,7 +237,7 @@ When the route has `after` branches and `<value>` matches no account and no mode
 A resumed node keeps its sticky route, and on `dop resume` replayed agent nodes restore the prior account history while `impl-model:<value>` is read again from the task so later fresh nodes take the same `after` branch.
 `node_started` journals the route key as `<key> (after <account>)` when a branch matches, and `dop plan` lists each `after` branch and its `fallback` accounts in the `Routes` table and previews them along the planned flow.
 A step that several `switch` cases lead to, or a land flow after a pool, can follow different accounts; when these lead to different routes, `dop plan` shows `depends on the path:` with each of them.
-An explicit `--route` override for the route or `*` replaces the route's accounts and bypasses both `after` and `fallback`; `--prefer` overrides the branch's `prefer`.
+An explicit `--route` override for the route, its kind or `*` replaces the route's accounts and bypasses both `after` and `fallback`; `--prefer` overrides the branch's `prefer`.
 Loading the policy fails when an `after` key, an `after` branch or a `fallback` names an account that does not exist, or when a branch lists no accounts.
 `dop validate` also checks that every account in a branch or a `fallback` declares a model for every `(kind, tier)` the workflow can request there; an account that is only an `after` key needs none.
 
@@ -250,7 +250,11 @@ They leave routing a set of policy parameters: they change the accounts and the 
 - `--route <key>=<accounts>[:<prefer>]` replaces the accounts of the route `<key>`, a comma-separated list in the order to try them, and with `:<prefer>` its preference.
   Give the option once per route.
   The key is an opaque string, as in `routes:`, and the core names none; a key the policy defines no route for makes one.
-  The key `*` stands for every route, including the fallback to every account when no route exists, and a named key wins over `*` for its route.
+  A key `<kind>` replaces the route of every tier of its kind: the route `<kind>` and each `<kind>:<tier>` the policy names.
+  A key `<kind>:<tier>` replaces that tier's route alone, and wins over `<kind>`.
+  The key `*` stands for every route, including the fallback to every account when no route exists, and `<kind>` and `<kind>:<tier>` keys win over `*`.
+  A key that no node of the workflow asks for prints a warning that names it, and the command goes on.
+  A node asks for `<kind>` and `<kind>:<tier>` of its `requires:`; with `{{task.tier}}` the tiers are those the policy's `routes:` and `models:` keys name.
   A `:<prefer>` on `--route` wins over `--prefer` for that route, and a route that sets neither takes `--prefer`, then its own `prefer`, then `policy.prefer`.
 - `--allow-harness <harness>` lets the routes take the `opt_in` accounts on `<harness>`, in the place a route lists them (see [Opt-in accounts](#opt-in-accounts)).
   Give the option once per harness.
@@ -258,7 +262,8 @@ They leave routing a set of policy parameters: they change the accounts and the 
 ```
 dop run --prefer most-headroom                        # every route's prefer, for this run
 dop run --route '*=claude-sub,agy-claude,agy-gemini'  # every route's accounts and their order
-dop run --route review=claude-sub:most-headroom       # one route: accounts, then its prefer
+dop run --route review=claude-sub:most-headroom       # every review tier: accounts, then their prefer
+dop run --route review:reasoning=claude-sub           # one tier of review
 ```
 
 To use one subscription up first after its quota reset, name it first on every route and prefer list order:
@@ -311,6 +316,8 @@ Once an account is picked, the node's model is the first that applies of:
 1. the `model` of the node's experiment arm (see [Experiments](#experiments));
 2. `models[<kind>][<tier>]` of the account, for the node's kind and tier;
 3. the default model the harness's adapter declares (`default_model`): `opus` for `claude`, `gemini-4-neon-medium` for `agy`; `default` for a harness whose adapter is not installed or declares none.
+
+A run without a policy has no account: every agent node runs on its one harness with the model of rule 3.
 
 There is no fallback from one tier or kind to another.
 An account whose `models[<kind>]` is a single model name instead of a tier map runs that model for every tier of the kind and for a node without tier; a tier map has no model for a node without tier.
@@ -406,10 +413,12 @@ An experiment here and an `experiment.<name>` output of the same name fail `dop 
   `spread_across_subscriptions` is its deprecated name: `true` reads as `prefer: least-busy`, `false` as `prefer: order`, and `dop validate` and `dop plan` warn about it.
 - `wait_for_reset_up_to_min` (default 20, at least 0): how long a node waits for an account's reset before it parks or switches ([scheduler.md](scheduler.md)); with 0 no node, scheduler or wave pool waits for a reset.
 - `limit_retries` (default 3, at least 1): how often one node attempt continues after its session ended on an account limit.
+- `silent_step_after_min` (default 20, at least 0): how many minutes a running agent or `exec` step may write nothing to its log before the run reports it ([runs.md](runs.md#silent-steps)); 0 turns the report off.
+  A policy without accounts sets it too.
 
 ## Locks
 
-`locks` maps a lock name to how many nodes holding that lock may run at once on this machine (an integer of at least 1):
+`locks` maps a lock name to how many nodes holding that lock may run at once on this machine, over every `dop` process (an integer of at least 1):
 
 ```yaml
 locks:
@@ -417,9 +426,40 @@ locks:
 ```
 
 A workflow declares which lock a node needs with `lock: <name>` ([workflow.md](workflow.md)), and `policy.yaml` says how many of it this machine fits.
-The engine holds one semaphore of that count per lock name, shared by every lane of the process.
-A lock not listed under `locks` counts 1.
+A listed lock counts across runs ([Limits across runs](#limits-across-runs)).
+A lock not listed under `locks` counts 1 within one `dop` process, shared by its lanes: a name such as `base` belongs to one repository.
 `dop plan` shows each node's lock and its count.
+
+## Limits across runs
+
+`max_concurrent` of an account and the counts under `locks` describe the machine, so runs started side by side share them, also runs of different repositories.
+A process holds one slot for each node it runs on a capped account, and one for each node that holds a listed lock.
+
+```mermaid
+flowchart LR
+    A["dop run<br/>repository A"] -->|"holds slots"| S[("slots directory<br/>one locked file per slot")]
+    B["dop run<br/>repository B"] -->|"holds slots"| S
+    D["dop status"] -->|reads| S
+```
+
+- A slot is a file held by `flock` under `$XDG_STATE_HOME/dopflow/slots`, else `~/.local/state/dopflow/slots`, a directory of mode `0700`; no policy key moves it.
+  Processes share slots when they see the same directory, so the runs of another user, or with another `XDG_STATE_HOME`, count apart.
+- Accounts are the same when their names are equal, and so are locks, whatever policy file names them.
+- With different counts in two policies, each process admits against its own count over the slots all processes hold: with 3 slots held by runs under `max_concurrent: 3`, a run under `max_concurrent: 2` starts no node until fewer than 2 are held.
+- Only a process whose policy sets a count holds slots for that name.
+  An account without `max_concurrent` stays unlimited, and its sessions are not counted against another policy's cap.
+- A slot of a process that died is free at once, also after `SIGKILL` or a reboot: there is nothing to clean up.
+  Processes the holder started do not hold it.
+- Processes take no turns: a waiting one tries again about once a second, and a run with more nodes queued can take a freed slot again before another run does.
+  Within one process, waiting nodes take slots in the order they came.
+- A `dop` process started inside a step of a run (the step's environment sets `DOP_RUN_ID`) counts its limits within itself, because the run that started it may hold the slot it would wait for.
+- When the slots directory cannot be written, `dop` warns once and counts within its process; the run goes on.
+- A dopflow version without slots holds none, so its sessions are not counted.
+- `stop_at` reserves nothing: each run reads the usage when it starts a session, so runs started side by side can both start a session just below the threshold.
+
+While a node waits for a slot, the quota windows are read in worker threads, so a runner's usage probe does not stall the other lanes.
+
+A node that waits for a slot journals the runs that hold it ([runs.md](runs.md#the-journal)), and `dop status` lists the slots in use by all runs ([runs.md](runs.md#dop-status)).
 
 ## Paths
 
@@ -513,6 +553,7 @@ An unfinished run that started in a linked worktree keeps its lane under that wo
 `notifiers: [<name>, …]` names notifiers registered under the entry_points group `dopflow.notifiers`; each is built without arguments and receives the events below in the order they happen.
 The core sends them and reports nowhere itself: a notifier turns them into messages.
 A round is a wave run.
+While a notifier receives an event, the environment variable `DOP_RUNS_DIR` holds the absolute runs directory the run writes its journals to, whether `paths.runs`, `--policy` or `--runs-dir` set it.
 
 - `RoundStarted` when the wave run starts, with its units.
 - `VerifyResults` when a run ends, with the criteria its review checked and the findings left open.

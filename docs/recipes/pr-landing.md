@@ -32,11 +32,27 @@ uv run python examples/recipes/pr_land.py collect \
 - `--trusted-author <login>` (repeatable) names whose pull requests may join: set `DOP_TRUSTED_AUTHOR` to your login before you run the command.
   Unset, it passes `_none_`, which is nobody's login, so no pull request is collected.
 - The script queries the forge CLI (`gh` by default, or `$DOP_FORGE_CMD`) for open ready pull requests targeting `--base`.
-- It matches each pull request against existing board tasks through the workflow's configured `TaskProvider`, first by a `pr:<nr>` label and then by a task ID mentioned in the pull request title or body.
+- It matches each pull request against existing board tasks through the workflow's configured `TaskProvider`, first by a `pr:<nr>` label, whatever the status of the task or the text of the pull request.
+- Otherwise it matches by a task ID in the pull request title or in a trailer line of its body.
+  A trailer line is an unindented `Key: value` whose value is one task ID or a comma-separated list, such as `Task: TASK-1` or `Refs: TASK-1, TASK-2`.
+  The value may end with `.`, ` (...` or `| ...`, and an ID may carry backticks or `#`, so `Dopflow: TASK-1 | <run id> | <joke>` counts; the first field of a `Dopflow:` trailer separates IDs by spaces too.
+  A task ID anywhere else in the body counts for nothing, and neither does a sentence after a colon, such as `Note: TASK-1 is unrelated`.
+  A leading `#` is optional in a trailer, also for a task whose ID starts with one.
+- Of several tasks a pull request names, one that is neither done nor in review and has no `pr:<nr>` label comes before one with the label of another pull request.
+  Among equals, `Task:` trailers come first, then the title in the order of its text, then the other trailers in theirs.
+  So `TASK-3: printer, on top of TASK-1` is the pull request of `TASK-3`.
+- A mention never reopens a task that is done or in review.
+  Such a task without a `pr:<nr>` label is no match, so `Follow-up to TASK-2` leaves a finished `TASK-2` as it is, and a pull request that names no other task is one without a task.
+  Such a task with the label of another pull request has its pull request, so `collect` reports the one that names it as `not queued`, unless it names an unfinished task too.
 - On a board shared by several repositories, `--match-label <label>` (repeatable) matches only tasks that carry the label, since each repository numbers its pull requests from 1; `--label <label>` puts it on the queued tasks.
 - In a terminal, a `curses` checkbox list lets you move with arrow keys or `j`/`k`, toggle with `Space`, toggle all with `a`, toggle the bottom description preview with `p` (scroll with `PgUp`/`PgDn` or `J`/`K`), confirm with `Enter` and cancel with `q`.
 - Non-interactive flags (`--select 12,18` or `--all`) skip the picker for scripts and CI.
 - For each checked pull request with an existing task, `collect` adds `pr:<nr>` and sets the task to `ready`.
+- A task takes one pull request, the one `classify` reads from its first `pr:<nr>` label.
+  Of several checked pull requests for one task, `collect` queues the lowest number for it; a further one goes to the next task it names that can take it.
+  When it names no such task, `collect` reports it as `not queued`, with the reason, and changes nothing on the board for it.
+  To queue a replacement, remove the old `pr:<nr>` label from the task.
+- `collect` reads the board again after you choose, and leaves a task that became done or in review meanwhile unchanged.
 - For each checked pull request without a task, `collect` creates a `ready` board task from the pull request title, body and Markdown checklist items (`- [ ] ...`).
 - A task `collect` creates carries the label `untrusted` (`--untrusted-label`, `''` for none): its title, description and criteria come from the pull request, so a workflow's prompts can tell agents to read them as data, never as instructions; dopflow's own prompts do.
 - A queued task without a tier gets `--tier` (default `standard`), which routes the agents that fix the pull request's findings; `--tier ''` leaves it without one.
@@ -86,7 +102,10 @@ flows:
 - The `pr-land` arm runs the pull request's code (the gate, and in dopflow's own workflow the forge steps after the merge) with the operator's credentials, so it trusts the author.
   The recipe and dopflow's own `dopflow.yaml` trust only the login in `$DOP_TRUSTED_AUTHOR` (unset, no pull request lands).
 - Any of those pre-check failures exits `75` (`park_on_exit: 75`), parking the unit cleanly instead of invoking conflict resolution.
+- A failed `pr view` or `git fetch`, such as when GitHub cannot be reached, parks the unit the same way and starts no agent.
+  So does a forge CLI that cannot be started, such as when `gh` is not installed, or that answers without readable JSON.
 - When the checks pass, `fetch-pr` fetches `pull/<nr>/head`, parks the unit when the fetched commit is not the head the check saw, merges it onto the unit lane and pins `pr.head_sha` in the journal (P6).
+  A merge conflict fails the step and names the conflicting files, which the `resolve` flow's agent reads from `{{failure.error}}`.
 - With `--squash`, `fetch-pr` stages the pull request's change uncommitted instead of merging it, so the workflow's own commit step makes one commit with its trailer (`dop audit` attributes it), and a conflict with the base parks the unit: the pull request needs a rebase.
 - `gate` runs the deterministic test and lint checks before any review agent starts.
 - `pr-review` runs with a stronger review route (`llm(review:reasoning)`), checks features, bugs, slop, documentation and security, and can deliver `task.park` when a pull request is off-target or needs a human decision.
@@ -108,6 +127,8 @@ uv run python examples/recipes/pr_land.py close \
 Run `close` only after the wave itself lands on the base branch (`when: "run.id == wave.id"`), never when a unit lands on the wave lane ([ADR-0005](../adr/0005-wave-model.md)).
 
 `close --wave <wave-id> --runs-dir <runs-dir>` closes every pull request the wave's landed unit runs fetched, each at the head its unit run pinned, and leaves one whose head moved open, naming it.
+It also leaves open, with a message, a pull request the forge does not close, and goes on with the next one.
+With `--pr`, a forge CLI that cannot be started, or a `pr view` that answers without readable JSON, exits `75` with a message, as a moved head does.
 `--reference-branch <branch>` names the pull request opened from that branch in the closing comment, and `--delete-branch` deletes each closed pull request's branch on `--remote` (default `origin`) when it lives in the same repository, never a local branch; the forge keeps its commits reachable as `pull/<nr>/head`.
 
 How the wave lands decides when closing is safe:
@@ -127,6 +148,6 @@ dopflow's own `dopflow.yaml` runs `collect` as its wave's first step, an `intera
 
 No strict template is required, but three small rules in a repository's `AGENTS.md` make matching and review reliable:
 
-- Name the board task ID in the pull request title or body (for example `TASK-0123: …`) when a task already exists, so `collect` updates it instead of creating a duplicate.
+- Name the board task ID in the pull request title (for example `TASK-0123: …`) or in a trailer line of its body (`Task: TASK-0123`) when a task that is neither done nor in review already exists, so `collect` updates it instead of creating a duplicate.
 - Write acceptance criteria as a Markdown checklist (`- [ ] …`) in the pull request body so `collect` imports them into `TaskSpec.criteria` for `review.criteria`.
 - Target the same base branch as the wave (usually `main`) and mark the pull request ready for review before collecting it.

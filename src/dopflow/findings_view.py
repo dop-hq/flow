@@ -9,14 +9,11 @@ from typing import Any
 from rich import box
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
-from dopflow.findings_store import (
-    STATUS_FILTERS,
-    CollectedFinding,
-    TriageStatus,
-    load_findings,
-    update_triage_atomic,
-)
+from dopflow.choices import STATUS_FILTERS, TriageStatus
+from dopflow.findings_store import CollectedFinding, load_findings, update_triage_atomic
+from dopflow.plain_console import PlainTextConsole
 
 try:
     import curses as _curses
@@ -27,7 +24,9 @@ _CANCELLED = object()
 
 
 def format_status(rec: CollectedFinding) -> str:
-    """Compact triage status cell: task ID when linked, else status name."""
+    """Compact triage status cell: task ID when linked, `resolved` when withdrawn, else status name."""
+    if rec.withdrawn:
+        return "resolved"
     if rec.triage.status == "task" and rec.triage.task:
         return rec.triage.task
     return rec.triage.status
@@ -56,7 +55,7 @@ def matches_filter(
     nodes: set[str] | None = None,
 ) -> bool:
     """Whether `rec` passes status, search, severity, and node filters."""
-    st = rec.triage.status
+    st = "resolved" if rec.withdrawn else rec.triage.status
     if status_filter == "open" and st not in ("new", "skipped"):
         return False
     if status_filter not in ("open", "all") and st != status_filter:
@@ -151,7 +150,7 @@ def render_table(
         nodes=nodes,
     )
     rows = filtered[:limit] if limit > 0 else filtered
-    out = console or Console()
+    out = console or PlainTextConsole()
     table = Table(show_header=True, header_style="bold", box=box.SIMPLE, pad_edge=False)
     table.add_column("ID", no_wrap=True)
     table.add_column("STATUS", no_wrap=True)
@@ -164,7 +163,7 @@ def render_table(
     table.add_column("BODY", overflow="fold", min_width=24)
     for rec in rows:
         sev_label = rec.severity if rec.actionable else f"{rec.severity} (info)"
-        table.add_row(
+        cells = (
             rec.id,
             format_status(rec),
             sev_label,
@@ -175,10 +174,13 @@ def render_table(
             str(rec.last_seen.count),
             rec.body.replace("\n", " "),
         )
+        # Text cells are literal: runners and boards write them, and Rich parses a str as markup
+        table.add_row(*(Text(cell) for cell in cells))
     out.print(table)
     out.print(
         f"Shown {len(rows)} of {len(filtered)} matching ({len(records)} total) "
-        f"[filter={status_filter}]"
+        f"[filter={status_filter}]",
+        markup=False,
     )
 
 
@@ -451,7 +453,7 @@ def _run_tui(
             if idx == cursor:
                 attr = _curses.color_pair(5) if _curses.has_colors() else _curses.A_REVERSE
             elif _curses.has_colors():
-                st = rec.triage.status
+                st = "resolved" if rec.withdrawn else rec.triage.status
                 if st == "new":
                     attr = _curses.color_pair(1)
                 elif st == "skipped":

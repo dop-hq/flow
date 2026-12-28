@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from dopflow.choices import DEFAULT_LAST
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -46,7 +47,6 @@ from dopflow.tail import session_log_path
 
 LogRead = Callable[[Sequence[str]], list[LogStep]]
 
-DEFAULT_LAST = 5
 HEAD_LINES = 6  # of a long tool output; its end tells how the command went, so more of it shows
 TAIL_LINES = 12
 LINE_CHARS = 500
@@ -402,13 +402,19 @@ def render_prompt(s: SessionStart) -> str:
     return f"{_header(s)}\n\n---\n\n{readable(s.prompt_text())}\n"
 
 
+def prompt_changes(before: str, after: str) -> list[str]:
+    """The lines of the unified diff from the prompt `before` to `after`, without its file header;
+    empty when nothing changed."""
+    return list(difflib.unified_diff(_lines(before), _lines(after), n=2, lineterm=""))[2:]
+
+
 def render_diff(s: SessionStart, before: SessionStart | None) -> str:
     """What changed between the prompt of `before`, the node's previous session start in the run, and
     the prompt of `s`, as Markdown."""
     head = _header(s)
     if before is None:
         return f"{head}\n\n---\n\nThis is the node's first session in the run: no earlier prompt to compare.\n"
-    diff = list(difflib.unified_diff(_lines(before.prompt_text()), _lines(s.prompt_text()), n=2, lineterm=""))[2:]
+    diff = prompt_changes(before.prompt_text(), s.prompt_text())
     if not diff:
         return f"{head}\n\n---\n\nThe prompt is the same as that of `{before.ref}`.\n"
     blocks: list[list[str]] = []
@@ -421,7 +427,7 @@ def render_diff(s: SessionStart, before: SessionStart | None) -> str:
     return f"{head}\n\n---\n\nChanges since `{before.ref}`:\n\n{body}\n"
 
 
-def _shortened(text: str) -> str:
+def shortened(text: str) -> str:
     """A tool's output cut to its first and last lines, each cut to `LINE_CHARS`, with a note in
     place of what is left out."""
     lines = [ln if len(ln) <= LINE_CHARS else f"{ln[:LINE_CHARS]} …" for ln in text.split("\n")]
@@ -451,7 +457,7 @@ def _render_step(step: LogStep, full: bool) -> str:
     if step.failed:
         head += "\n\n*failed:*"
     if output:
-        head += f"\n\n{fenced(output if full else _shortened(output))}"
+        head += f"\n\n{fenced(output if full else shortened(output))}"
     return head
 
 

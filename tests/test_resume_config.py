@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 import test_wave as wave_tests
 import yaml
+from test_wave_resume import _interrupt
 from typer.testing import CliRunner
 
 from dopflow import __version__
@@ -24,6 +26,7 @@ from dopflow.engine import (
     StepEngine,
     build_plan,
 )
+from dopflow.engine.resume_config import diff_run_config, module_fingerprint
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -36,7 +39,7 @@ from dopflow.journal import (
 )
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
-from dopflow.schema import load_policy, load_workflow
+from dopflow.schema import WorkflowSpec, load_policy, load_workflow
 from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 
 runner = CliRunner()
@@ -260,6 +263,33 @@ def test_node_started_fingerprint_reflects_lane_prompt_when_prompt_source_is_lan
     (ws_dir / "prompts" / "impl.md").write_text("Lane prompt v2.", encoding="utf-8")
     fp2 = fp("20261214-1001-0002")
     assert fp1 is not None and fp2 is not None and fp1 != fp2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory of mode 000")
+@pytest.mark.parametrize("key", ["prompt", "resume_prompt"])
+def test_a_lane_made_readable_again_is_no_configuration_change(tmp_path: Path, key: str) -> None:
+    wf_dir, lane = tmp_path / "wf", tmp_path / "lane"
+    for directory in (wf_dir, lane):
+        directory.mkdir()
+        for name in ("prompt.md", "follow.md"):
+            (directory / name).write_text(f"{name} v1", encoding="utf-8")
+    mod = {"type": "agent", "requires": "llm(task)", "prompt": "prompt.md", "prompt_source": "lane"}
+    if key == "resume_prompt":
+        mod["resume_prompt"] = "follow.md"
+    wf = WorkflowSpec.model_validate({"name": "w", "modules": {"impl": mod}, "flows": {"build": [{"use": "impl"}]}})
+
+    lane.chmod(0)
+    try:
+        fp = module_fingerprint(wf.modules["impl"], wf_dir, cwd=lane)
+    finally:
+        lane.chmod(0o755)
+    events = [
+        RunStartedEvent(run_id="r", workflow="w", entry="build"),
+        NodeStartedEvent(
+            node_id="build/impl", flow="build", step_id="impl", module="impl", node_type="agent", fingerprint=fp
+        ),
+    ]
+    assert diff_run_config(events, wf, workflow_dir=wf_dir, runs_dir=tmp_path, cwd=lane) == []
 
 
 # ------------------------------------------------------------------ AC #2: detect changes, journal event, resume plan
@@ -498,6 +528,7 @@ def test_second_resume_after_acceptance_goes_on_unless_config_changes_again(tmp_
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_resume_stops_on_change_and_continues_when_accepted(tmp_path: Path) -> None:
     tasks = wave_tests._tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     data = wave_tests._data(resume={"on_change": "stop"})
@@ -792,8 +823,7 @@ def test_wave_resume_stops_before_first_node_when_interrupted_unit_prompt_change
         eng.accept_changes = accept
         return eng
 
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(asyncio.wait_for(make_engine(HangingT2(), wave_tests.Execs()).run_wave(), timeout=1.0))
+    _interrupt(make_engine(HangingT2(), wave_tests.Execs()), hung="T-2", ended=("T-1",))
 
     from dopflow.engine import interrupted_waves
     from dopflow.journal import UnitRunEndedEvent, UnitRunStartedEvent

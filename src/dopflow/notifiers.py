@@ -6,9 +6,11 @@ under `notifiers`. The core only emits events: no reporting target lives here.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, cast
@@ -17,6 +19,8 @@ from dopflow.plugins import check_contract
 from dopflow.protocols import Notifier, NotifierEvent
 
 NOTIFIER_GROUP = "dopflow.notifiers"
+# the runs directory of the engine that notifies, in the environment while `notify` runs
+RUNS_DIR_ENV = "DOP_RUNS_DIR"
 
 
 def available_notifiers() -> list[str]:
@@ -37,6 +41,20 @@ def load_notifier(name: str) -> Notifier:
 def load_notifiers(names: list[str]) -> list[Notifier]:
     """The notifiers `names` lists, in order."""
     return [load_notifier(name) for name in names]
+
+
+@contextmanager
+def exported_runs_dir(runs_dir: Path) -> Iterator[None]:
+    """`$DOP_RUNS_DIR` names `runs_dir` inside the block and is as before after it."""
+    before = os.environ.get(RUNS_DIR_ENV)
+    os.environ[RUNS_DIR_ENV] = str(runs_dir)
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(RUNS_DIR_ENV, None)  # a notifier may have removed it
+        else:
+            os.environ[RUNS_DIR_ENV] = before
 
 
 def notify_all(

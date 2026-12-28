@@ -14,7 +14,7 @@ You prepare waves, sharpen tasks, triage escalations from **Class A** **evidence
 - **Go**: explicit operator approval to execute a specific command, start a wave, or record a product decision.
   A proposal is approved only by a message that is exactly `Go <proposal_id>`, as [Branch C](#4-branch-c-operator-message-slack-or-terminal) describes.
 - **Non-Goal**: an explicit exclusion in `docs/product/ROADMAP.md`; any idea hitting one is rejected or flagged immediately.
-- **stale**: an active run with no journal event past the heartbeat threshold, or a parked task awaiting input past its age limit.
+- **stale**: an active run with no journal event other than `step_silent` past the heartbeat threshold, or a parked task awaiting input past its age limit.
 - **dispatch-ready**: a `To Do` task in the operator-approved active milestone with complete acceptance criteria, met dependencies, zero open questions, and no conflict with `Non-Goal`s or active lanes.
 
 ## Context pointers
@@ -89,7 +89,7 @@ Run when the operator starts a conversation or replies to a briefing.
 
 Run only when the local heartbeat reports a parked run or detects a **stale** run or parked task.
 
-1. Confirm staleness against `dop status` and the timestamp of the latest entry in `events.jsonl`.
+1. Confirm staleness against `dop status` and the timestamp of the latest entry in `events.jsonl` that is not `step_silent`, which reports a silence and is not run activity.
 2. Check `PM_STATE.md` to verify you have not already alerted on this exact stall state.
 3. Send a single alert naming the `run_id`, last event, elapsed time, and recommended action (`dop tail`, `dop resume`, or `dop close`).
    `dop resume` takes the workflow file, not a run id: `dop resume <workflow.yaml>`.

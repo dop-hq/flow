@@ -20,7 +20,9 @@ Each adapter kind and what it implements:
   keeps them in one); it hands out `Workspace`s and reports a `LaneRelease`, and may name the
   repository's main checkout through `main_checkout()`.
 - runner adapter (`dopflow.harnesses`): `RunnerAdapter`, optionally `LogDecoder` and `LogReader`; it runs a
-  `SessionRequest` into a `SessionResult` and may spawn its runner through `ProcessSpawner`.
+  `SessionRequest` into a `SessionResult` and may spawn its runner through `ProcessSpawner`. A prompt
+  that `fits_one_argument` rejects (more than `MAX_ARGUMENT_BYTES`) reaches the runner another way,
+  such as the spawner's `stdin`.
 - sandbox provider (`dopflow.sandboxes`): `SandboxProvider`.
 - notifier (`dopflow.notifiers`): `Notifier`, built without arguments and named in policy.yaml under
   `notifiers`; it receives `RoundStarted`, `UnitEnded`, `VerifyResults`, `RoundEnded` and `RunLanded`
@@ -53,12 +55,14 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from dopflow.harnesses.base import (
+    MAX_ARGUMENT_BYTES,
     TIER_EFFORTS,
     LineCallback,
     ProcessResult,
     ProcessSpawner,
     default_process_spawner,
     ended_by_cancel,
+    fits_one_argument,
     tier_effort,
 )
 from dopflow.journal import (
@@ -81,8 +85,11 @@ from dopflow.protocols import (
     ChecklistItem,
     CommitScope,
     CreatedTask,
+    DoneTasks,
     DraftStatus,
     EventCallback,
+    FileChange,
+    LaneDiff,
     LaneRelease,
     LogDecoder,
     LogReader,
@@ -179,6 +186,7 @@ class TaskProviderWorkflow(Protocol):
 __all__ = [
     "CONTRACT_VERSION",
     "HUMAN_MARKER",
+    "MAX_ARGUMENT_BYTES",
     "TIER_EFFORTS",
     "AccessLevel",
     "AccountRouteRead",
@@ -191,12 +199,15 @@ __all__ = [
     "ChecklistItem",
     "CommitScope",
     "CreatedTask",
+    "DoneTasks",
     "DraftStatus",
     "EdgeRead",
     "EdgeTaken",
     "EventCallback",
     "ExperimentRead",
+    "FileChange",
     "IssueRead",
+    "LaneDiff",
     "LaneRelease",
     "LineCallback",
     "LogDecoder",
@@ -253,6 +264,7 @@ __all__ = [
     "WorkspaceProvider",
     "default_process_spawner",
     "ended_by_cancel",
+    "fits_one_argument",
     "read_attempt_log",
     "read_attempt_prompt",
     "read_events",

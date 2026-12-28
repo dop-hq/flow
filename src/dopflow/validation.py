@@ -6,7 +6,7 @@ or template reads exists, and a condition reads only outputs an earlier step can
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -16,7 +16,9 @@ from dopflow.harnesses import adapter_for, available_harnesses
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.paths import runtime_suffixes
 from dopflow.plugins import missing_provider_message
+from dopflow.prompt_files import prompt_files
 from dopflow.schema import (
+    ALL_ROUTES,
     ENGINE_DEFINED_OUTPUTS,
     EXPERIMENT_PREFIX,
     RESERVED_PREFIXES,
@@ -26,6 +28,7 @@ from dopflow.schema import (
     NoRoute,
     PathsSpec,
     PolicySpec,
+    RouteOverride,
     StepOrder,
     StepSpec,
     WorkflowSpec,
@@ -33,6 +36,7 @@ from dopflow.schema import (
     expression_names,
     reads_output,
 )
+from dopflow.workflow_files import place_of
 
 _MUSTACHE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
 
@@ -108,6 +112,27 @@ class ValidationReport:
         self.issues.append(Issue("warning", message, flow, step, module))
 
 
+def _name_files(wf: WorkflowSpec, report: ValidationReport, *, placed_only: bool = False) -> ValidationReport:
+    """For a workflow with `extends`, `report` with the files that state the key each error is about;
+    with `placed_only`, only an error at a module or flow of the workflow names them."""
+    if not wf.extends_files:
+        return report
+    named = ValidationReport()
+    for issue in report.issues:
+        if issue.module:
+            loc: tuple[str, ...] = ("modules", issue.module)
+        elif issue.flow:
+            loc = ("flows", issue.flow)
+        else:
+            loc = place_of(issue.message)
+        message = issue.message
+        if issue.severity == "error" and (loc or not placed_only):
+            message = wf.name_files(loc, message)
+        add = named.error if issue.severity == "error" else named.warning
+        add(message, flow=issue.flow, step=issue.step, module=issue.module)
+    return named
+
+
 def arm_flows(policy: PolicySpec) -> set[str]:
     """The flows the arms of `policy`'s enabled experiments name."""
     return {arm.flow for exp in policy.experiments.values() if exp.enabled for arm in exp.arms.values() if arm.flow}
@@ -130,29 +155,29 @@ RESUME_KEY = ":resume"
 
 def all_prompt_texts(wf: WorkflowSpec, workflow_dir: Path) -> dict[str, str | None]:
     """The prompt text of every module by name, and of each `resume_prompt` under `<name>:resume`."""
-    texts = {name: prompt_text(mod, workflow_dir) for name, mod in wf.modules.items()}
+    dirs = wf.prompt_dirs(workflow_dir)
+    texts = {name: prompt_text(mod, dirs) for name, mod in wf.modules.items()}
     for name, mod in wf.modules.items():
         if mod.resume_prompt:
-            texts[f"{name}{RESUME_KEY}"] = resume_prompt_text(mod, workflow_dir)
+            texts[f"{name}{RESUME_KEY}"] = resume_prompt_text(mod, dirs)
     return texts
 
 
-def resume_prompt_text(mod: ModuleSpec, workflow_dir: Path) -> str | None:
+def resume_prompt_text(mod: ModuleSpec, prompt_dirs: Sequence[Path]) -> str | None:
     """`prompt_text` of `mod`'s `resume_prompt`; None for a module without one."""
     if not mod.resume_prompt:
         return None
-    return prompt_text(mod.model_copy(update={"prompt": mod.resume_prompt}), workflow_dir)
+    return prompt_text(mod.model_copy(update={"prompt": mod.resume_prompt}), prompt_dirs)
 
 
-def prompt_text(mod: ModuleSpec, workflow_dir: Path) -> str | None:
+def prompt_text(mod: ModuleSpec, prompt_dirs: Sequence[Path]) -> str | None:
     """The prompt text the engine renders for `mod`: the file its `prompt` names, relative to the
-    workflow directory, else the `prompt` value itself. None for a module without a prompt."""
+    first of `prompt_dirs` (`WorkflowSpec.prompt_dirs`) that holds it, else the `prompt` value
+    itself. None for a module without a prompt."""
     if not mod.prompt:
         return None
-    cand = workflow_dir / mod.prompt
-    if cand.is_file():
-        return cand.read_text(encoding="utf-8")
-    return mod.prompt
+    file = next(prompt_files(mod.prompt, prompt_dirs, template=mod.prompt), None)
+    return mod.prompt if file is None else file.read_text(encoding="utf-8")
 
 
 def _reads(names: set[str], key: str) -> bool:
@@ -372,7 +397,9 @@ def validate_workflow(
                 continue
             missing = (
                 f"; its prompt file '{target_mod.prompt}' does not exist next to the workflow"
-                if not (workflow_dir / (target_mod.prompt or "")).is_file()
+                if not any(
+                    prompt_files(target_mod.prompt or "", wf.prompt_dirs(workflow_dir), template=target_mod.prompt or "")
+                )
                 else ""
             )
             hint = f"{{{{{key}}}}} or {{{{history.{key}}}}}"
@@ -406,7 +433,7 @@ def validate_workflow(
             )
     _check_descriptions(wf, report)
     _check_switch_defaults(wf, report)
-    return report
+    return _name_files(wf, report)
 
 
 def _check_switch_defaults(wf: WorkflowSpec, report: ValidationReport) -> None:
@@ -566,6 +593,23 @@ def module_request(mod: ModuleSpec, policy: PolicySpec) -> tuple[str, list[str |
     return kind, [*sorted(policy.tiers())], kind in policy.routes
 
 
+def unused_route_keys(wf: WorkflowSpec, policy: PolicySpec, override: RouteOverride) -> list[str]:
+    """The keys of the override's routes, in the order given, that no node of the workflow asks for:
+    neither `*` nor the `<kind>` or a `<kind>:<tier>` an agent node can request (`module_request`)."""
+    from dopflow.engine.resume_config import workflow_nodes
+
+    splits = {step.split for steps in wf.flows.values() for step in steps if step.split}
+    modules = [*workflow_nodes(wf).values(), *(wf.modules[name] for name in splits if name in wf.modules)]
+    asked = {ALL_ROUTES}
+    for mod in modules:
+        if mod is None or mod.type != "agent":
+            continue
+        kind, tiers, _ = module_request(mod, policy)
+        asked.add(kind)
+        asked.update(f"{kind}:{tier}" for tier in tiers if tier)
+    return [key for key in override.routes if key not in asked]
+
+
 def _unappliable_efforts(policy: PolicySpec) -> list[str]:
     """Model entries whose effort no session gets: the adapter says the model name fixes the effort
     (`fixes_effort`) and takes no effort apart from it (`split_effort`)."""
@@ -658,4 +702,4 @@ def validate_policy(wf: WorkflowSpec, policy: PolicySpec) -> ValidationReport:
                 f"{account.harness} adds it only to the kinds the policy does not route; "
                 f"list it in a route to place it there"
             )
-    return report
+    return _name_files(wf, report, placed_only=True)

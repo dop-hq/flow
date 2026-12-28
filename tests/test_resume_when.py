@@ -351,6 +351,7 @@ def _gated_wave(**gate: Any) -> WorkflowSpec:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_a_failed_wave_gate_runs_again_on_resume_and_nothing_lands_while_it_is_red(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     first = _wave(_engine(_gated_wave(), tmp_path, tasks, FakeHarness(), Execs(fail={"gate"})))
@@ -391,6 +392,7 @@ def test_a_step_that_runs_after_a_park_decides_its_edge_from_its_new_attempt(tmp
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_a_rerun_of_the_node_that_failed_a_wave_decides_its_edge_from_its_new_attempt(tmp_path: Path) -> None:
     data = _data()
     data["modules"]["check"] = {"type": "exec", "cmd": "check", "outputs": ["verify.red"]}

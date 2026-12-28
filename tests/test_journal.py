@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from dopflow.journal import (
     EventJournal,
     NodeCompletedEvent,
@@ -12,6 +14,7 @@ from dopflow.journal import (
     ToolDeniedEvent,
     find_latest_run,
     find_resumable_run,
+    reconstruct_state,
 )
 
 
@@ -238,3 +241,36 @@ def test_journal_usage_persisted_aggregated_and_backward_compatible(tmp_path: Pa
     assert legacy_state.has_usage is False
     assert legacy_state.total_usage == TokenUsage()
     assert legacy_state.total_tokens == 600
+
+
+def _start(attempt: int, harness: str | None) -> NodeStartedEvent:
+    return NodeStartedEvent(
+        node_id="build/impl",
+        flow="build",
+        step_id="impl",
+        module="impl",
+        node_type="agent",
+        task_id="TASK-1",
+        attempt=attempt,
+        harness=harness,
+        model="m" if harness else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("attempt", "harness"),
+    [
+        pytest.param(2, None, id="a-new-attempt-drops-the-route"),
+        # an attempt number that runs again once it ended: its start alone replaces the route
+        pytest.param(1, "agy", id="a-start-after-the-end-replaces-the-route"),
+    ],
+)
+def test_a_start_after_an_ended_attempt_keeps_no_route_of_it(attempt: int, harness: str | None) -> None:
+    ended = NodeFailedEvent(node_id="build/impl", task_id="TASK-1", attempt=1, error="boom")
+
+    state = reconstruct_state([_start(1, "claude"), ended, _start(attempt, harness)])
+
+    record = state.record("build/impl", "TASK-1")
+    assert record is not None and record.harness == harness
+    sticky = state.sticky_route_for("build/impl", "TASK-1")
+    assert (sticky.harness if sticky else None) == harness

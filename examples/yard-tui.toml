@@ -39,6 +39,19 @@ also = { key = "z", label = "Report", command = ["dop", "report", "{run_id}"], f
 side = { key = "m", label = "Accounts", field = "accounts" }
 
 [[views.actions]]
+key = "D"
+label = "Lane diff"
+run = ["dop", "diff", "{run_id}"]
+show = "markdown"
+
+[[views.actions]]
+key = "L"
+label = "Attempts"
+run = ["dop", "session", "outline", "{run_id}"]
+show = "outline"
+follow = 2
+
+[[views.actions]]
 key = "c"
 label = "Ask agent"
 chat = "Unit {id} (run {run_id}) is {status} at {step}. Inspect it with `dop report {run_id}` and explain what is happening."
@@ -116,6 +129,13 @@ id = "run_id"
 sort = "-run_id"
 detail = { command = ["dop", "report", "{run_id}"], format = "markdown" }
 refresh = 30
+
+[[views.actions]]
+key = "L"
+label = "Attempts"
+run = ["dop", "session", "outline", "{run_id}"]
+show = "outline"
+follow = 2
 
 [[views.actions]]
 key = "x"

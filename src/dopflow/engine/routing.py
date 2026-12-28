@@ -4,19 +4,27 @@ quota."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal, NamedTuple
 
+from dopflow.choices import HarnessSwitchMode
 from dopflow.engine.errors import _FlowFailure, _RunParked
 from dopflow.engine.host import EngineHost
-from dopflow.journal import EventJournal, NodeWaitingEvent, RouteFallbackEvent, StickyRoute
+from dopflow.journal import (
+    EventJournal,
+    LockAcquiredEvent,
+    LockHolder,
+    LockWaitingEvent,
+    NodeWaitingEvent,
+    RouteFallbackEvent,
+    StickyRoute,
+)
 from dopflow.live_usage import split_session_cost
 from dopflow.protocols import RouteDecision, RouteRequest, SessionResult, Task, Workspace
-from dopflow.routing import RESET_MARGIN_SECONDS
+from dopflow.routing import RESET_MARGIN_SECONDS, UNKNOWN_HARNESS_MODEL, BusyDecision
 
 log = logging.getLogger(__name__)
 
-HarnessSwitchMode = Literal["park", "takeover", "restart"]
 
 
 SleepFn = Callable[[float], Awaitable[None]]
@@ -29,6 +37,45 @@ class NodeStart(NamedTuple):
     head: str | None = None
     dirty: bool | None = None
     state: str | None = None
+
+
+def _slot_holder(journal: EventJournal, task_id: str, nid: str) -> LockHolder:
+    """Who a slot of an account is held by."""
+    return LockHolder(run_id=journal.run_id, task_id=task_id, node_id=nid)
+
+
+class _SlotWait:
+    """Journals a node's wait for a slot of an account as a wait for a lock: the runs that hold the
+    slots, again each time they change, and the end of the wait."""
+
+    def __init__(self, journal: EventJournal, nid: str, task_id: str) -> None:
+        self._journal, self._nid, self._task_id = journal, nid, task_id
+        self._told: tuple[str, list[LockHolder]] | None = None
+
+    def tell(self, accounts: Sequence[str], holders: list[LockHolder] | None) -> None:
+        """`holders` hold the slots of `accounts`; None when no slot of the machine is held."""
+        if holders is None:
+            return
+        state = (", ".join(accounts), holders)
+        if state != self._told:
+            self._journal.append(
+                LockWaitingEvent(
+                    node_id=self._nid, task_id=self._task_id, kind="account", lock=state[0], holders=holders
+                )
+            )
+            self._told = state
+
+    def done(self, account: str) -> None:
+        """The node holds a slot of `account`."""
+        if self._told is not None:
+            self._journal.append(
+                LockAcquiredEvent(node_id=self._nid, task_id=self._task_id, kind="account", lock=account)
+            )
+            self._told = None
+
+    def drop(self) -> None:
+        """The node waits for something else now."""
+        self._told = None
 
 
 class RoutingMixin(EngineHost):
@@ -204,7 +251,7 @@ class RoutingMixin(EngineHost):
                 raise RuntimeError("neither the journal nor the workspace provider holds the state the node started on")
         except Exception as exc:
             if self.router is not None and route.account:
-                self.router.release(route.account)
+                self.router.release(route.account, holder=_slot_holder(journal, task_id, nid))
             reason = (
                 f"node {nid} parked: cannot restart it from the state it started on: {exc}; "
                 "dop resume --on-harness-switch takeover continues it"
@@ -234,10 +281,14 @@ class RoutingMixin(EngineHost):
             )
         max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
         announced_busy = False
+        holder = _slot_holder(journal, task_id, nid)
+        slot_wait = _SlotWait(journal, nid, task_id)
+        probe = True  # false after a wait for a slot that read the windows off the event loop
         while True:
-            blocked, wait_s, reason = self.router.block_of(account_name)
+            blocked, wait_s, reason = self.router.block_of(account_name, probe=probe)
             if not blocked:
-                if self.router.try_reserve(account_name):
+                if self.router.try_reserve(account_name, holder=holder):
+                    slot_wait.done(account_name)
                     return
                 if not announced_busy:
                     announced_busy = True
@@ -248,8 +299,11 @@ class RoutingMixin(EngineHost):
                             reason=f"parked on {account_name}: max_concurrent reached",
                         )
                     )
-                await self.router.wait_for_release()
+                slot_wait.tell([account_name], self.router.slot_holders([account_name]))
+                probe = await self.router.wait_for_release()
                 continue
+            slot_wait.drop()
+            announced_busy = False  # a slot wait after this quota wait is journaled anew
             w = wait_s or 0
             if not announced:
                 journal.append(
@@ -274,6 +328,7 @@ class RoutingMixin(EngineHost):
             still_blocked, new_w, _ = self.router.block_of(account_name)
             if still_blocked and new_w == wait_s:
                 raise _FlowFailure(f"account '{account_name}' remained blocked after waiting: {reason}")
+            probe = True
 
     async def _pick_route(
         self,
@@ -285,13 +340,19 @@ class RoutingMixin(EngineHost):
     ) -> StickyRoute:
         if self.router is None:
             harness = self.default_harness()
-            return StickyRoute(account=None, harness=harness, model="default")
+            model = getattr(self._get_harness(harness), "default_model", None) or UNKNOWN_HARNESS_MODEL
+            return StickyRoute(account=None, harness=harness, model=model)
 
         max_wait_s = self.router.spec.policy.wait_for_reset_up_to_min * 60
         announced_busy = False
+        holder = _slot_holder(journal, task_id, nid)
+        slot_wait = _SlotWait(journal, nid, task_id)
+        probe = True  # false after a wait for a slot that read the windows off the event loop
         while True:
             # picks and reserves in one synchronous step: no other lane runs in between
-            dec: RouteDecision = self.router.pick_with_override(req, self.harness_override)
+            dec: RouteDecision = self.router.pick_with_override(
+                req, self.harness_override, holder=holder, probe=probe
+            )
             if dec.harness and dec.model and not dec.busy and dec.wait_seconds is None:
                 if dec.fallback:
                     reason = dec.reason or "primary accounts unavailable"
@@ -311,6 +372,7 @@ class RoutingMixin(EngineHost):
                             reason=reason,
                         )
                     )
+                slot_wait.done(dec.account or "")
                 return StickyRoute(
                     account=dec.account,
                     harness=dec.harness,
@@ -330,9 +392,12 @@ class RoutingMixin(EngineHost):
                     journal.append(
                         NodeWaitingEvent(node_id=nid, task_id=task_id, reason=dec.reason or "accounts busy")
                     )
-                await self.router.wait_for_release()
+                if isinstance(dec, BusyDecision):
+                    slot_wait.tell(dec.full, self.router.slot_holders(dec.full))
+                probe = await self.router.wait_for_release()
                 continue
             announced_busy = False
+            slot_wait.drop()
             wait_s = dec.wait_seconds if dec.wait_seconds is not None else 5
             too_long = wait_s > max_wait_s
             # a wait for an account's reset parks the run beyond the limit: a quota wait is no node
@@ -369,3 +434,4 @@ class RoutingMixin(EngineHost):
             again = self.router.preview(req, harness_override=self.harness_override)
             if again.wait_seconds is not None and again.wait_seconds == dec.wait_seconds:
                 raise _FlowFailure(f"no account became available after waiting: {dec.reason}")
+            probe = True

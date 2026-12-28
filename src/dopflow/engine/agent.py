@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import time
@@ -11,16 +12,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dopflow.board import SOCKET_ENV, BoardBroker
+from dopflow.choices import HarnessSwitchMode
 from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _session_outputs
-from dopflow.engine.nodes import _deprecated_env, _enforcement
-from dopflow.engine.routing import HarnessSwitchMode, NodeStart
+from dopflow.engine.nodes import MovedHeads, _deprecated_env, _enforcement
+from dopflow.engine.routing import NodeStart
 from dopflow.engine.run_files import _node_tmp_dir, _output_dir, _safe_filename, _write_prompt
 from dopflow.engine.run_state import LiveRun
 from dopflow.findings import settle_or_error
 from dopflow.journal import (
     ExecutionRecord,
+    LockHolder,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
@@ -30,6 +33,7 @@ from dopflow.journal import (
     node_key,
     session_totals,
     session_usage,
+    starts_new_session,
 )
 from dopflow.outputs import OUTPUT_DIR_ENV, write_declared
 from dopflow.protocols import (
@@ -44,6 +48,7 @@ from dopflow.protocols import (
 from dopflow.routing import impl_model_of
 from dopflow.sandboxes import confining, withheld_credentials
 from dopflow.schema import ModuleSpec
+from dopflow.slots import RUN_ENV
 
 HarnessFactory = Callable[[str], RunnerAdapter]
 
@@ -122,7 +127,14 @@ class AgentMixin(EngineHost):
             node=(nid, mod),
             reruns=reruns,
         )
-        prompt = base_prompt = self._resolve_prompt(mod, ctx, ws.path)
+        # a prompt that cannot be read or written fails the node once its start is journaled: see
+        # `setting_up`
+        prompt_error: OSError | None = None
+        try:
+            prompt = self._resolve_prompt(mod, ctx, ws.path)
+        except OSError as exc:
+            prompt, prompt_error = "", exc
+        base_prompt = prompt
         prompt_ref = render_template(mod.prompt, ctx) if mod.prompt else None
         resume_ref = render_template(mod.resume_prompt, ctx) if mod.resume_prompt else None
         fingerprint = self._module_fingerprint(
@@ -144,8 +156,7 @@ class AgentMixin(EngineHost):
             after_account=run.after_account(kind, default=impl_model),
         )
 
-        want_resume_session = nkey in run.force_resume_nodes
-        run.force_resume_nodes.discard(nkey)
+        want_resume_session = (run.edge_sessions.pop(nkey, None) or mod.session) == "resume"
 
         # what a restart of this attempt goes back to: a resumed attempt's is journaled
         start = (
@@ -165,13 +176,11 @@ class AgentMixin(EngineHost):
         prev_route = (
             interrupted_rec.route
             if interrupted_rec is not None and interrupted_rec.route is not None
-            else (live_routes.get(nkey) or run.replay.first_route(nkey) if want_resume_session else None)
+            else (live_routes.get(nkey) if want_resume_session else None)
         )
-        prev_session = (
-            interrupted_rec.session_id
-            if interrupted_rec is not None
-            else (live_sessions.get(nkey) or run.replay.last_session(nkey) if want_resume_session else None)
-        )
+        # for an interrupted attempt, the node's session as the replay left it: the one the attempt bound,
+        # or the earlier one a continued attempt asked for and no runner reported yet; none for a new one
+        prev_session = live_sessions.get(nkey) if interrupted_rec is not None or want_resume_session else None
         prev_log = interrupted_rec.log_path if interrupted_rec is not None else None
 
         switch_mode: Literal["continue", "park", "takeover", "restart"] | None = None
@@ -236,26 +245,36 @@ class AgentMixin(EngineHost):
                 if problem:
                     log.warning("task %s, node %s: label 'impl-model:%s' %s", task.id, nid, impl_model, problem)
             route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
-            resume_session_id = prev_session if (mod.session == "resume" or want_resume_session) else None
+            resume_session_id = prev_session if want_resume_session else None
 
-        # The follow-up goes only to a session that really continues on its own account: a goto with
-        # `session: resume` re-entered the node, or `dop resume` continues an attempt that sent it.
+        # The follow-up goes only to a session that really continues on its own account: the node runs
+        # again with `session: resume`, or `dop resume` continues an attempt that sent it.
         # A takeover, a restart and a fresh start already left `resume_session_id` or `switch_mode` unset.
         prompt_kind: Literal["resume"] | None = None
         continues = switch_mode in ("continue", "park") and resume_session_id is not None
         sent_follow_up = interrupted_rec.prompt_kind == "resume" if interrupted_rec is not None else want_resume_session
         if mod.resume_prompt and continues and sent_follow_up:
-            prompt = self._resolve_prompt(mod, ctx, ws.path, resume=True)
+            try:
+                prompt = self._resolve_prompt(mod, ctx, ws.path, resume=True)
+            except OSError as exc:
+                prompt_error = exc
             prompt_kind = "resume"
 
         log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.jsonl"
-        prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt)
+        prompt_rel: str | None = None
+        if prompt_error is None:
+            try:
+                prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt)
+            except OSError as exc:
+                prompt_error = exc
 
         sandbox = confining(mod.type, mod.access, self.sandbox)
         withheld = withheld_credentials(mod.type, mod.access, self.withheld)
 
         def journal_started() -> None:
-            live_routes[nkey] = route
+            run.bind_route(nkey, route)
+            if starts_new_session(route.harness, switch_mode):
+                live_sessions.pop(nkey, None)
             run.record_account(kind, route.account)
             journal.append(
                 NodeStartedEvent(
@@ -292,6 +311,7 @@ class AgentMixin(EngineHost):
             "DOP_TASK_ID": task.id,
             "DOP_TASK_IDS": self._pass_task_ids(journal, task),
             "DOP_LANE": ws.lane,
+            RUN_ENV: journal.run_id,
             **_deprecated_env(task.id),
         }
         output_dir = _output_dir(journal.run_dir, nid, task.id, attempt) if mod.outputs else None
@@ -305,9 +325,15 @@ class AgentMixin(EngineHost):
                 shutil.rmtree(output_dir, ignore_errors=True)
             write_declared(output_dir, mod.outputs, mod.optional_outputs, mod.output_enums, mod.output_shapes)
 
-        open_output_dir(keep=interrupted_rec is not None and resume_session_id is not None)
+        # whether the next session keeps what the one before it delivered
+        keep_outputs = interrupted_rec is not None and resume_session_id is not None
         if output_dir is not None:
             session_env[OUTPUT_DIR_ENV] = str(output_dir)
+
+        def watched() -> contextlib.AbstractAsyncContextManager[None]:
+            return self._watching_silence(
+                journal, nid=nid, step_id=step_id, task_id=task.id, attempt=attempt, log_path=log_path
+            )
 
         def on_event(ev: dict[str, Any]) -> None:
             etype = ev.get("type")
@@ -331,12 +357,10 @@ class AgentMixin(EngineHost):
         # reset and continues its own session, at most `policy.limit_retries` times per attempt.
         limit_retries = self.router.spec.policy.limit_retries if self.router is not None else 0
         limit_waits = 0
-        with _node_tmp_dir(
-            journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
-        ) as tmp_dir:
-            session_env["TMPDIR"] = str(tmp_dir)
+        with contextlib.ExitStack() as scratch:
             while True:
                 t0 = time.monotonic()
+                sent = prompt
                 harness = self._get_harness(route.harness)
                 wrap_argv: Callable[[list[str]], list[str]] | None = None
                 if sandbox is not None:
@@ -344,7 +368,24 @@ class AgentMixin(EngineHost):
                     def wrap_argv(argv: list[str], _sb: SandboxProvider = sandbox) -> list[str]:
                         return _sb.wrap(argv, access=mod.access, cwd=ws.path)
 
+                # an operating system error while the session is set up ends the node like one of the
+                # session itself, and leaves through the `finally` that frees the account
+                setting_up = True
                 try:
+                    if prompt_error is not None:
+                        raise prompt_error
+                    open_output_dir(keep=keep_outputs)
+                    if limit_waits:
+                        prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt, limit_waits)
+                        journal_started()
+                    else:
+                        tmp_dir = scratch.enter_context(
+                            _node_tmp_dir(
+                                journal.run_dir.name, nid, attempt, exclude=(ws.path, ws.base_dir, journal.run_dir)
+                            )
+                        )
+                        session_env["TMPDIR"] = str(tmp_dir)
+                    setting_up = False
                     if sandbox is not None and not getattr(harness, "applies_sandbox", False):
                         err = (
                             f"sandbox '{sandbox.name}' enforces {mod.access}, but harness "
@@ -413,13 +454,15 @@ class AgentMixin(EngineHost):
                             hooks=hooks,
                             wrap_argv=wrap_argv,
                         )
-                        res: SessionResult = await harness.run(req, on_event=on_event)
+                        async with watched():
+                            res: SessionResult = await harness.run(req, on_event=on_event)
 
                         # unknown-session resume failure -> retry once fresh on same sticky harness
                         if not res.ok and res.resume_failed and resume_session_id is not None:
                             broker.reload_prior()
                             # the session is gone, so the fresh one gets the full prompt, never the follow-up
                             prompt, prompt_kind = base_prompt, None
+                            switch_mode, takeover_from = None, None
                             fresh_prompt = _handover_prompt(
                                 prompt,
                                 old_harness=route.harness,
@@ -440,12 +483,36 @@ class AgentMixin(EngineHost):
                                     "prompt": fresh_prompt,
                                 }
                             )
-                            res = await harness.run(fresh_req, on_event=on_event)
+                            sent = fresh_prompt
+                            async with watched():
+                                res = await harness.run(fresh_req, on_event=on_event)
                     # flush any board_write listener callbacks queued via call_soon_threadsafe before node completion
                     await asyncio.sleep(0)
+                except OSError as exc:
+                    # such as a runner that cannot be started: the node ends like any failed session
+                    await asyncio.sleep(0)
+                    if setting_up:
+                        err = f"could not set up the session: {exc}"
+                    else:
+                        err = (
+                            f"harness '{harness.name}' could not run the session on a "
+                            f"{len(sent.encode())}-byte prompt: {exc}"
+                        )
+                    journal.append(
+                        NodeFailedEvent(
+                            node_id=nid,
+                            task_id=task.id,
+                            end_kind="error",
+                            error=err,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                        )
+                    )
+                    return False, {}, err
                 finally:
                     if self.router is not None and route.account:
-                        self.router.release(route.account)
+                        self.router.release(
+                            route.account, holder=LockHolder(run_id=journal.run_id, task_id=task.id, node_id=nid)
+                        )
 
                 if res.session_id and live_sessions.get(nkey) != res.session_id:
                     live_sessions[nkey] = res.session_id
@@ -488,10 +555,8 @@ class AgentMixin(EngineHost):
                             reason=f"account limit on {route.account}",
                         )
                 route = new_route
-                open_output_dir(keep=resume_session_id is not None)
+                keep_outputs = resume_session_id is not None
                 log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.{limit_waits}.jsonl"
-                prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt, limit_waits)
-                journal_started()
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         node_out, out_err, channel = _session_outputs(
@@ -501,6 +566,9 @@ class AgentMixin(EngineHost):
             node_out, out_err = settle_or_error(node_out, journal.journaled())
         absent = _absent(mod, node_out, out_err)
         cost_usd, cost_usd_estimated = self._cost_pair(route, res)
+        moved: MovedHeads = {}
+        if res.ok and out_err is None:
+            moved, out_err = self._moved_heads_or_error(lane_ws or ws, mod, heads)
         if res.ok and out_err is not None:
             journal.append(
                 NodeFailedEvent(
@@ -536,7 +604,7 @@ class AgentMixin(EngineHost):
                     outputs=node_out,
                     absent=absent,
                     output_channel=channel,
-                    **self._moved_heads(lane_ws or ws, mod, heads),
+                    **moved,
                 )
             )
             return True, node_out, None

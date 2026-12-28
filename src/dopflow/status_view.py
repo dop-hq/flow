@@ -1,7 +1,8 @@
 """Compact terminal status views for `dop status`.
 
-Reads only files under `runs_dir` (journals, `scheduler.json`, and optional session log tails
-through each harness's registered `LogDecoder`); writes nothing.
+Reads files under `runs_dir` (journals, `scheduler.json`, and optional session log tails
+through each harness's registered `LogDecoder`) and the machine's slot files (`dopflow.slots`);
+writes nothing.
 """
 
 from __future__ import annotations
@@ -24,27 +25,33 @@ from dopflow.journal import (
     EdgeTakenEvent,
     EventJournal,
     LandedDirtyEvent,
+    LockWait,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeRecord,
     NodeStartedEvent,
     NodeWaitingEvent,
+    QuotaWait,
     ResumeConfigChangedEvent,
     RunClosedEvent,
     RunCompletedEvent,
     RunState,
     _compact_tokens,
     current_node,
+    current_record,
     estimate_text,
     find_unfinished_runs,
     format_duration,
+    holders_text,
     runner_label,
     scheduler_alive,
     waiting_reason,
     waiting_text,
 )
 from dopflow.live_usage import load_journaled_policy, read_live_session_stats, split_session_cost
+from dopflow.ownership import run_owned
 from dopflow.protocols import TokenUsage
+from dopflow.slots import MachineSlots, SlotUse, slots_dir
 from dopflow.stops import stop_requested
 from dopflow.tail import QUIET_SECONDS, LineDecoder, session_log_path
 from dopflow.unit_plan import describe as describe_packages
@@ -295,16 +302,6 @@ def _wave_chain(steps: list[dict[str, Any]], *, max_steps: int = 5) -> Text:
     return out
 
 
-def _current_record(run_state: RunState) -> NodeRecord | None:
-    for key in reversed(run_state.node_order):
-        rec = run_state.nodes.get(key)
-        if rec is not None and rec.status in {"running", "waiting"}:
-            return rec
-    if run_state.node_order:
-        return run_state.nodes.get(run_state.node_order[-1])
-    return None
-
-
 def _session_log_age_seconds(run_dir: Path, current: NodeRecord | None, now: float) -> int | None:
     """Seconds since the active agent session's log file was last written, or None."""
     if current is None or current.node_type != "agent" or not current.log_path:
@@ -358,6 +355,68 @@ def _last_session_line(
             return text[: _TAIL_LINE_CHARS - 1] + "…"
         return text
     return None
+
+
+def live_lock_wait(runs_dir: Path, run_id: str, state: RunState) -> LockWait | None:
+    """The lock the run `run_id` waits for, or None: a wait lasts only while a process owns the run."""
+    return state.lock_wait if state.lock_wait is not None and run_owned(runs_dir, run_id) else None
+
+
+def live_quota_wait(runs_dir: Path, run_id: str, state: RunState) -> QuotaWait | None:
+    """The quota the run `run_id` waits for, or None: a wait lasts only while a process owns the run."""
+    return state.quota_wait if state.quota_wait is not None and run_owned(runs_dir, run_id) else None
+
+
+def quota_wait_text(wait: QuotaWait, now: float) -> str:
+    """The node that waits, why, and the local time at which the wait is expected to end."""
+    return f"{wait.node_id} waiting: {wait.reason} · until {_local_clock(wait.until, now)}"
+
+
+def slots_in_use() -> list[SlotUse]:
+    """The slots held on this machine, by all runs of every process; reads only."""
+    try:
+        return MachineSlots(slots_dir()).usage()
+    except RuntimeError:  # no home directory
+        return []
+
+
+def live_accounts(accounts: list[Any]) -> list[Any]:
+    """The accounts of a scheduler or wave state with `active` as the machine's slot files say now,
+    for each the state marks as `shared`."""
+    try:
+        machine = MachineSlots(slots_dir())
+    except RuntimeError:  # no home directory
+        return accounts
+    return [
+        {**a, "active": machine.held("account", str(a.get("name")))} if a.get("shared") else a for a in accounts
+    ]
+
+
+def slots_text(used: list[SlotUse]) -> Text:
+    """One line per account or lock with a held slot: how many, and the runs that hold them."""
+    text = Text("Slots in use by all runs", style="bold")
+    for use in used:
+        text.append(f"\n  {use.kind} {use.name}", style="cyan")
+        text.append(f": {use.in_use} in use · {holders_text(use.holders)}")
+    return text
+
+
+def silent_step_warnings(run_dir: Path, state: RunState) -> list[str]:
+    """The reported silences of the run in `run_dir` that last: the step still runs, under a process
+    that owns the run, and its log was not written since."""
+    reports = [rec.silent for rec in state.nodes.values() if rec.silent is not None]
+    if not reports or not run_owned(run_dir.parent, run_dir.name):
+        return []
+    lasting: list[str] = []
+    for report in reports:
+        last_write = datetime.fromisoformat(report.last_write).timestamp()
+        try:
+            mtime = session_log_path(run_dir, report.log_path).stat().st_mtime
+        except OSError:  # never written
+            mtime = last_write
+        if mtime <= last_write + 0.001:  # the float of the journaled time is exact to the microsecond
+            lasting.append(report.warning)
+    return lasting
 
 
 def _runner_text(rec: NodeRecord) -> str | None:
@@ -739,6 +798,9 @@ def render_status(
         for ev in run_state.warning_events if run_state is not None else ():
             if isinstance(ev, LandedDirtyEvent):
                 header.append(f"\nwarning: {ev.warning}", style="bold yellow")
+    for shown_id, shown in {**run_states, wave_run_id: wave_state}.items():
+        for warning in silent_step_warnings(runs_dir / shown_id, shown) if shown is not None else ():
+            header.append(f"\nwarning: {warning}", style="bold yellow")
     if alive and soft_stop_state(runs_dir, state):
         header.append(
             "\nstopping: running units finish and land, no further unit starts · dop stop --undo starts units again",
@@ -759,20 +821,43 @@ def render_status(
         )
 
     # 3. Active lanes (compact full-width 2-3 line rows: readable at 80 cols and 200 cols alike)
-    wave_current = _current_record(wave_state) if wave_state is not None else None
+    wave_current = current_record(wave_state) if wave_state is not None else None
+    wave_quota = live_quota_wait(runs_dir, wave_run_id, wave_state) if wave_state is not None else None
     if wave_current is not None and wave_current.status not in {"running", "waiting"}:
         wave_current = None
-    if running or wave_current is not None:
+    if running or wave_current is not None or wave_quota is not None:
         lanes_text_block = Text()
         lanes_text_block.append("Active Lanes", style="bold")
-        if wave_state is not None and wave_current is not None:
+        if wave_quota is not None:
+            lanes_text_block.append("\nwave", style="bold cyan")
+            lanes_text_block.append(f"  {quota_wait_text(wave_quota, now)}", style="yellow")
+            lanes_text_block.append(f" · waiting {_compact_age(max(0, int(now - wave_quota.since)))}", style="dim")
+            lanes_text_block.append(f"\n  └─ run {wave_run_id}", style="dim")
+        elif wave_state is not None and wave_current is not None:
             _append_wave_row(lanes_text_block, runs_dir / wave_run_id, wave_state, wave_current, now, opts, _decoder)
         for unit_id in running:
             info = units[unit_id]
             run_id = info.get("run_id")
             lane_name = str(info.get("lane") or _lane_of(unit_id))
             run_state = run_states.get(run_id) if isinstance(run_id, str) else None
-            current = _current_record(run_state) if run_state is not None else None
+            current = current_record(run_state) if run_state is not None else None
+            wait = (
+                live_lock_wait(runs_dir, run_id, run_state)
+                if run_state is not None and isinstance(run_id, str)
+                else None
+            )
+            quota = (
+                live_quota_wait(runs_dir, run_id, run_state)
+                if run_state is not None and isinstance(run_id, str)
+                else None
+            )
+            # while the run waits, no step is running: the wait has its own time
+            waits_since = (
+                _age_seconds(wait.since, now) if wait is not None
+                else max(0, int(now - quota.since)) if quota is not None
+                else None
+            )
+            waits = wait is not None or quota is not None
 
             lanes_text_block.append("\n")
             lanes_text_block.append(f"{lane_name}", style="bold cyan")
@@ -783,7 +868,11 @@ def render_status(
                 lanes_text_block.append_text(_flow_breadcrumb(run_state))
             else:
                 lanes_text_block.append("starting…", style="dim")
-            if current is not None and current.status == "waiting" and current.waiting_reason:
+            if wait is not None:
+                lanes_text_block.append(f"  {wait.text}", style="yellow")
+            elif quota is not None:
+                lanes_text_block.append(f"  {quota_wait_text(quota, now)}", style="yellow")
+            elif current is not None and current.status == "waiting" and current.waiting_reason:
                 lanes_text_block.append(f"  waiting: {waiting_text(current)}", style="yellow")
 
             if current is not None and (runner := _runner_text(current)):
@@ -794,11 +883,13 @@ def render_status(
                 now,
             )
             lanes_text_block.append(f"  run {run_elapsed}", style="dim")
-            node_age = _age_seconds(current.started_at, now) if current is not None else None
-            if node_age is not None:
+            node_age = _age_seconds(current.started_at, now) if current is not None and not waits else None
+            if waits:
+                lanes_text_block.append(f" · waiting {_compact_age(waits_since)}", style="dim")
+            elif node_age is not None:
                 lanes_text_block.append(f" · step {_compact_age(node_age)}", style="dim")
 
-            if current is not None and current.node_type == "agent" and current.status == "running":
+            if not waits and current is not None and current.node_type == "agent" and current.status == "running":
                 log_age = _session_log_age_seconds(runs_dir / run_id, current, now) if isinstance(run_id, str) else None
                 if log_age is not None:
                     lanes_text_block.append(" · ", style="dim")
@@ -829,7 +920,7 @@ def render_status(
                     lanes_text_block.append(" · ", style="dim")
                 lanes_text_block.append(piece, style=style)
 
-            if opts.show_tail and isinstance(run_id, str) and current is not None:
+            if opts.show_tail and isinstance(run_id, str) and current is not None and not waits:
                 tail_line = _last_session_line(runs_dir / run_id, current, _decoder)
                 if tail_line:
                     lanes_text_block.append(f"\n  › {tail_line}", style="italic dim")
@@ -842,7 +933,7 @@ def render_status(
         parts.append(lanes_text_block)
 
     # 4. Accounts with visual quota bars
-    accounts = state.get("accounts") or []
+    accounts = live_accounts(state.get("accounts") or [])
     if accounts:
         updated_ts: float | None = None
         if isinstance(raw_updated := state.get("updated_at"), str):
@@ -865,6 +956,9 @@ def render_status(
                 _account_state(acc, updated_at=updated_ts, now=now),
             )
         parts.append(table)
+
+    if used := slots_in_use():
+        parts.append(slots_text(used))
 
     # 5. Waiting queue
     if waiting:

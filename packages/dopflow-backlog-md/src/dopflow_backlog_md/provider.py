@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -18,6 +19,7 @@ from dopflow.plugin import (
     ChecklistItem,
     CommitScope,
     CreatedTask,
+    DoneTasks,
     StatusRule,
     Task,
     TaskSpec,
@@ -31,6 +33,9 @@ BacklogCommand = Callable[[Sequence[str], Path], str]
 """Runs `backlog <args>` in the board root and returns stdout (raises on failure)."""
 
 
+log = logging.getLogger(__name__)
+
+
 class BacklogError(RuntimeError):
     pass
 
@@ -41,6 +46,17 @@ class AssignmentChangedError(BacklogError):
 
 _UNREADABLE = (OSError, ValueError, TypeError, yaml.YAMLError)
 """What reading and parsing a board file raises."""
+
+
+_FAST_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _load_yaml(text: str) -> Any:
+    """`yaml.safe_load`, through libyaml where PyYAML has it: a board holds hundreds of files."""
+    try:
+        return yaml.load(text, Loader=_FAST_LOADER)
+    except yaml.YAMLError:
+        return yaml.safe_load(text)  # the pure parser decides, and words the error
 
 
 _TAKE_OVER = re.compile(r"--take-over (\w+)")
@@ -225,7 +241,7 @@ def parse_task_file(
         close = lines.index("---", 1)
     except ValueError as exc:
         raise ValueError("front matter has no closing ---") from exc
-    front = yaml.safe_load("\n".join(lines[1:close])) or {}
+    front = _load_yaml("\n".join(lines[1:close])) or {}
     if not isinstance(front, dict):
         raise TypeError("front matter is not a mapping")
     if not front.get("id"):
@@ -278,23 +294,23 @@ def parse_task_file(
     )
 
 
-def _task_prefix(root: Path, board_dir: Path) -> str:
-    """The `task_prefix` of the board's config, else `task`. A `backlog.config.yml` in `root` wins over
-    the `config.yml` in `board_dir`, as in the `backlog` CLI.
+def _board_config(root: Path, board_dir: Path) -> dict[str, Any]:
+    """The board's config, empty without one. A `backlog.config.yml` in `root` wins over the `config.yml`
+    in `board_dir`, as in the `backlog` CLI.
 
     Raises:
         BacklogError: the config cannot be read, so the board's tasks cannot be told from other files.
     """
     path = next((p for p in (root / "backlog.config.yml", board_dir / "config.yml") if p.is_file()), None)
     if path is None:
-        return "task"
+        return {}
     try:
         config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(config, dict):
             raise TypeError("the config is not a mapping")
     except _UNREADABLE as exc:
         raise BacklogError(f"cannot read the board config {path}: {exc}") from exc
-    return str(config.get("task_prefix") or "task")
+    return config
 
 
 def find_backlog_dir(root: Path) -> Path:
@@ -338,7 +354,7 @@ class BacklogMdProvider:
     """`TaskProvider` over a Backlog.md board."""
 
     name = "backlog-md"
-    contract_version = "4.6"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.10"  # dopflow.plugin contract this adapter is built against
     options_model: ClassVar[type[BaseModel]] = BacklogMdOptions
 
     @classmethod
@@ -378,7 +394,10 @@ class BacklogMdProvider:
     ) -> None:
         self.root = root.resolve()
         self.board_dir = find_backlog_dir(self.root)
-        self.task_prefix = _task_prefix(self.root, self.board_dir)
+        config = _board_config(self.root, self.board_dir)
+        self.task_prefix = str(config.get("task_prefix") or "task")
+        types = config.get("types")
+        self._has_task_type = isinstance(types, list) and any(str(t).casefold() == "task" for t in types)
         self.command: BacklogCommand = command or default_backlog_command
         self.user_status_map: dict[str, StatusEntry] = dict(status_map or {})
         self.status_map = write_status_map(status_map)
@@ -469,6 +488,23 @@ class BacklogMdProvider:
         if milestone := q.get("milestone"):
             out = [t for t in out if t.meta.get("milestone") == milestone]
         return out
+
+    def list_done_tasks(self) -> DoneTasks:
+        """The tasks in `completed/` and the done ones in `archive/tasks/`, read from the files at
+        each call and kept nowhere. A file that does not read as a task is counted as unread."""
+        done: list[Task] = []
+        unread = 0
+        for directory, archived in ((("completed",), False), (("archive", "tasks"), True)):
+            for path in self._task_files_in(self.board_dir.joinpath(*directory)):
+                try:
+                    task = self._read_task(path)
+                except _UNREADABLE as exc:
+                    log.warning("cannot read %s: %s", path, exc)
+                    unread += 1
+                    continue
+                if not archived or task.status == "done":
+                    done.append(task)
+        return DoneTasks(tasks=done, unread=unread)
 
     def get_task(self, task_id: str) -> Task:
         key = self._id_key(task_id)
@@ -665,14 +701,15 @@ class BacklogMdProvider:
 
     def create_task(self, spec: TaskSpec) -> CreatedTask:
         """`backlog task create` with the spec's status mapped through `status_map`; a tier becomes
-        the label `tier:<tier>`. Every label reaches the board."""
+        the label `tier:<tier>`. Every label reaches the board. The kind `task` is passed as the type
+        only where the board's `types` list it, since the CLI refuses a type the board does not list."""
         board_status = self.status_map.get(spec.status)
         if board_status is None:
             raise BacklogError(f"cannot create a task in {spec.status}: tasks.options.status_map has no '{spec.status}'")
         args = ["task", "create", spec.title, "-s", board_status]
         if spec.description:
             args += ["-d", spec.description]
-        if spec.kind and spec.kind != "task":
+        if spec.kind and (spec.kind != "task" or self._has_task_type):
             args += ["--type", spec.kind]
         labels = list(dict.fromkeys(spec.labels))
         if spec.tier:

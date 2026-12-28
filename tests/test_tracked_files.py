@@ -43,7 +43,7 @@ def test_example_tests_pass_with_an_untracked_invalid_example(tmp_path: Path) ->
     )
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *EXAMPLE_TESTS],
+        [sys.executable, "-m", "pytest", "-q", "-n0", "-p", "no:cacheprovider", *EXAMPLE_TESTS],
         check=False, cwd=copy, env=env, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr

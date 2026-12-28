@@ -20,6 +20,7 @@ One module per job; `StepEngine` combines the mixins of the modules that run a t
 
 from __future__ import annotations
 
+from dopflow.choices import HarnessSwitchMode
 from dopflow.engine.context import (
     eval_when,
     parse_requires,
@@ -33,8 +34,16 @@ from dopflow.engine.node_outputs import extract_outputs
 from dopflow.engine.nodes import ExecResult, ExecRunner, default_exec_runner
 from dopflow.engine.plan import PlannedStep, PlanReport, ResumePlanItem, build_plan
 from dopflow.engine.resume_config import module_fingerprint
-from dopflow.engine.routing import HarnessSwitchMode, SleepFn
-from dopflow.engine.run_files import code_checkout
+from dopflow.engine.routing import SleepFn
+from dopflow.engine.run_files import (
+    code_checkout,
+    journaled_spec,
+    overtaken_unit_runs,
+    resumed_workflows,
+    runs_left_to_resume,
+    unfinished_extends_runs,
+    unfinished_merged_workflow,
+)
 from dopflow.engine.wave import (
     EmptyWave,
     NoWaveToResume,
@@ -78,10 +87,16 @@ __all__ = [
     "failed_waves",
     "interrupted_wave_message",
     "interrupted_waves",
+    "journaled_spec",
     "module_fingerprint",
+    "overtaken_unit_runs",
     "parse_requires",
     "path_matches",
     "render_template",
+    "resumed_workflows",
+    "runs_left_to_resume",
     "truncate_tail",
+    "unfinished_extends_runs",
+    "unfinished_merged_workflow",
     "wave_lane",
 ]

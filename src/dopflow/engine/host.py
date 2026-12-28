@@ -6,25 +6,29 @@ one mixin calls on another; at run time it is an empty class."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 if TYPE_CHECKING:
-    import asyncio
     import threading
     from collections.abc import Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from dopflow.actor import Actor
+    from dopflow.choices import HarnessSwitchMode, PoolIntake, PoolOrder
     from dopflow.engine.agent import HarnessFactory
     from dopflow.engine.core import RunOutcome
+    from dopflow.engine.locks import Hold, TrackedLock
     from dopflow.engine.nodes import ExecRunner, MovedHeads, WorkspaceState
-    from dopflow.engine.routing import HarnessSwitchMode, NodeStart, SleepFn
+    from dopflow.engine.routing import NodeStart, SleepFn
     from dopflow.engine.run_state import BoardReplay, LiveRun, UnitLink, WaveInfo
+    from dopflow.engine.silence import SilenceClock
     from dopflow.journal import (
         ConfigChange,
         EventJournal,
         ExecutionRecord,
         JournalEvent,
+        LockKind,
         OwedTransition,
         RunBase,
         RunStartedEvent,
@@ -43,8 +47,9 @@ if TYPE_CHECKING:
         WorkspaceProvider,
     )
     from dopflow.routing import PolicyRouter
-    from dopflow.rules import PoolIntake, PoolOrder, Rules
+    from dopflow.rules import IntakeFilter, Rules
     from dopflow.schema import ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
+    from dopflow.slots import MachineSlots
     from dopflow.terminal import Terminal
 
 
@@ -66,6 +71,7 @@ class EngineHost:
         on_harness_switch: HarnessSwitchMode | None
         order: PoolOrder | None
         intake_mode: PoolIntake | None
+        intake_filters: tuple[IntakeFilter, ...]
         concurrency: int | None
         sandbox: SandboxProvider | None
         notifiers: list[Notifier]
@@ -73,11 +79,14 @@ class EngineHost:
         withheld: list[str] | None
         read_only: str | None
         terminal: Terminal
+        silent_step_after_min: int
+        silence_clock: SilenceClock
         _harnesses: dict[str, RunnerAdapter]
         accept_changes: bool
         lock_counts: dict[str, int]
-        _locks: dict[str, asyncio.Semaphore]
-        _land_locks: dict[tuple[Path | None, str], asyncio.Lock]
+        slots: MachineSlots | None
+        _locks: dict[str, TrackedLock]
+        _land_locks: dict[tuple[Path | None, str], TrackedLock]
         _board_lock: threading.Lock
         _wave_by_run: dict[str, WaveInfo]
         _unit_by_run: dict[str, tuple[str, list[str]]]
@@ -85,8 +94,14 @@ class EngineHost:
         _package_by_run: dict[str, list[Task]]
         _unit_flows_by_run: dict[str, dict[str, str]]
 
+        def _watching_silence(
+            self, journal: EventJournal, *, nid: str, step_id: str, task_id: str, attempt: int, log_path: Path
+        ) -> AbstractAsyncContextManager[None]: ...
         def default_harness(self) -> str: ...
+        def _get_harness(self, name: str) -> RunnerAdapter: ...
         def actor(self) -> Actor | None: ...
+        def _continuing(self, journal: EventJournal) -> Self: ...
+        def _with_intake(self, intake_filters: tuple[IntakeFilter, ...]) -> Self: ...
         def _commit_board(self, reason: str, *, scope: CommitScope = "run") -> None: ...
         def _module_fingerprint(
             self,
@@ -100,6 +115,7 @@ class EngineHost:
             self, events: list[JournalEvent], *, task: Task | None, lane: str, base: str
         ) -> list[ConfigChange]: ...
         def _accept_command(self, *, only_task: str | None, wave: bool) -> str: ...
+        def _read_task(self, task_id: str) -> Task: ...
 
         def _context(
             self,
@@ -124,9 +140,9 @@ class EngineHost:
 
         def _heads(self, ws: Workspace, mod: ModuleSpec) -> tuple[str | None, str | None]: ...
 
-        def _moved_heads(
+        def _moved_heads_or_error(
             self, ws: Workspace, mod: ModuleSpec, before: tuple[str | None, str | None]
-        ) -> MovedHeads: ...
+        ) -> tuple[MovedHeads, str | None]: ...
 
         def _cost_pair(self, route: StickyRoute, res: SessionResult) -> tuple[float | None, float | None]: ...
 
@@ -225,7 +241,7 @@ class EngineHost:
         ) -> None: ...
 
         async def run(
-            self, *, only_task: str, run_id: str | None = None, unit: UnitLink | None = None
+            self, *, only_task: str, run_id: str | None = None, unit: UnitLink | None = None, resume: bool = False
         ) -> RunOutcome: ...
 
         def _apply_task_transition(
@@ -279,7 +295,10 @@ class EngineHost:
 
         def _land_tip(self, run: LiveRun) -> str | None: ...
 
-        def _land_lock(self, ws: Workspace) -> asyncio.Lock: ...
+        def _land_turn(self, run: LiveRun, *, flow_name: str) -> AbstractAsyncContextManager[Hold]: ...
+        def _holding(
+            self, lock: TrackedLock, run: LiveRun, *, kind: LockKind, name: str, node_id: str
+        ) -> AbstractAsyncContextManager[Hold]: ...
 
         def _notify_round_started(self, journal: EventJournal, units: list[str]) -> None: ...
 

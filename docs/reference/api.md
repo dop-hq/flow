@@ -30,7 +30,10 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - Task
         - TaskSpec
         - CreatedTask
+        - DoneTasks
         - Workspace
+        - FileChange
+        - LaneDiff
         - RateWindow
         - SessionRequest
         - TokenUsage
@@ -62,6 +65,8 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - ended_by_cancel
         - TIER_EFFORTS
         - tier_effort
+        - MAX_ARGUMENT_BYTES
+        - fits_one_argument
         - ProcessResult
         - ProcessSpawner
         - default_process_spawner

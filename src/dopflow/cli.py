@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import os
@@ -11,14 +10,12 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import typer
-import yaml
-from pydantic import ValidationError
 from rich import box
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console
@@ -27,231 +24,38 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from dopflow import __version__
-from dopflow.actor import ActorMissing, git_actor
-from dopflow.audit import (
-    AuditError,
-    attempt_audit,
-    build_audit,
-    find_audit_target,
-    parse_attempt_ref,
-    render_attempt_audit,
-    render_audit,
-)
-from dopflow.board import (
-    SOCKET_ENV,
-    BoardError,
-    BoardRequest,
-    BoardResponse,
-    CommentRequest,
-    CreateRequest,
-    LabelRequest,
-    NoteRequest,
-    send_board_request,
-)
-from dopflow.compare import CompareError, merge_journals, render_compare, wave_trends
-from dopflow.compare import compare as compare_runs
-from dopflow.compare_html import render_html
-from dopflow.diagram import to_html, to_mermaid
-from dopflow.engine import (
-    EmptyWave,
-    HarnessSwitchMode,
-    IntakeRefused,
-    NoWaveToResume,
-    ResumeConfigChanged,
-    ResumePlanItem,
-    StepEngine,
-    WaveOutcome,
-    WaveRefused,
-    build_plan,
-)
-from dopflow.engine.wave import WAVE_UNITS
-from dopflow.expectations import (
-    ExpectationError,
-    expectations_dir,
-    load_expectations,
-    resolve_wave,
-)
-from dopflow.feedback import (
-    FeedbackError,
-    FeedbackFile,
-    FeedbackLine,
-    Outcome,
-    SessionStatsRef,
-    append_feedback,
-    feedback_path,
-    read_feedback,
-    resolve_target,
-    seen_by,
-)
-from dopflow.feedback import (
-    now_iso as feedback_now,
-)
-from dopflow.findings_store import (
+from dopflow import __version__, completion
+from dopflow.choices import (
+    DEFAULT_LAST,
     FINDINGS_ENV,
     STATUS_FILTERS,
-    TriageStatus,
-    collect_into_file,
-    findings_path,
-    load_findings,
-    parse_severities,
-    update_triage_atomic,
-)
-from dopflow.findings_view import (
-    curses_available,
-    filter_records,
-    render_table,
-    run_view_tui,
-)
-from dopflow.harnesses import (
-    available_harnesses,
-    harness_log_decoder,
-    harness_log_reader,
-    harness_session_stats,
-    load_harness,
-    resolve_harness,
-)
-from dopflow.init import (
-    gitignore_text,
-    ignores_dopflow_whole,
-    plan_scaffold,
-    policy_text,
-    write_text,
-)
-from dopflow.journal import (
-    DeprecatedTermEvent,
-    EventJournal,
-    JournalEvent,
-    LandedDirtyEvent,
-    LaneCommitsLeftOutEvent,
-    NodeSkippedEvent,
-    PolicyChangedEvent,
-    PoolEndedEvent,
-    PoolPass,
-    ResumeConfigChangedEvent,
-    RouteFallbackEvent,
-    RunCloseError,
-    RunStartedEvent,
-    WorkDiscardedEvent,
-    WorkflowChangedEvent,
-    attempt_ref,
-    check_run_id,
-    close_run,
-    current_node,
-    find_latest_run,
-    find_run_to_follow,
-    find_unfinished_runs,
-    format_duration,
-    format_event,
-    journal_order_key,
-    kept_lane_tasks,
-    list_run_journals,
-    open_pool_pass,
-    open_unit_runs,
-    read_state,
-    run_order_key,
-    runner_label,
-    scheduler_alive,
-    waiting_reason,
-    waiting_text,
-)
-from dopflow.jsonl import split_lines
-from dopflow.moves import UnitMovedEvent, append_move, moved_tasks, path_overlaps
-from dopflow.notifiers import load_notifiers
-from dopflow.outputs import OUTPUT_DIR_ENV, OutputError, deliver
-from dopflow.ownership import OwnedElsewhere
-from dopflow.paths import (
-    expand,
-    read_audit,
-    read_paths,
-    resolve_all,
-    resolve_audit_checks_dir,
-    resolve_audit_dir,
-    resolve_runs_dir,
-    resolve_worktrees_dir,
-    runtime_suffixes,
-)
-from dopflow.plain_console import PlainTextConsole
-from dopflow.plugins import build_task_provider, build_workspace_provider, loaded_adapters
-from dopflow.processes import terminate_dop
-from dopflow.protocols import (
-    CONTRACT_VERSION,
-    Notifier,
-    SandboxProvider,
-    Task,
-    TaskProvider,
-    TaskSpec,
-    WorkspaceProvider,
-)
-from dopflow.report import build_report, build_reports, render_report, render_reports
-from dopflow.resets import TaskResetEvent, append_reset, resets_path
-from dopflow.routing import PolicyRouter
-from dopflow.rules import (
+    HarnessSwitchMode,
+    Outcome,
     PoolIntake,
     PoolOrder,
-    Rules,
-    in_dependency_order,
-    pool_start_order,
-    select_tasks,
-    start_order,
-    unit_ranks,
-    waiting_tasks,
+    TriageStatus,
 )
-from dopflow.sandboxes import NO_SANDBOX, load_sandbox
-from dopflow.scheduler import (
-    Scheduler,
-    SchedulerOutcome,
-    SchedulerRefused,
-    lane_count,
-    render_status,
-    render_wave,
-    status_json,
-    unfinished_runs_table,
-)
-from dopflow.schema import (
-    CHECKOUT_PLACEHOLDER,
-    REPO_PLACEHOLDER,
-    PathsSpec,
-    PolicySpec,
-    RouteOverride,
-    WorkflowSpec,
-    load_policy,
-    load_workflow,
-)
-from dopflow.session_view import (
-    DEFAULT_LAST,
-    SessionNotFound,
-    SessionStart,
-    find_session,
-    list_sessions,
-    render_diff,
-    render_log,
-    render_prompt,
-    render_said,
-)
-from dopflow.skill_audit import SkillAuditError, evaluate_metrics, record_check, render, skill_audit
-from dopflow.status_rows import status_document, watch_status
-from dopflow.status_scroll import ScrollView, read_key
-from dopflow.status_view import StatusOptions, live_footer, soft_stop_state
-from dopflow.stops import request_stop, stop_requested
-from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
-from dopflow.terminal import attached_terminal
-from dopflow.unit_plan import describe as describe_packages
-from dopflow.validation import arm_flows, validate_policy, validate_workflow
-from dopflow.wave_commands import (
-    WaveAddCommand,
-    WaveDropCommand,
-    WaveMoveCommand,
-    WaveRefreshCommand,
-    append_wave_command,
-    stopped_task,
-    units_to_load,
-    units_to_take_back,
-)
-from dopflow.wave_view import build_wave_view, running_or_latest_wave, unit_run_journals
+from dopflow.diff_command import diff_command
+from dopflow.plain_console import PlainTextConsole
 
+if TYPE_CHECKING:
+    from pydantic import ValidationError
+
+    from dopflow.board import BoardRequest, BoardResponse
+    from dopflow.engine import ResumePlanItem, WaveOutcome
+    from dopflow.feedback import FeedbackFile, SessionStatsRef
+    from dopflow.journal import EventJournal, JournalEvent, PoolPass
+    from dopflow.protocols import Notifier, SandboxProvider, Task, TaskProvider, WorkspaceProvider
+    from dopflow.routing import PolicyRouter
+    from dopflow.rules import IntakeFilter, Rules
+    from dopflow.scheduler import SchedulerOutcome
+    from dopflow.schema import PolicySpec, RouteOverride, WorkflowSpec
+    from dopflow.session_view import SessionStart
+
+completion.register_scripts()
 app = typer.Typer(
     name="dop",
+    cls=completion.CompletionGroup,
     help="dopflow — Deterministic Orchestration Pipeline for coding agents.",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
@@ -265,7 +69,7 @@ wave_app = typer.Typer(
 app.add_typer(wave_app, name="wave")
 board_app = typer.Typer(
     name="board",
-    help="Write to the task board through the running dopflow engine (needs DOP_SOCKET).",
+    help="Search, show and write the task board through the running dopflow engine (needs DOP_SOCKET).",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -315,6 +119,9 @@ def _policy_path(policy: Path | None) -> Path | None:
 def _default_runs_dir(runs_dir: Path | None, *, repo: Path | None = None, policy: Path | None = None) -> Path:
     """`--runs-dir` when given, else the runs directory `paths.runs` of the policy in effect sets for
     `repo` (the current directory without one). Exits 1 when that policy cannot be read."""
+    import yaml
+
+    from dopflow.paths import resolve_runs_dir
     if runs_dir is not None:
         return runs_dir
     try:
@@ -327,6 +134,9 @@ def _default_runs_dir(runs_dir: Path | None, *, repo: Path | None = None, policy
 def _feedback_path(flag: Path | None, *, repo: Path | None = None, policy: Path | None = None) -> Path:
     """`--feedback` or `$DOP_FEEDBACK` when given, else the file `paths.feedback` of the policy in effect
     sets for `repo`. Exits 1 when that policy cannot be read."""
+    import yaml
+
+    from dopflow.feedback import feedback_path
     try:
         return feedback_path(flag, repo=repo, policy_path=_policy_path(policy))
     except (ValueError, TypeError, yaml.YAMLError) as exc:
@@ -337,6 +147,9 @@ def _feedback_path(flag: Path | None, *, repo: Path | None = None, policy: Path 
 def _findings_path(flag: Path | None, *, repo: Path | None = None, policy: Path | None = None) -> Path:
     """Explicit path or `$DOP_FINDINGS` when given, else `paths.findings` of the policy in effect
     for `repo`. Exits 1 when that policy cannot be read."""
+    import yaml
+
+    from dopflow.findings_store import findings_path
     try:
         return findings_path(flag, repo=repo, policy_path=_policy_path(policy))
     except (ValueError, TypeError, yaml.YAMLError) as exc:
@@ -346,11 +159,14 @@ def _findings_path(flag: Path | None, *, repo: Path | None = None, policy: Path 
 
 def _workspace_provider(repo: Path, policy: Path | None) -> WorkspaceProvider:
     """The workspace provider for `repo`, its lanes in the directory `paths.worktrees` sets."""
+    from dopflow.paths import resolve_worktrees_dir
+    from dopflow.plugins import build_workspace_provider
     worktrees = resolve_worktrees_dir(repo, _policy_path(policy))
     return build_workspace_provider(repo.resolve(), worktrees_root=worktrees)
 
 
 def _load_optional_policy(policy: Path | None) -> PolicySpec | None:
+    from dopflow.schema import load_policy
     path = _policy_path(policy)
     if path is None:
         return None
@@ -368,11 +184,13 @@ def _warn_deprecated_policy(pol: PolicySpec | None) -> None:
 
 def _load_policy_sandbox(pol: PolicySpec | None) -> SandboxProvider | None:
     """The sandbox provider policy.yaml selects under `enforcement.sandbox`; None for `none`."""
+    from dopflow.sandboxes import NO_SANDBOX, load_sandbox
     return load_sandbox(pol.enforcement.sandbox if pol is not None else NO_SANDBOX)
 
 
 def _load_policy_notifiers(pol: PolicySpec | None) -> list[Notifier]:
     """The notifiers policy.yaml names under `notifiers`, in order."""
+    from dopflow.notifiers import load_notifiers
     return load_notifiers(pol.notifiers if pol is not None else [])
 
 
@@ -380,6 +198,7 @@ def _load_run_harnesses(pol: PolicySpec | None, harness: str | None) -> None:
     """Load the installed harnesses a run can route to (the policy accounts' harnesses and
     `--harness`, else the only installed one), so a harness built against an incompatible
     contract version stops the run before its first node."""
+    from dopflow.harnesses import available_harnesses, load_harness, resolve_harness
     names = {account.harness for account in pol.accounts.values()} if pol is not None else set()
     if harness:
         names.add(harness)
@@ -394,6 +213,7 @@ def _load_run_harnesses(pol: PolicySpec | None, harness: str | None) -> None:
 
 def _load_start_harnesses(pol: PolicySpec | None, harness: str | None) -> None:
     """`_load_run_harnesses` for a start, which refuses a `--harness` that is not installed."""
+    from dopflow.harnesses import load_harness
     if harness:
         load_harness(harness)  # raises for a name that is not installed
     _load_run_harnesses(pol, harness)
@@ -405,6 +225,7 @@ def _route_override(
     """The override `--prefer`, `--route` and `--allow-harness` give for this run, checked against
     the policy; None without any of them. Raises ValueError for a value the policy does not allow,
     or when there is no policy to override."""
+    from dopflow.schema import RouteOverride
     if prefer is None and not routes and not allow_harnesses:
         return None
     if pol is None:
@@ -414,9 +235,23 @@ def _route_override(
     return RouteOverride.parse(pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses)
 
 
+def _warn_unused_routes(wf: WorkflowSpec, pol: PolicySpec | None, override: RouteOverride | None) -> None:
+    """Print a warning for each `--route` key no node of the workflow asks for."""
+    from dopflow.validation import unused_route_keys
+    if pol is None or override is None:
+        return
+    for key in unused_route_keys(wf, pol, override):
+        err_console.print(
+            f"[yellow]warning:[/yellow] --route {escape(key)}: no node of the workflow asks for this route",
+            highlight=False,
+            soft_wrap=True,
+        )
+
+
 def _policy_router(pol: PolicySpec | None, override: RouteOverride | None) -> PolicyRouter | None:
     """The router of the policy's accounts; None without a policy or for one that sets no accounts
     (it sets only paths, enforcement or the like), which routes as no policy does."""
+    from dopflow.routing import PolicyRouter
     return PolicyRouter(pol, route_override=override) if pol is not None and pol.accounts else None
 
 
@@ -465,6 +300,7 @@ def output(
     ] = False,
 ) -> None:
     """Deliver one declared output of the running session (needs DOP_OUTPUT_DIR)."""
+    from dopflow.outputs import OUTPUT_DIR_ENV, OutputError, deliver
     directory = os.environ.get(OUTPUT_DIR_ENV)
     if not directory:
         err_console.print(f"{OUTPUT_DIR_ENV} is not set: dop output only works inside a dopflow session")
@@ -481,6 +317,7 @@ def output(
 
 
 def _require_board_socket() -> str:
+    from dopflow.board import SOCKET_ENV
     sock = os.environ.get(SOCKET_ENV)
     if not sock:
         err_console.print(
@@ -491,13 +328,14 @@ def _require_board_socket() -> str:
 
 
 def _send_board(sock: str, req: BoardRequest) -> BoardResponse:
+    from dopflow.board import BoardError, send_board_request
     try:
         reply = send_board_request(sock, req)
     except BoardError as exc:
         err_console.print(str(exc), markup=False, soft_wrap=True)
         raise typer.Exit(code=1) from exc
     if not reply.ok:
-        err_console.print(reply.error or "board write failed", markup=False, soft_wrap=True)
+        err_console.print(reply.error or "board request failed", markup=False, soft_wrap=True)
         raise typer.Exit(code=1)
     return reply
 
@@ -530,6 +368,10 @@ def board_create(
     as_json: Annotated[bool, typer.Option("--json", help="Print the full result as JSON")] = False,
 ) -> None:
     """Create a task on the board through the running engine and print its real ID."""
+    from pydantic import ValidationError
+
+    from dopflow.board import CreateRequest
+    from dopflow.protocols import TaskSpec
     sock = _require_board_socket()
     field_flags_used = any(
         [
@@ -597,6 +439,9 @@ def board_comment(
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
     """Post a comment on a task through the running engine."""
+    from pydantic import ValidationError
+
+    from dopflow.board import CommentRequest
     sock = _require_board_socket()
     text = sys.stdin.read() if body == "-" else body
     try:
@@ -620,6 +465,9 @@ def board_note(
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
     """Append a note to a task through the running engine."""
+    from pydantic import ValidationError
+
+    from dopflow.board import NoteRequest
     sock = _require_board_socket()
     text = sys.stdin.read() if body == "-" else body
     try:
@@ -644,6 +492,9 @@ def board_label(
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
     """Add or remove labels on a task through the running engine."""
+    from pydantic import ValidationError
+
+    from dopflow.board import LabelRequest
     sock = _require_board_socket()
     try:
         req = LabelRequest(task_id=task, add=list(add or []), remove=list(remove or []))
@@ -655,6 +506,75 @@ def board_label(
         typer.echo(json.dumps({**reply.result, "replayed": reply.replayed}, ensure_ascii=False))
     else:
         typer.echo(f"updated labels on {reply.result['task_id']}")
+
+
+@board_app.command("search")
+def board_search(
+    words: Annotated[list[str], typer.Argument(help="Words a task's ID, title or description all hold")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
+) -> None:
+    """Search the board's tasks through the running engine: ID, title and status, open ones first."""
+    from pydantic import ValidationError
+
+    from dopflow.board import SearchRequest
+    sock = _require_board_socket()
+    try:
+        req = SearchRequest(words=words)
+    except ValidationError as exc:
+        err_console.print(_validation_message(exc), markup=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+    result = _send_board(sock, req).result
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    for task in result["tasks"]:
+        typer.echo(f"{task['id']}  {task['status']}  {task['title']}")
+    if result["left_out"]:
+        typer.echo(f"{result['left_out']} more matching tasks left out")
+    if result["done_unread"]:
+        typer.echo(f"{result['done_unread']} done tasks could not be read and were not searched")
+    if not result["done_searched"]:
+        typer.echo("done tasks were not searched")
+
+
+def _indented(text: str, by: str = "  ") -> str:
+    """`text` with `by` in front of every line that is not empty."""
+    return "\n".join(by + line if line else line for line in text.split("\n"))
+
+
+@board_app.command("show")
+def board_show(
+    task_id: Annotated[str, typer.Argument(metavar="ID", help="Task ID")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
+) -> None:
+    """Show a task's description, criteria and rulings through the running engine."""
+    from pydantic import ValidationError
+
+    from dopflow.board import ShowRequest
+    sock = _require_board_socket()
+    try:
+        req = ShowRequest(task_id=task_id)
+    except ValidationError as exc:
+        err_console.print(_validation_message(exc), markup=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+    result = _send_board(sock, req).result
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+    # only dopflow's own lines start at column 0, so the board's text cannot pass for a section
+    typer.echo(f"{result['id']}  {result['status']}  {result['title']}")
+    if result["description"]:
+        typer.echo(f"\nDescription:\n{_indented(result['description'])}")
+    if result["criteria"]:
+        typer.echo("\nCriteria:")
+        for item in result["criteria"]:
+            first, *rest = item["text"].split("\n")
+            typer.echo(f"  #{item['number']} [{'x' if item['checked'] else ' '}] {first}")
+            if rest:
+                typer.echo(_indented("\n".join(rest), "    "))
+    if result["rulings"]:
+        typer.echo("\nRulings:")
+        typer.echo("\n\n".join(_indented(ruling) for ruling in result["rulings"]))
 
 
 @app.command("schema")
@@ -683,6 +603,12 @@ def validate(
     ] = Path("."),
 ) -> None:
     """Statically validate a workflow (and optional policy and the repository's expectation files) before running."""
+    import yaml
+
+    from dopflow.expectations import expectations_dir, load_expectations
+    from dopflow.paths import read_paths
+    from dopflow.schema import load_policy, load_workflow
+    from dopflow.validation import arm_flows, validate_policy, validate_workflow
     try:
         wf = load_workflow(workflow)
     except Exception as exc:
@@ -820,6 +746,18 @@ def init_command(
     It refuses to overwrite an existing scaffold file and writes nothing then, unless `--force`.
     `--dry-run` prints the plan only. The generated workflow is validated.
     """
+    import yaml
+
+    from dopflow.init import (
+        gitignore_text,
+        ignores_dopflow_whole,
+        plan_scaffold,
+        policy_text,
+        write_text,
+    )
+    from dopflow.paths import expand, read_paths
+    from dopflow.schema import PathsSpec, load_workflow
+    from dopflow.validation import validate_workflow
     root = repo.resolve()
     base = root / config_dir
     workflow_path = root / workflow if workflow else base / "workflow.yaml"
@@ -915,6 +853,8 @@ def _ignore_entries(answers: dict[str, str], root: Path) -> list[str]:
     """The `.gitignore` entries for the directories `answers` set inside the checkout at `root`: a
     value under `{repo}/` or `{checkout}/` names a path relative to any checkout of the repository,
     another value counts when it resolves inside `root`."""
+    from dopflow.paths import expand, runtime_suffixes
+    from dopflow.schema import CHECKOUT_PLACEHOLDER, REPO_PLACEHOLDER, PathsSpec
     inside = runtime_suffixes(PathsSpec.model_validate(answers))
     prefixes = (REPO_PLACEHOLDER + "/", CHECKOUT_PLACEHOLDER + "/")
     for template in answers.values():
@@ -935,6 +875,9 @@ def paths_command(
     """Print the places `paths:` of the policy sets for the repository, resolved: the runs, worktrees,
     feedback file, findings file, evaluations, expectations, audit and audit check directories. A skill reads them here instead of naming them.
     `$DOP_FEEDBACK` and `$DOP_FINDINGS` replace the feedback and findings files. Reads the policy; writes nothing."""
+    import yaml
+
+    from dopflow.paths import resolve_all
     try:
         resolved = {k: str(v) for k, v in resolve_all(repo, _policy_path(policy)).items()}
         resolved["feedback"] = str(_feedback_path(None, repo=repo, policy=policy))
@@ -963,6 +906,8 @@ def diagram(
     ] = None,
 ) -> None:
     """Render a workflow.yaml to Mermaid or a self-contained HTML preview."""
+    from dopflow.diagram import to_html, to_mermaid
+    from dopflow.schema import load_workflow
     try:
         wf = load_workflow(workflow)
     except Exception as exc:
@@ -976,6 +921,54 @@ def diagram(
         console.print(f"[green]wrote {format} diagram:[/green] {escape(str(out))}")
     else:
         typer.echo(rendered, nl=False)
+
+
+IntakeOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--intake",
+        help=(
+            "For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or "
+            "<field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the "
+            "board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable"
+        ),
+        autocompletion=completion.intake_filters,
+    ),
+]
+
+
+def _intake_option(values: list[str] | None, only: str | None) -> tuple[IntakeFilter, ...]:
+    """The clauses of `--intake`; exits when one is malformed or `--only` is given too."""
+    if not values:
+        return ()
+    from dopflow.rules import parse_intake_filters
+
+    if only is not None:
+        err_console.print("[red]refused:[/red] --intake and --only exclude each other: --only names one task")
+        raise typer.Exit(code=1)
+    try:
+        return parse_intake_filters(values)
+    except ValueError as exc:
+        err_console.print(f"[red]refused:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+
+
+def _warn_unknown_intake_keys(filters: Sequence[IntakeFilter], provider: TaskProvider | None) -> None:
+    """Name each key of `--intake` that is no task field and that no task on the board carries."""
+    if not filters or provider is None:
+        return
+    from dopflow.rules import unknown_filter_keys
+
+    try:
+        board = provider.list_tasks()
+    except Exception:  # noqa: BLE001 - the command that follows reports a board it cannot read
+        return
+    for key in unknown_filter_keys(filters, board):
+        err_console.print(
+            f"[yellow]warning:[/yellow] --intake: no task on the board carries '{escape(key)}'",
+            highlight=False,
+            soft_wrap=True,
+        )
 
 
 def _running(board: list[Task]) -> list[Task]:
@@ -992,7 +985,7 @@ def plan(
         Path | None, typer.Option("--policy", "-p", help="Path to policy.yaml")
     ] = None,
     only: Annotated[
-        str | None, typer.Option("--only", help="Plan for a single task ID")
+        str | None, typer.Option("--only", help="Plan for a single task ID", autocompletion=completion.task_ids)
     ] = None,
     tasks: Annotated[
         Path | None, typer.Option("--tasks", help="Path to tasks.yaml or Backlog.md root")
@@ -1001,7 +994,7 @@ def plan(
         Path, typer.Option("--repo", help="Repository root for workspace inspection")
     ] = Path("."),
     harness: Annotated[
-        str | None, typer.Option("--harness", help="Explicit harness override (name of an installed harness)")
+        str | None, typer.Option("--harness", help="Explicit harness override (name of an installed harness)", autocompletion=completion.harnesses)
     ] = None,
     on_harness_switch: Annotated[
         HarnessSwitchMode | None,
@@ -1021,6 +1014,7 @@ def plan(
                 "For this run, every route's preference in place of policy.prefer and the routes' own: "
                 "order, least-busy, least-headroom or most-headroom"
             ),
+            autocompletion=completion.preferences,
         ),
     ] = None,
     routes: Annotated[
@@ -1030,8 +1024,9 @@ def plan(
             help=(
                 "For this run, the accounts of a route, and with :<prefer> its preference, as "
                 "<key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, "
-                "a named key wins over *. Repeatable"
+                "<kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable"
             ),
+            autocompletion=completion.routes,
         ),
     ] = None,
     allow_harnesses: Annotated[
@@ -1042,6 +1037,7 @@ def plan(
                 "For this run, the routes may take the accounts with opt_in: true on this harness, "
                 "where a route lists them. Repeatable"
             ),
+            autocompletion=completion.harnesses,
         ),
     ] = None,
     order: Annotated[
@@ -1071,8 +1067,22 @@ def plan(
     base_ref: Annotated[
         str, typer.Option("--base-ref", help="Git base ref for worktree inspection")
     ] = "HEAD",
+    intake: IntakeOption = None,
 ) -> None:
     """Strictly read-only preview of accounts, quotas, experiment arm, planned nodes and worktree."""
+    from dopflow.engine import build_plan
+    from dopflow.harnesses import resolve_harness
+    from dopflow.journal import read_state, scheduler_alive
+    from dopflow.moves import moved_tasks
+    from dopflow.plugins import build_task_provider, loaded_adapters
+    from dopflow.protocols import CONTRACT_VERSION, Task
+    from dopflow.rules import filtered, select_tasks, start_order, waiting_tasks
+    from dopflow.sandboxes import NO_SANDBOX
+    from dopflow.scheduler import lane_count
+    from dopflow.schema import load_workflow
+    from dopflow.unit_plan import describe as describe_packages
+    filters = _intake_option(intake, only)
+    console.print("Preview: a simulated start, nothing runs from this command.", highlight=False, soft_wrap=True)
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     try:
         wf = load_workflow(workflow)
@@ -1091,8 +1101,10 @@ def plan(
         err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
     _warn_deprecated_policy(pol)
+    _warn_unused_routes(wf, pol, override)
 
-    rules = wf.rules()
+    rules = filtered(wf.rules(), filters)
+    _warn_unknown_intake_keys(filters, task_provider)
     router = _policy_router(pol, override)
     lanes, lanes_source = lane_count(wf, router, harness, concurrency=concurrency)
     # a live scheduler's lanes and units decide what starts next, as in its own pick: its running
@@ -1132,6 +1144,7 @@ def plan(
                     rules,
                     moved=moved_tasks(runs_dir, board),
                     provider=task_provider,
+                    would_start=(),
                 )
         else:
             selected = Task(id=only, title=only)
@@ -1149,6 +1162,7 @@ def plan(
             taken=len(on_lanes),
             moved=moved_tasks(runs_dir, board),
             provider=task_provider,
+            preview=True,
         )
         selected = starting[0] if starting else None
 
@@ -1167,9 +1181,16 @@ def plan(
         locks=pol.locks if pol is not None else None,
         check_tasks=[*starting, *(task for task, _ in waiting)],
         workflow_dir=workflow.resolve().parent,
+        workflow_path=workflow,
     )
 
     console.print(f"[bold]Workflow:[/bold] {escape(report.workflow)} (entry={escape(report.entry)})")
+    if filters:
+        console.print(
+            f"[bold]Intake filters (--intake):[/bold] {escape(', '.join(map(str, filters)))}",
+            highlight=False,
+            soft_wrap=True,
+        )
     if wf.is_wave:
         if concurrency is not None:
             pool_n, pool_source = lane_count(wf, router, harness, concurrency=concurrency)
@@ -1250,7 +1271,7 @@ def plan(
         exp_str = f" · experiment={report.experiment} arm={report.arm}" if report.experiment else ""
         console.print(
             Text.assemble(
-                ("Task: ", "bold"),
+                ("Planned task: ", "bold"),
                 f"{report.task.id} — {report.task.title} "
                 f"(tier={report.task.tier or 'none'}, status={report.task.status}){exp_str}",
             )
@@ -1262,11 +1283,11 @@ def plan(
         for task, reason in skipped:
             console.print(f"  {task.id}: {reason}", markup=False, highlight=False, soft_wrap=True)
     if starting:
-        console.print("[bold]Admitted, starting first:[/bold]")
+        console.print("[bold]Admitted, would start first:[/bold]")
         for task in starting:
             console.print(f"  {task.id}", markup=False, highlight=False)
     if waiting:
-        console.print("[bold]Admitted, waiting to start:[/bold]")
+        console.print("[bold]Admitted, would wait:[/bold]")
         for task, reason in waiting:
             console.print(f"  {task.id}: {reason}", markup=False, highlight=False, soft_wrap=True)
     if report.resume_run_id:
@@ -1407,11 +1428,11 @@ def run(
     ] = None,
     only: Annotated[
         str | None,
-        typer.Option("--only", help="Run this one task; without it the scheduler works through the board"),
+        typer.Option("--only", help="Run this one task; without it the scheduler works through the board", autocompletion=completion.task_ids),
     ] = None,
     harness: Annotated[
         str | None,
-        typer.Option("--harness", help="Explicit harness override (name of an installed harness)"),
+        typer.Option("--harness", help="Explicit harness override (name of an installed harness)", autocompletion=completion.harnesses),
     ] = None,
     on_harness_switch: Annotated[
         HarnessSwitchMode | None,
@@ -1431,6 +1452,7 @@ def run(
                 "For this run, every route's preference in place of policy.prefer and the routes' own: "
                 "order, least-busy, least-headroom or most-headroom"
             ),
+            autocompletion=completion.preferences,
         ),
     ] = None,
     routes: Annotated[
@@ -1440,8 +1462,9 @@ def run(
             help=(
                 "For this run, the accounts of a route, and with :<prefer> its preference, as "
                 "<key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, "
-                "a named key wins over *. Repeatable"
+                "<kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable"
             ),
+            autocompletion=completion.routes,
         ),
     ] = None,
     allow_harnesses: Annotated[
@@ -1452,6 +1475,7 @@ def run(
                 "For this run, the routes may take the accounts with opt_in: true on this harness, "
                 "where a route lists them. Repeatable"
             ),
+            autocompletion=completion.harnesses,
         ),
     ] = None,
     order: Annotated[
@@ -1546,6 +1570,7 @@ def run(
             ),
         ),
     ] = False,
+    intake: IntakeOption = None,
 ) -> None:
     """Run a workflow: one task with --only, otherwise every task the intake admits, in parallel lanes.
 
@@ -1576,6 +1601,13 @@ def run(
     <runs-dir>/<run-id>/events.jsonl, each agent session's log and each exec
     node attempt's output <runs-dir>/<run-id>/logs/.
     """
+    import asyncio
+
+    from dopflow.engine import IntakeRefused, ResumeConfigChanged, StepEngine
+    from dopflow.ownership import OwnedElsewhere
+    from dopflow.plugins import build_task_provider
+    from dopflow.schema import load_workflow
+    filters = _intake_option(intake, only)
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     if order is not None and not _is_wave_workflow(workflow):
         err_console.print("[red]refused:[/red] --order applies to a wave run; this workflow has no pool step")
@@ -1590,6 +1622,7 @@ def run(
     if detach and only is not None:
         err_console.print("[red]run refused:[/red] --detach starts the scheduler, which runs without --only")
         raise typer.Exit(code=1)
+    _note_runs_left_to_resume(runs_dir, workflow, continued=run_id)
     if not detach and _is_wave_workflow(workflow):
         if run_id is not None:
             err_console.print("[red]run refused:[/red] --run-id does not apply to a wave run")
@@ -1615,6 +1648,7 @@ def run(
             land=not no_land,
             resume=False,
             accept_changes=accept_changes,
+            intake_filters=filters,
         )
         return
     if only is None:
@@ -1641,6 +1675,7 @@ def run(
                 log_full=log_full,
                 no_land=no_land,
                 accept_changes=accept_changes,
+                intake_filters=filters,
             )
             return
         _schedule(
@@ -1661,6 +1696,7 @@ def run(
             pick_new=True,
             land=not no_land,
             accept_changes=accept_changes,
+            intake_filters=filters,
         )
         return
     try:
@@ -1678,6 +1714,7 @@ def run(
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    _warn_unused_routes(wf, pol, override)
 
     router = _policy_router(pol, override)
 
@@ -1697,11 +1734,13 @@ def run(
         withheld=withheld,
         read_only=pol.enforcement.read_only if pol is not None else None,
         locks=pol.locks if pol is not None else None,
+        silent_step_after_min=pol.policy.silent_step_after_min if pol is not None else None,
         workflow_path=workflow,
         policy_path=_policy_path(policy),
         on_resume_plan=lambda items: _print_resume_plan(items, console),
         on_journal_event=_log_printer(runs_dir, log=log, full=log_full, prefix_task=False),
         accept_changes=accept_changes,
+        tasks_for=_tasks_for(workflow, tasks, repo),
     )
 
     engine.reconcile_board()  # before the run reads the task: an ended run may owe it its status
@@ -1759,6 +1798,7 @@ def run(
 
 
 def _format_log_line(ev: JournalEvent, *, runs_dir: Path, full: bool, prefix_task: bool = True) -> str:
+    from dopflow.journal import format_event
     line = format_event(ev, runs_dir=runs_dir, full=full)
     task = (getattr(ev, "task_id", None) or getattr(ev, "only_task", None)) if prefix_task else None
     return f"[{task}] {line}" if task else line
@@ -1776,10 +1816,24 @@ def _log_printer(
 ) -> Callable[[JournalEvent], None]:
     """Prints each journal event with `--log`; a deprecated term and a changed workflow or policy
     file are warned about without it too."""
+    from dopflow.journal import (
+        DeprecatedTermEvent,
+        LandedDirtyEvent,
+        LaneCommitsLeftOutEvent,
+        NodeSkippedEvent,
+        PolicyChangedEvent,
+        ResumeConfigChangedEvent,
+        RouteFallbackEvent,
+        StepSilentEvent,
+        WorkDiscardedEvent,
+        WorkflowChangedEvent,
+    )
 
     def emit(ev: JournalEvent) -> None:
         if log:
-            _print_log(_format_log_line(ev, runs_dir=runs_dir, full=full, prefix_task=prefix_task), cut=not full)
+            # a silence report stays whole: it ends in the log path to open
+            cut = not full and not isinstance(ev, StepSilentEvent)
+            _print_log(_format_log_line(ev, runs_dir=runs_dir, full=full, prefix_task=prefix_task), cut=cut)
         elif isinstance(ev, DeprecatedTermEvent):
             err_console.print(
                 f"[yellow]warning:[/yellow] {escape(ev.old)} is deprecated, use {escape(ev.new)} ({escape(ev.where)})",
@@ -1805,6 +1859,8 @@ def _log_printer(
 def _soft_stop_on_interrupt(runs_dir: Path) -> Callable[[], bool]:
     """What the first Ctrl-C of an attached wave or scheduler does: request a soft stop of this
     process and say what happens next. False when it cannot: nothing runs yet, or it stops already."""
+    from dopflow.journal import read_state, scheduler_alive
+    from dopflow.stops import request_stop, stop_requested
 
     def stop() -> bool:
         sched = read_state(runs_dir)
@@ -1823,6 +1879,7 @@ def _soft_stop_on_interrupt(runs_dir: Path) -> Callable[[], bool]:
 async def _until_signal[T](coro: Coroutine[Any, Any, T], *, soft_stop: Callable[[], bool] | None = None) -> T | None:
     """Await `coro`; SIGINT, SIGTERM or a closed terminal (SIGHUP) cancels it and returns None. With
     `soft_stop`, the first SIGINT calls it instead and cancels only when it returns False."""
+    import asyncio
     task = asyncio.ensure_future(coro)
     loop = asyncio.get_running_loop()
     interrupted = False
@@ -1860,6 +1917,7 @@ async def _until_signal[T](coro: Coroutine[Any, Any, T], *, soft_stop: Callable[
 def _print_pool_order(wf: WorkflowSpec, rules: Rules, board: list[Task], cli_order: PoolOrder | None) -> None:
     """The start order each pool of a wave workflow takes over the board's admitted units, with each
     unit's rank, by the function the pool calls."""
+    from dopflow.rules import pool_start_order, select_tasks, unit_ranks
     admitted, _ = select_tasks(board, rules)
     by_id = {t.id: t for t in admitted}
     units = {u.id: [by_id[i] for i in u.tasks] for u in rules.units(admitted)}
@@ -1877,9 +1935,172 @@ def _print_pool_order(wf: WorkflowSpec, rules: Rules, board: list[Task], cli_ord
         )
 
 
+def _load_run_workflow(
+    workflow: Path, *, resume_in: Path | None = None, wave: bool = False, waiting: bool = False, warn: bool = True
+) -> WorkflowSpec:
+    """`load_workflow`. With `resume_in`, the runs directory `dop resume` works on, the workflow of
+    its wave run (`wave`) or of its runs outside a wave: for a file that started such a run with
+    `extends`, the merged workflow of the run (`unfinished_merged_workflow`), so its name and pool
+    are the ones the run started with and a resume needs none of the bases; `waiting` is that of
+    `unfinished_merged_workflow`. Where no copy of such a
+    run loads, the file serves if it loads and still has that kind, and each run reports its copy."""
+    from dopflow.engine import unfinished_merged_workflow
+    from dopflow.schema import load_workflow
+    if resume_in is None:
+        return load_workflow(workflow)
+    try:
+        started = unfinished_merged_workflow(resume_in, workflow, wave=wave, waiting=waiting)
+    except RuntimeError:
+        with contextlib.suppress(Exception):
+            wf = load_workflow(workflow)
+            if wf.is_wave == wave:
+                return wf
+        raise
+    if started is None:
+        return load_workflow(workflow)
+    run_id, spec = started
+    if warn:
+        try:
+            load_workflow(workflow)
+        except Exception as exc:  # noqa: BLE001 - the run goes on without the file
+            err_console.print(
+                f"[yellow]warning:[/yellow] {escape(str(exc))}; "
+                f"continuing with the merged workflow run {escape(run_id)} started with",
+                highlight=False,
+                soft_wrap=True,
+            )
+    return spec
+
+
+def _resumable_kinds(runs_dir: Path, workflow: Path, *, waiting: bool = False) -> list[bool]:
+    """The kinds of the unfinished runs the file started with `extends` that `dop resume` may
+    continue now (`run_hold`): True for a wave run, then False for runs outside a wave. With
+    `waiting`, a run that waits for a wave run counts too."""
+    from dopflow.engine import unfinished_extends_runs
+    from dopflow.journal import run_hold
+    try:
+        kinds = {
+            state.wave_units is not None
+            for journal, state in unfinished_extends_runs(runs_dir, workflow)
+            if (hold := run_hold(runs_dir, journal, resume=True)) is None or (waiting and not hold.overtaken)
+        }
+    except Exception:  # noqa: BLE001 - the resume that follows reports a journal it cannot read
+        kinds = set()
+    return sorted(kinds, reverse=True)
+
+
+def _resume_kinds(runs_dir: Path, workflow: Path, *, waiting: bool = False) -> list[bool]:
+    """What `dop resume` starts with (`_resumable_kinds`), in that order, else the one kind the file
+    declares. With `waiting`, what it may come to run, which a detached resume checks up front."""
+    return _resumable_kinds(runs_dir, workflow, waiting=waiting) or [_is_wave_workflow(workflow)]
+
+
+def _stopped_softly(runs_dir: Path) -> bool:
+    """Whether the wave or scheduler this process ran last on `runs_dir` was asked to stop softly."""
+    from dopflow.journal import read_state
+    from dopflow.stops import stop_requested
+    sched = read_state(runs_dir)
+    return (
+        sched is not None
+        and sched.get("pid") == os.getpid()
+        and stop_requested(runs_dir, pid=os.getpid(), started_at=str(sched.get("started_at")))
+    )
+
+
+@contextlib.contextmanager
+def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
+    """When the block ends, name every unfinished run the workflow file started with `extends` that
+    the block did not continue and no other process runs, unit runs only when later runs completed
+    what they had left to do."""
+    from dopflow.engine import overtaken_unit_runs, unfinished_extends_runs
+    from dopflow.journal import RunStartedEvent, run_hold
+    from dopflow.ownership import run_owned
+
+    def starts(journal: EventJournal) -> int:
+        return sum(isinstance(ev, RunStartedEvent) for ev in journal.read_events())
+
+    before: dict[str, int] = {}
+    with contextlib.suppress(Exception):  # the resume reports a journal it cannot read
+        before = {journal.run_id: starts(journal) for journal, _ in unfinished_extends_runs(runs_dir, workflow)}
+    try:
+        yield
+    finally:
+        with contextlib.suppress(Exception):  # must not replace how the resume ended
+            for journal, state in reversed(unfinished_extends_runs(runs_dir, workflow)):
+                run_id = journal.run_id
+                if starts(journal) != before.get(run_id, 0) or run_owned(runs_dir, run_id):
+                    continue
+                named = f"wave run {run_id}" if state.wave_units is not None else f"run {run_id} of {state.only_task}"
+                hold = run_hold(runs_dir, journal, resume=True)
+                if hold is None:
+                    why = f"was not continued; a later dop resume tries it again, dop close {run_id} closes it"
+                elif hold.overtaken:
+                    why = f"is not run again, as {hold.note} after it; close it with dop close {run_id}"
+                else:
+                    why = (
+                        f"waits for wave run {hold.run_id}, which has a unit run of {state.only_task}; "
+                        f"dop close {run_id} closes it"
+                    )
+                _warn_unfinished(named, why)
+            for journal, state in overtaken_unit_runs(runs_dir, workflow):
+                run_id = journal.run_id
+                hold = run_hold(runs_dir, journal, resume=True)
+                if hold is None or run_owned(runs_dir, run_id):
+                    continue
+                _warn_unfinished(
+                    f"unit run {run_id} of {state.only_task}",
+                    f"is not run again, as {hold.note}; close it with dop close {run_id}",
+                )
+
+
+def _warn_unfinished(named: str, why: str) -> None:
+    err_console.print(
+        f"[yellow]warning:[/yellow] {escape(named)} is still unfinished and {escape(why)}",
+        highlight=False,
+        soft_wrap=True,
+    )
+
+
+def _note_runs_left_to_resume(runs_dir: Path, workflow: Path, *, continued: str | None) -> None:
+    """Say which unfinished runs of the workflow file `dop run` leaves (`runs_left_to_resume`), and
+    for each whether `dop resume` continues it or it waits for a wave run (`run_hold`); `continued`
+    is the run `--run-id` names, which `dop run` continues."""
+    from dopflow.engine import runs_left_to_resume
+    from dopflow.journal import EventJournal, run_hold
+    from dopflow.schema import load_workflow
+    notes: list[tuple[str, str]] = []
+    try:
+        wf = load_workflow(workflow)
+        for run_id in runs_left_to_resume(runs_dir, workflow, name=wf.name, is_wave=wf.is_wave):
+            journal = EventJournal(runs_dir / run_id)
+            hold = run_hold(runs_dir, journal, resume=True)
+            then = (
+                f"dop resume {workflow} continues it"
+                if hold is None
+                else f"it waits for wave run {hold.run_id}, which has a unit run of {journal.reconstruct().only_task}"
+            )
+            notes.append((run_id, then))
+    except Exception:  # noqa: BLE001 - the run that follows reports a file or journal it cannot read
+        return
+    for run_id, then in (note for note in notes if note[0] != continued):
+        err_console.print(
+            f"[yellow]warning:[/yellow] unfinished run {escape(run_id)} of this workflow file started with another "
+            f"name or with other pool steps; dop run leaves it, {escape(then)}",
+            highlight=False,
+            soft_wrap=True,
+        )
+
+
+def _tasks_for(workflow: Path, tasks: Path | None, repo: Path) -> Callable[[WorkflowSpec], TaskProvider | None]:
+    """The task provider of the workflow a resumed run started with, when it reads the board otherwise."""
+    from dopflow.plugins import build_task_provider
+    return lambda spec: build_task_provider(spec, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve())
+
+
 def _is_wave_workflow(workflow: Path) -> bool:
     """Whether the workflow file loads and its entry flow reaches a pool; a file that does not load
     is no wave workflow here, and the run's setup reports why."""
+    from dopflow.schema import load_workflow
     try:
         return load_workflow(workflow).is_wave
     except Exception:  # noqa: BLE001 - the setup that follows prints the error
@@ -1908,11 +2129,23 @@ def _run_wave(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     accept_changes: bool = False,
+    intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
     """`dop run` or `dop resume` on a wave workflow: one wave run, new or continued, printed with
     each unit's end. With `resume`, a new wave never starts."""
+    import asyncio
+
+    from dopflow.engine import (
+        EmptyWave,
+        IntakeRefused,
+        NoWaveToResume,
+        ResumeConfigChanged,
+        StepEngine,
+        WaveRefused,
+    )
+    from dopflow.plugins import build_task_provider
     try:
-        wf = load_workflow(workflow)
+        wf = _load_run_workflow(workflow, resume_in=runs_dir if resume else None, wave=True)
         pol = _load_optional_policy(policy)
         task_provider = build_task_provider(wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve())
         sandbox = _load_policy_sandbox(pol)
@@ -1924,10 +2157,13 @@ def _run_wave(
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    _warn_unused_routes(wf, pol, override)
+    _warn_unknown_intake_keys(intake_filters, task_provider)
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
         router=_policy_router(pol, override),
+        intake_filters=intake_filters,
         tasks=task_provider,
         workspace=workspace,
         workflow_dir=workflow.resolve().parent,
@@ -1943,11 +2179,13 @@ def _run_wave(
         withheld=withheld,
         read_only=pol.enforcement.read_only if pol is not None else None,
         locks=pol.locks if pol is not None else None,
+        silent_step_after_min=pol.policy.silent_step_after_min if pol is not None else None,
         workflow_path=workflow,
         policy_path=_policy_path(policy),
         on_resume_plan=lambda items: _print_resume_plan(items, console),
         on_journal_event=_log_printer(runs_dir, log=log, full=log_full, prefix_task=True),
         accept_changes=accept_changes,
+        tasks_for=_tasks_for(workflow, tasks, repo),
     )
     try:
         outcome: WaveOutcome | None = asyncio.run(
@@ -2034,6 +2272,9 @@ def _scheduler_setup(
     prefer: str | None = None,
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
+    resume_in: Path | None = None,
+    wave: bool = False,
+    waiting: bool = False,
 ) -> tuple[
     WorkflowSpec, PolicySpec | None, TaskProvider, WorkspaceProvider, SandboxProvider | None, list[str] | None
 ]:
@@ -2041,10 +2282,12 @@ def _scheduler_setup(
     credentials; the harnesses it can route to (`_load_start_harnesses`); and that `--prefer`,
     `--route` and `--allow-harness` fit the policy.
 
+    `resume_in`, `wave` and `waiting` are those of `_load_run_workflow`, for a `dop resume`.
     A setup that fails prints `run setup failed` and exits 1.
     """
+    from dopflow.plugins import build_task_provider
     try:
-        wf = load_workflow(workflow)
+        wf = _load_run_workflow(workflow, resume_in=resume_in, wave=wave, waiting=waiting)
         pol = _load_optional_policy(policy)
         task_provider = build_task_provider(
             wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve()
@@ -2053,10 +2296,11 @@ def _scheduler_setup(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        _route_override(pol, prefer, routes, allow_harnesses)
+        override = _route_override(pol, prefer, routes, allow_harnesses)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+    _warn_unused_routes(wf, pol, override)
     if task_provider is None:
         err_console.print("[red]run setup failed:[/red] the scheduler needs a task board (--tasks)")
         raise typer.Exit(code=1)
@@ -2082,16 +2326,23 @@ def _schedule(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     accept_changes: bool = False,
+    intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
+    import asyncio
+
+    from dopflow.engine import StepEngine
+    from dopflow.scheduler import Scheduler, SchedulerRefused
     wf, pol, task_provider, workspace, sandbox, withheld = _scheduler_setup(
         workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
-        allow_harnesses=allow_harnesses,
+        allow_harnesses=allow_harnesses, resume_in=None if pick_new else runs_dir,
     )
+    _warn_unknown_intake_keys(intake_filters, task_provider)
     router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses))
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
         router=router,
+        intake_filters=intake_filters,
         tasks=task_provider,
         workspace=workspace,
         workflow_dir=workflow.resolve().parent,
@@ -2104,11 +2355,13 @@ def _schedule(
         withheld=withheld,
         read_only=pol.enforcement.read_only if pol is not None else None,
         locks=pol.locks if pol is not None else None,
+        silent_step_after_min=pol.policy.silent_step_after_min if pol is not None else None,
         workflow_path=workflow,
         policy_path=_policy_path(policy),
         on_resume_plan=lambda items: _print_resume_plan(items, console),
         on_journal_event=_log_printer(runs_dir, log=log, full=log_full, prefix_task=True),
         accept_changes=accept_changes,
+        tasks_for=_tasks_for(workflow, tasks, repo),
     )
     scheduler = Scheduler(engine, tasks=task_provider, pick_new=pick_new, concurrency=concurrency)
     try:
@@ -2180,6 +2433,8 @@ def _start_detached(
     log_full: bool,
     no_land: bool,
     accept_changes: bool = False,
+    kinds: Sequence[bool] = (False,),
+    intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
     """Start `dop <command>` with --log as a scheduler in a new session and print its pid and log file.
 
@@ -2190,20 +2445,27 @@ def _start_detached(
     `<runs-dir>/scheduler-<time>.log`. It runs in the current directory with the same options;
     `<runs-dir>/scheduler.json` names its pid, so dop status and dop tail follow it.
     """
-    # a setup the scheduler refuses fails here, not only in the log
-    wf, *_ = _scheduler_setup(
-        workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
-        allow_harnesses=allow_harnesses,
-    )
-    if wf.units.by != "task":
-        err_console.print(
-            f"[red]run refused:[/red] units.by: {escape(wf.units.by)} is not supported by the scheduler "
-            "(units.by: task)",
-            highlight=False,
-            soft_wrap=True,
+    from dopflow.engine import resumed_workflows
+    from dopflow.journal import read_state, scheduler_alive
+    from dopflow.scheduler import units_refusal
+    # a setup the scheduler refuses fails here, not only in the log; a resume checks each of `kinds`
+    interactive_steps: list[tuple[str, str, str]] = []
+    for wave in kinds if command == "resume" else (False,):
+        wf, _, task_provider, *_ = _scheduler_setup(
+            workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
+            allow_harnesses=allow_harnesses, resume_in=runs_dir if command == "resume" else None, wave=wave,
+            waiting=True,
         )
-        raise typer.Exit(code=1)
-    interactive_steps = wf.interactive_steps()
+        refusal = None if wf.is_wave else units_refusal(wf)
+        if refusal is not None:
+            err_console.print(f"[red]run refused:[/red] {escape(refusal)}", highlight=False, soft_wrap=True)
+            raise typer.Exit(code=1)
+        # a resume reads the settings of one run per kind, yet each run outside a wave goes on with its own workflow
+        specs = resumed_workflows(runs_dir, workflow, wf) if command == "resume" and not wave else [wf]
+        for spec in specs:
+            interactive_steps += [step for step in spec.interactive_steps() if step not in interactive_steps]
+    if intake_filters:  # `dop run` only, which sets up one kind
+        _warn_unknown_intake_keys(intake_filters, task_provider)
     if interactive_steps:
         blocking = [node_id for node_id, _, mode in interactive_steps if mode == "fail"]
         if blocking:
@@ -2252,6 +2514,8 @@ def _start_detached(
         argv += ["--route", entry]
     for name in allow_harnesses or []:
         argv += ["--allow-harness", name]
+    for clause in intake_filters:
+        argv += ["--intake", str(clause)]
     if no_land:
         argv.append("--no-land")
     if accept_changes:
@@ -2290,6 +2554,7 @@ def _await_registration(
     """Wait until the detached scheduler has written `scheduler.json` or has ended. None once it has
     registered, also when it has ended since; else its exit code. `before` is the state found
     before it started, which a reused pid does not count."""
+    from dopflow.journal import read_state
     while True:
         code = proc.poll()
         # read after the poll, so what an ended child wrote counts
@@ -2311,7 +2576,7 @@ def resume(
     ] = None,
     harness: Annotated[
         str | None,
-        typer.Option("--harness", help="Explicit harness override (name of an installed harness)"),
+        typer.Option("--harness", help="Explicit harness override (name of an installed harness)", autocompletion=completion.harnesses),
     ] = None,
     on_harness_switch: Annotated[
         HarnessSwitchMode | None,
@@ -2331,6 +2596,7 @@ def resume(
                 "For this run, every route's preference in place of policy.prefer and the routes' own: "
                 "order, least-busy, least-headroom or most-headroom"
             ),
+            autocompletion=completion.preferences,
         ),
     ] = None,
     routes: Annotated[
@@ -2340,8 +2606,9 @@ def resume(
             help=(
                 "For this run, the accounts of a route, and with :<prefer> its preference, as "
                 "<key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, "
-                "a named key wins over *. Repeatable"
+                "<kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable"
             ),
+            autocompletion=completion.routes,
         ),
     ] = None,
     allow_harnesses: Annotated[
@@ -2352,6 +2619,7 @@ def resume(
                 "For this run, the routes may take the accounts with opt_in: true on this harness, "
                 "where a route lists them. Repeatable"
             ),
+            autocompletion=completion.harnesses,
         ),
     ] = None,
     order: Annotated[
@@ -2431,16 +2699,41 @@ def resume(
     """Continue every interrupted run of the workflow in parallel lanes, without picking new tasks.
 
     A wave workflow continues its interrupted wave run, or else its failed wave run once you
-    repaired the wave lane, from the journal; it starts no new wave. A run another process has
-    in progress is refused."""
+    repaired the wave lane, from the journal; it starts no new wave. A workflow file with extends
+    continues the unfinished runs it started, as what they started as: the wave run, then the runs
+    outside a wave. A run another process has in progress is refused."""
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
-    if order is not None and not _is_wave_workflow(workflow):
-        err_console.print("[red]refused:[/red] --order applies to a wave run; this workflow has no pool step")
-        raise typer.Exit(code=1)
-    if intake_mode is not None and not _is_wave_workflow(workflow):
-        err_console.print("[red]refused:[/red] --intake-mode applies to a wave run; this workflow has no pool step")
-        raise typer.Exit(code=1)
-    if not detach and _is_wave_workflow(workflow):
+    kinds = _resume_kinds(runs_dir, workflow)
+    for option, value in (("--order", order), ("--intake-mode", intake_mode)):
+        if value is not None and True not in kinds:
+            why = "no wave run of this workflow waits" if _is_wave_workflow(workflow) else "this workflow has no pool step"
+            err_console.print(f"[red]refused:[/red] {option} applies to a wave run; {why}")
+            raise typer.Exit(code=1)
+    if detach:
+        _start_detached(
+            "resume",
+            kinds=_resume_kinds(runs_dir, workflow, waiting=True),
+            workflow=workflow,
+            policy=policy,
+            harness=harness,
+            on_harness_switch=on_harness_switch,
+            order=order,
+            intake_mode=intake_mode,
+            concurrency=concurrency,
+            prefer=prefer,
+            routes=routes,
+            allow_harnesses=allow_harnesses,
+            runs_dir=runs_dir,
+            tasks=tasks,
+            repo=repo,
+            base_ref=base_ref,
+            log_full=log_full,
+            no_land=no_land,
+            accept_changes=accept_changes,
+        )
+        return
+
+    def continue_wave() -> None:
         _run_wave(
             workflow=workflow,
             policy=policy,
@@ -2463,16 +2756,13 @@ def resume(
             resume=True,
             accept_changes=accept_changes,
         )
-        return
-    if detach:
-        _start_detached(
-            "resume",
+
+    def continue_lanes() -> None:
+        _schedule(
             workflow=workflow,
             policy=policy,
             harness=harness,
             on_harness_switch=on_harness_switch,
-            order=order,
-            intake_mode=intake_mode,
             concurrency=concurrency,
             prefer=prefer,
             routes=routes,
@@ -2481,35 +2771,41 @@ def resume(
             tasks=tasks,
             repo=repo,
             base_ref=base_ref,
+            log=log or log_full,
             log_full=log_full,
-            no_land=no_land,
+            pick_new=False,
+            land=not no_land,
             accept_changes=accept_changes,
         )
-        return
-    _schedule(
-        workflow=workflow,
-        policy=policy,
-        harness=harness,
-        on_harness_switch=on_harness_switch,
-        concurrency=concurrency,
-        prefer=prefer,
-        routes=routes,
-        allow_harnesses=allow_harnesses,
-        runs_dir=runs_dir,
-        tasks=tasks,
-        repo=repo,
-        base_ref=base_ref,
-        log=log or log_full,
-        log_full=log_full,
-        pick_new=False,
-        land=not no_land,
-        accept_changes=accept_changes,
-    )
+
+    status = 0
+
+    def run_part(part: Callable[[], None]) -> None:
+        nonlocal status
+        try:
+            part()
+        except typer.Exit as exc:
+            if exc.exit_code == 130:  # a signal ends the whole resume
+                raise
+            status = exc.exit_code
+
+    with _naming_runs_left(runs_dir, workflow):
+        lanes = False in kinds
+        if True in kinds:
+            run_part(continue_wave)
+            # the wave may have overtaken the runs outside it, or ended the wait of one
+            lanes = not _stopped_softly(runs_dir) and False in _resumable_kinds(runs_dir, workflow)
+        if lanes:
+            run_part(continue_lanes)
+    if status:
+        raise typer.Exit(code=status)
 
 
 def _soft_stop_units(runs_dir: Path, sched: dict[str, Any]) -> tuple[list[str], list[str]]:
     """The units a soft stop of the process `sched` names lets finish, and the waiting ones it holds
     back: those of the open pool over the wave's own units, or of the scheduler."""
+    from dopflow.engine.wave import WAVE_UNITS
+    from dopflow.journal import EventJournal, open_pool_pass
     units = sched.get("units") or {}
     running = [u for u, info in units.items() if info.get("status") in ("running", "waiting")]
     if not sched.get("wave"):
@@ -2554,6 +2850,9 @@ def stop(
     A wave then runs its remaining steps and lands. Waiting units keep their board status, so the
     next run takes them. Works on a detached run too; in an attached one the first Ctrl-C does the same.
     """
+    from dopflow.journal import read_state, scheduler_alive
+    from dopflow.processes import terminate_dop
+    from dopflow.stops import request_stop, stop_requested
     runs_dir = _default_runs_dir(runs_dir)
     try:
         if now and undo:
@@ -2590,7 +2889,7 @@ def stop(
 
 @app.command()
 def close(
-    run_id: Annotated[str, typer.Argument(help="Run id to mark closed")],
+    run_id: Annotated[str, typer.Argument(help="Run id to mark closed", autocompletion=completion.closable_run_ids)],
     runs_dir: Annotated[
         Path | None, typer.Option("--runs-dir", help=RUNS_DIR_HELP)
     ] = None,
@@ -2603,6 +2902,8 @@ def close(
     Appends a `run_closed` event to the run's journal. Its lane, keep refs and journal stay.
     Closing a wave run closes its open unit runs as well. A run in progress is refused.
     """
+    from dopflow.actor import ActorMissing
+    from dopflow.journal import RunCloseError, close_run, open_unit_runs
     runs_dir = _default_runs_dir(runs_dir)
     units = open_unit_runs(runs_dir, run_id) if "/" not in run_id and run_id not in (".", "..") else []
     try:
@@ -2635,7 +2936,7 @@ def close(
 
 @app.command()
 def move(
-    task_id: Annotated[str, typer.Argument(help="Task id of the waiting unit to move")],
+    task_id: Annotated[str, typer.Argument(help="Task id of the waiting unit to move", autocompletion=completion.task_ids)],
     workflow: Annotated[
         Path, typer.Option("--workflow", "-w", help="Path to workflow.yaml")
     ] = Path("workflow.yaml"),
@@ -2658,6 +2959,10 @@ def move(
     `<runs-dir>/moves.jsonl`; a running scheduler picks the move up. The move holds until a
     scheduler starts the unit.
     """
+    from dopflow.journal import EventJournal, open_pool_pass, read_state, scheduler_alive
+    from dopflow.moves import UnitMovedEvent, append_move, path_overlaps
+    from dopflow.plugins import build_task_provider
+    from dopflow.schema import load_workflow
     runs_dir = _default_runs_dir(runs_dir, repo=repo)
     try:
         wf = load_workflow(workflow)
@@ -2721,7 +3026,14 @@ def move(
 
 @app.command()
 def reset(
-    task_id: Annotated[str, typer.Argument(help="Task id whose edge round counts to start from 1 again")],
+    task_id: Annotated[str, typer.Argument(help="Task id whose edge round counts to start from 1 again", autocompletion=completion.task_ids)],
+    workflow: Annotated[
+        Path, typer.Option("--workflow", "-w", help="Path to workflow.yaml")
+    ] = Path("workflow.yaml"),
+    tasks: Annotated[
+        Path | None, typer.Option("--tasks", help="Path to tasks.yaml or Backlog.md root")
+    ] = None,
+    repo: Annotated[Path, typer.Option("--repo", help="Repository root")] = Path("."),
     reason: Annotated[
         str | None, typer.Option("--reason", "-r", help="Optional reason for resetting the task's rounds")
     ] = None,
@@ -2731,11 +3043,23 @@ def reset(
 ) -> None:
     """Start a task's edge round counts from 1 again on its next run.
 
-    Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`; the next `dop run` of `task_id`
+    Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's
+    board spells it; an id the board does not know is refused. The next `dop run` of the task
     consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round
     count at 0 (the first edge taken counts as 1).
     """
-    runs_dir = _default_runs_dir(runs_dir)
+    from dopflow.plugins import build_task_provider
+    from dopflow.resets import TaskResetEvent, append_reset, resets_path
+    from dopflow.schema import load_workflow
+    runs_dir = _default_runs_dir(runs_dir, repo=repo)
+    try:
+        wf = load_workflow(workflow)
+        task_provider = build_task_provider(wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve())
+        if task_provider is not None:
+            task_id = task_provider.get_task(task_id).id
+    except Exception as exc:
+        err_console.print(f"[red]reset failed:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
     append_reset(runs_dir, TaskResetEvent(task_id=task_id, reason=reason))
     reason_str = f" · {escape(reason)}" if reason else ""
     console.print(
@@ -2749,6 +3073,13 @@ def reset(
 def _running_wave_pool(runs_dir: Path) -> tuple[EventJournal, dict[str, Any], str, PoolPass]:
     """The running wave journal, live `scheduler.json`, open pool node id and `PoolPass`; raises
     `ValueError` when no wave runs or no pool is open (including after the pool ended)."""
+    from dopflow.journal import (
+        EventJournal,
+        PoolEndedEvent,
+        open_pool_pass,
+        read_state,
+        scheduler_alive,
+    )
     sched = read_state(runs_dir)
     if sched is None or not scheduler_alive(sched) or not sched.get("wave"):
         raise ValueError(f"no wave is running on {runs_dir}")
@@ -2792,21 +3123,39 @@ def _running_unit_run(pool: PoolPass, sched: dict[str, Any], unit_id: str) -> st
 
 
 def _wave_workflow(journal: EventJournal, workflow: Path | None) -> tuple[Path, WorkflowSpec]:
-    """`workflow`, else the workflow file the wave run last started from, loaded."""
+    """`workflow`, else the workflow file the wave run last started from, loaded. For the file the
+    wave started from, a workflow with `extends` is the merged one the wave runs."""
+    from dopflow.engine import journaled_spec
+    from dopflow.journal import RunStartedEvent
+    from dopflow.schema import load_workflow
+    events = journal.read_events()
     if workflow is None:
-        for ev in reversed(journal.read_events()):
+        for ev in reversed(events):
             if isinstance(ev, RunStartedEvent) and ev.workflow_file is not None and (
                 cand := Path(ev.workflow_file.path)
             ).is_file():
                 workflow = cand
                 break
     path = workflow or Path("workflow.yaml")
+    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    if first is not None and first.workflow_file is not None and first.workflow_file.path == str(path.resolve()):
+        started_with = journaled_spec(journal.run_dir, events)
+        if started_with is not None:
+            return path, started_with
     return path, load_workflow(path)
+
+
+def _wave_rules(journal: EventJournal, wf: WorkflowSpec) -> Rules:
+    """The rules the running wave of `journal` takes tasks in by: those of `wf`, narrowed by the
+    `--intake` filters the wave started with."""
+    from dopflow.rules import filtered, parse_intake_filters
+
+    return filtered(wf.rules(), parse_intake_filters(journal.reconstruct().intake_filters))
 
 
 @wave_app.command("add")
 def wave_add(
-    task_id: Annotated[str, typer.Argument(help="Task id whose unit to add to the running pool")],
+    task_id: Annotated[str, typer.Argument(help="Task id whose unit to add to the running pool", autocompletion=completion.task_ids)],
     workflow: Annotated[
         Path | None,
         typer.Option("--workflow", "-w", help="Path to workflow.yaml (defaults to the running wave's)"),
@@ -2820,6 +3169,9 @@ def wave_add(
     ] = None,
 ) -> None:
     """Add the unit holding `task_id` to the running pool; the intake must admit it."""
+    from dopflow.plugins import build_task_provider
+    from dopflow.rules import in_dependency_order, select_tasks
+    from dopflow.wave_commands import WaveAddCommand, append_wave_command
     runs_dir = _default_runs_dir(runs_dir, repo=repo)
     try:
         journal, _, node_id, pool = _running_wave_pool(runs_dir)
@@ -2830,7 +3182,7 @@ def wave_add(
         if task_provider is None:
             raise ValueError("the workflow reads no task board")
         task = task_provider.get_task(task_id)
-        rules = wf.rules()
+        rules = _wave_rules(journal, wf)
         if (reason := rules.intake(task)) is not None:
             raise ValueError(f"the intake does not admit {task.id}: {reason}")
         admitted, _ = select_tasks(task_provider.list_tasks(), rules)
@@ -2873,6 +3225,17 @@ def wave_refresh(
 ) -> None:
     """Take what the intake admits now into the running pool: new units, new tasks of landed units,
     and parked or otherwise not landed units whose task passes the intake again."""
+    from dopflow.engine.wave import WAVE_UNITS
+    from dopflow.journal import kept_lane_tasks
+    from dopflow.plugins import build_task_provider
+    from dopflow.rules import select_tasks
+    from dopflow.wave_commands import (
+        WaveRefreshCommand,
+        append_wave_command,
+        stopped_task,
+        units_to_load,
+        units_to_take_back,
+    )
     runs_dir = _default_runs_dir(runs_dir, repo=repo)
     try:
         journal, sched, node_id, pool = _running_wave_pool(runs_dir)
@@ -2885,7 +3248,7 @@ def wave_refresh(
         task_provider = build_task_provider(wf, workflow_path=wf_path, tasks_path=tasks, repo=repo.resolve())
         if task_provider is None:
             raise ValueError("the workflow reads no task board")
-        rules = wf.rules()
+        rules = _wave_rules(journal, wf)
         admitted, _ = select_tasks(task_provider.list_tasks(), rules)
         ended = {
             u: pool.unit_tasks.get(u, [u])
@@ -2932,13 +3295,14 @@ def wave_refresh(
 
 @wave_app.command("drop")
 def wave_drop(
-    task_id: Annotated[str, typer.Argument(help="Task id or unit id of the waiting unit to drop")],
+    task_id: Annotated[str, typer.Argument(help="Task id or unit id of the waiting unit to drop", autocompletion=completion.pool_units)],
     runs_dir: Annotated[
         Path | None, typer.Option("--runs-dir", help=RUNS_DIR_HELP)
     ] = None,
 ) -> None:
     """Remove a waiting unit from the running pool; refuses a unit that already started and names
     its unit run."""
+    from dopflow.wave_commands import WaveDropCommand, append_wave_command
     runs_dir = _default_runs_dir(runs_dir)
     try:
         journal, sched, node_id, pool = _running_wave_pool(runs_dir)
@@ -2966,7 +3330,7 @@ def wave_drop(
 
 @wave_app.command("move")
 def wave_move(
-    task_id: Annotated[str, typer.Argument(help="Task id or unit id of the waiting unit to move")],
+    task_id: Annotated[str, typer.Argument(help="Task id or unit id of the waiting unit to move", autocompletion=completion.pool_units)],
     up: Annotated[bool, typer.Option("--up", help="Move the unit one place earlier in the start order")] = False,
     down: Annotated[bool, typer.Option("--down", help="Move the unit one place later in the start order")] = False,
     runs_dir: Annotated[
@@ -2975,6 +3339,7 @@ def wave_move(
 ) -> None:
     """Change a waiting unit's place in the running pool's start order; dependencies and the path
     rule still apply."""
+    from dopflow.wave_commands import WaveMoveCommand, append_wave_command
     runs_dir = _default_runs_dir(runs_dir)
     try:
         if up == down:
@@ -3025,6 +3390,7 @@ def _raw_keys() -> Iterator[int | None]:
 
 def _burst_header_parts(policy_path: Path | None) -> list[str]:
     """Read optional burst profile, spend, and live slot counts without importing `dop_burst`."""
+    import yaml
     parts: list[str] = []
     resolved = _policy_path(policy_path)
     burst_cfg: dict[str, Any] | None = None
@@ -3126,6 +3492,7 @@ def _burst_header_parts(policy_path: Path | None) -> list[str]:
 
 def _status_context(runs_dir: Path, policy_path: Path | None = None) -> dict[str, Any]:
     """Build compact yard-tui `[context]` payload (`stages` and `next`) from `status_json` and burst cache."""
+    from dopflow.scheduler import status_json
     data = status_json(runs_dir)
     units = data.get("units", [])
     waiting = data.get("waiting", [])
@@ -3152,6 +3519,8 @@ def _status_context(runs_dir: Path, policy_path: Path | None = None) -> dict[str
 
 def _watch_status(runs_dir: Path) -> None:
     """`dop status --json --watch`: ends on an interrupt and once nobody reads its output."""
+    from dopflow.status_rows import watch_status
+
     out = sys.stdout.fileno()
     poll = select.poll()
     poll.register(out, 0)  # a pipe whose reader is gone reports an error without being asked for one
@@ -3173,6 +3542,8 @@ def _other_landed_dirty(
 ) -> list[str]:
     """The `landed_dirty` warnings of the last scheduler's units and of the wave, apart from run
     `shown`, whose warnings `dop status` prints itself."""
+    from dopflow.journal import EventJournal, LandedDirtyEvent
+    from dopflow.wave_view import unit_run_journals
     units: dict[str, dict[str, Any]] = (sched or {}).get("units") or {}
     journals = {str(u["run_id"]): EventJournal(runs_dir / str(u["run_id"])) for u in units.values() if u.get("run_id")}
     if wave_journal is not None:
@@ -3210,16 +3581,45 @@ def status(
     breadcrumbs and recent session activity, accounts with quota bars, waiting tasks, recent events
     and unfinished runs, redrawn every two seconds on a terminal (scroll with arrows/PgUp/PgDn/Home/End/j/k,
     toggle sections with `d`/`u`/`t`/`e`, `s` stops softly as `dop stop` does and a second `s` undoes
-    it, `q` leaves) and printed once otherwise. `--json`
+    it, `q` leaves) and printed once otherwise. Either view lists the account and lock slots in use by
+    every run on the machine. `--json`
     prints one object once, also on a terminal: workflow, live, started_at, updated_at,
-    stopped_at, stop_reason, units, waiting and accounts, and for a console `rows`, one per unit with
-    its step, times, cost and detail lines, and `summary`, the lines above them; without a live
-    scheduler it describes the latest run with `live: false`, and with no runs the empty object.
-    `--json --watch` prints that object as one line at once and again after each change, until it is
-    interrupted or nobody reads it. `--json --context` prints
-    `{stages, next}` including optional burst profile/cost state and host load. Reads only files
-    under the runs directory, and only `s` writes one.
+    stopped_at, stop_reason, units, waiting and accounts, slots while a run on the machine holds one,
+    and for a console `rows`, one per unit with its step, times, cost and detail lines, and `summary`,
+    the lines above them; without a live scheduler it describes the latest run with `live: false`, and
+    with no runs the empty object, apart from slots. `--json --watch` prints that object as one line at
+    once and again after each change, until it is interrupted or nobody reads it. `--json --context`
+    prints `{stages, next}` including optional burst profile/cost state and host load. Reads the files
+    under the runs directory and of the machine's slots directory (`$XDG_STATE_HOME/dopflow/slots`,
+    else `~/.local/state/dopflow/slots`), and only `s` writes one, under the runs directory.
     """
+    from dopflow.journal import (
+        ResumeConfigChangedEvent,
+        attempt_ref,
+        find_latest_run,
+        find_unfinished_runs,
+        format_duration,
+        read_state,
+        runner_label,
+        scheduler_alive,
+        waiting_reason,
+        waiting_text,
+    )
+    from dopflow.scheduler import render_status, render_wave, unfinished_runs_table
+    from dopflow.status_scroll import ScrollView, read_key
+    from dopflow.status_view import (
+        StatusOptions,
+        live_footer,
+        live_lock_wait,
+        live_quota_wait,
+        quota_wait_text,
+        silent_step_warnings,
+        slots_in_use,
+        slots_text,
+        soft_stop_state,
+    )
+    from dopflow.stops import request_stop
+    from dopflow.wave_view import build_wave_view, running_or_latest_wave
     runs_dir = _default_runs_dir(runs_dir)
     if watch and (not as_json or context):
         raise typer.BadParameter("--watch goes with --json, and without --context")
@@ -3230,6 +3630,8 @@ def status(
         typer.echo(json.dumps(_status_context(runs_dir), ensure_ascii=False, indent=2))
         return
     if as_json:
+        from dopflow.status_rows import status_document
+
         typer.echo(json.dumps(status_document(runs_dir), ensure_ascii=False, indent=2))
         return
     sched = read_state(runs_dir)
@@ -3288,6 +3690,8 @@ def status(
         return
     journal = find_latest_run(runs_dir)
     if journal is None:
+        if used := slots_in_use():
+            console.print(slots_text(used))
         err_console.print(f"[yellow]no runs found in[/yellow] {escape(str(runs_dir))}")
         raise typer.Exit(code=1)
 
@@ -3295,6 +3699,11 @@ def status(
     if wave_journal is not None:
         console.print(render_wave(build_wave_view(runs_dir, wave_journal)))
     state = journal.reconstruct()
+    silent_in_wave = (
+        silent_step_warnings(wave_journal.run_dir, wave_journal.reconstruct())
+        if wave_journal is not None and wave_journal.run_id != state.run_id
+        else []
+    )
     color = {
         "completed": "green",
         "failed": "red",
@@ -3324,6 +3733,11 @@ def status(
             highlight=False,
             soft_wrap=True,
         )
+    if lock_wait := live_lock_wait(runs_dir, journal.run_id, state):
+        console.print(f"[yellow]Waiting:[/yellow] {escape(lock_wait.text)}", highlight=False, soft_wrap=True)
+    if quota_wait := live_quota_wait(runs_dir, journal.run_id, state):
+        text = quota_wait_text(quota_wait, time.time())
+        console.print(f"[yellow]Waiting:[/yellow] {escape(text)}", highlight=False, soft_wrap=True)
     if state.error:
         console.print(f"[red]Error:[/red] {escape(state.error)}", highlight=False, soft_wrap=True)
     if state.closed_reason:
@@ -3333,6 +3747,9 @@ def status(
             console.print(f"[dim]{escape(ev.summary)}[/dim]", highlight=False, soft_wrap=True)
         else:
             console.print(f"[yellow]Warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
+
+    for warning in [*silent_step_warnings(journal.run_dir, state), *silent_in_wave]:
+        console.print(f"[yellow]Warning:[/yellow] {escape(warning)}", highlight=False, soft_wrap=True)
 
     for warning in _other_landed_dirty(runs_dir, sched, wave_journal, shown=state.run_id):
         console.print(f"[yellow]Warning:[/yellow] {escape(warning)}", highlight=False, soft_wrap=True)
@@ -3369,6 +3786,8 @@ def status(
             str(rec.denials),
         )
     console.print(table)
+    if used := slots_in_use():
+        console.print(slots_text(used))
     unfinished = find_unfinished_runs(runs_dir)
     if unfinished:
         console.print(unfinished_runs_table(unfinished))
@@ -3379,7 +3798,8 @@ def tail(
     run_id: Annotated[
         str | None,
         typer.Argument(
-            help="Run id (default: the one open run, else the run that started last)", show_default=False
+            help="Run id (default: the one open run, else the run that started last)", show_default=False,
+            autocompletion=completion.run_ids,
         ),
     ] = None,
     runs_dir: Annotated[
@@ -3391,8 +3811,8 @@ def tail(
     Journal events print as `dop run --log` prints them. Each agent node's session log is followed
     from the node's start, one line per step (tool call, first line of assistant text) as the
     node's runner adapter decodes it; a runner without a decoder shows its raw log lines. Lines are
-    cut to the terminal width on a terminal. Exits after `run_completed`, at once for a run that
-    already completed, after printing it whole. A run without `run_completed` is followed until
+    cut to the terminal width on a terminal. Exits after `run_completed` (of a resumed run the last
+    one), at once for a run that already completed, after printing it whole. A run without `run_completed` is followed until
     Ctrl-C, so a `dop resume` of it shows; after two minutes without a new line, stderr says the run
     may be interrupted. Reads only files under the runs directory.
 
@@ -3405,6 +3825,9 @@ def tail(
     task, current node) and exits with code 2; pass a run id. With none open it prints the run that
     started last.
     """
+    from dopflow.harnesses import harness_log_decoder
+    from dopflow.journal import EventJournal, current_node, find_run_to_follow, format_event
+    from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
     runs_dir = _default_runs_dir(runs_dir)
     if run_id is None:
         chosen, open_runs = find_run_to_follow(runs_dir)
@@ -3464,6 +3887,7 @@ def _read_feedback(
 ) -> FeedbackFile | None:
     """The feedback file `--feedback`, `$DOP_FEEDBACK` or `paths.feedback` names, None when it does not
     exist; a line that is no verdict is named on stderr and left out."""
+    from dopflow.feedback import read_feedback
     feedback = read_feedback(_feedback_path(flag, repo=repo, policy=policy))
     if feedback is not None and feedback.skipped:
         err_console.print(
@@ -3476,6 +3900,9 @@ def _read_feedback(
 def _session_stats(path: Path, harness: str | None) -> SessionStatsRef:
     """What the session log at `path` says the session took, read by the named or else the first
     installed harness that reads it (`SessionStatsReader`); exits 1 when none does."""
+    from dopflow.feedback import SessionStatsRef
+    from dopflow.harnesses import available_harnesses, harness_session_stats
+    from dopflow.jsonl import split_lines
     try:
         lines = split_lines(path.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -3518,7 +3945,7 @@ def feedback_command(
         Path | None,
         typer.Option("--from-session", help="Session log of the rework: read its duration, tokens and cost once"),
     ] = None,
-    harness: Annotated[str | None, typer.Option("--harness", help="Harness whose log --from-session reads")] = None,
+    harness: Annotated[str | None, typer.Option("--harness", help="Harness whose log --from-session reads", autocompletion=completion.harnesses)] = None,
     fix_commits: Annotated[list[str] | None, typer.Option("--fix-commit", help="A commit that fixed it (repeatable)")] = None,
     follow_up_task: Annotated[str | None, typer.Option("--follow-up-task")] = None,
     note: Annotated[str | None, typer.Option("--note")] = None,
@@ -3547,6 +3974,17 @@ def feedback_command(
     `rework_cost_usd` and `rework_tokens` unless given. The actor is read from git config only when
     the run journaled one. An unknown run, task or finding exits 1.
     """
+    from dopflow.actor import ActorMissing, git_actor
+    from dopflow.feedback import (
+        FeedbackError,
+        FeedbackLine,
+        append_feedback,
+        resolve_target,
+        seen_by,
+    )
+    from dopflow.feedback import (
+        now_iso as feedback_now,
+    )
     runs_dir = _default_runs_dir(runs_dir)
     if outcome == "defect" and not defect:
         err_console.print("[red]Error:[/red] --outcome defect needs --defect <id>")
@@ -3601,6 +4039,7 @@ def feedback_command(
 
 
 def _require_run_id(option: str, value: str) -> None:
+    from dopflow.journal import check_run_id
     try:
         check_run_id(value, option)
     except ValueError as exc:
@@ -3657,6 +4096,19 @@ def compare_command(
     to one self-contained page instead of being printed.
     Reads the journals, the policy, the feedback file and the expectation files; writes nothing else.
     """
+    from pydantic import ValidationError
+
+    from dopflow.compare import (
+        CompareError,
+        merge_journals,
+        render_compare,
+        wave_trends,
+    )
+    from dopflow.compare import (
+        compare as compare_runs,
+    )
+    from dopflow.compare_html import render_html
+    from dopflow.journal import run_order_key
     dirs = runs_dir or [_default_runs_dir(None, repo=repo, policy=policy)]
     journals = merge_journals(dirs)
     if after is not None:
@@ -3718,6 +4170,9 @@ def expectations_command(
     one still open (each with its start commit from git and the value of each expected metric for the
     wave), the nodes whose fingerprint changed, and the changed nodes and paths no expectation touches.
     Unannounced changes are listed, never an error."""
+    import yaml
+
+    from dopflow.expectations import ExpectationError, resolve_wave
     runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     try:
         collected = None
@@ -3777,6 +4232,16 @@ def skill_audit_command(
     older rows along. `--record LABEL` writes the check file whose `Read:` line the next check skips.
     The audit CSVs are read from paths.audit; `audit:` of the policy renames skills and exempts categories
     from the clusters. Writes nothing without `--record`."""
+    import yaml
+
+    from dopflow.paths import read_audit, resolve_audit_checks_dir, resolve_audit_dir
+    from dopflow.skill_audit import (
+        SkillAuditError,
+        evaluate_metrics,
+        record_check,
+        render,
+        skill_audit,
+    )
     policy_file = _policy_path(policy)
     try:
         spec = read_audit(policy_file)
@@ -3803,7 +4268,7 @@ def skill_audit_command(
 @app.command("report")
 def report_command(
     run_ids: Annotated[
-        list[str] | None, typer.Argument(help="Run ids (default: the latest run)", show_default=False)
+        list[str] | None, typer.Argument(help="Run ids (default: the latest run)", show_default=False, autocompletion=completion.run_ids)
     ] = None,
     since: Annotated[
         str | None,
@@ -3811,6 +4276,7 @@ def report_command(
             "--since",
             help="Every run that started at or after this run (by its start time; an id without its "
             "run directory names only its minute)",
+            autocompletion=completion.run_ids,
         ),
     ] = None,
     runs_dir: Annotated[
@@ -3836,6 +4302,8 @@ def report_command(
     escaped defect rate, human rework and true cost per clean task.
     Reads the runs' journals, the feedback file and `git log`; writes nothing.
     """
+    from dopflow.journal import EventJournal, find_latest_run, journal_order_key, list_run_journals
+    from dopflow.report import build_report, build_reports, render_report, render_reports
     runs_dir = _default_runs_dir(runs_dir, repo=repo)
     feedback = _read_feedback(feedback_file, repo=repo)
     if since is not None and run_ids:
@@ -3879,6 +4347,7 @@ SessionRunsDir = Annotated[Path | None, typer.Option("--runs-dir", help=RUNS_DIR
 
 @contextlib.contextmanager
 def _session_errors() -> Iterator[None]:
+    from dopflow.session_view import SessionNotFound
     try:
         yield
     except SessionNotFound as exc:
@@ -3903,6 +4372,7 @@ def session_list(
     started. An exec node has no session and no row. `--json` prints `{sessions: [...]}`. Reads the
     runs' journals; writes nothing.
     """
+    from dopflow.session_view import list_sessions
     runs_dir = _default_runs_dir(runs_dir)
     with _session_errors():
         sessions = list_sessions(runs_dir, run_id, last=last)
@@ -3931,6 +4401,7 @@ def session_prompt(
     harness adds by itself (its system prompt, CLAUDE.md, skills, hooks) and the earlier turns of a
     resumed session are not in it. Reads the run directory; writes nothing.
     """
+    from dopflow.session_view import find_session, render_prompt
     runs_dir = _default_runs_dir(runs_dir)
     with _session_errors():
         session = find_session(runs_dir, ref)
@@ -3941,6 +4412,7 @@ def session_prompt(
 def session_diff(ref: SessionRef, runs_dir: SessionRunsDir = None) -> None:
     """Print what changed in a session's prompt since the node's previous session in the same run,
     such as the review findings a second attempt gets. Reads the run directory; writes nothing."""
+    from dopflow.session_view import find_session, render_diff
     runs_dir = _default_runs_dir(runs_dir)
     with _session_errors():
         session = find_session(runs_dir, ref)
@@ -3961,6 +4433,8 @@ def session_said(
 
     Prints what the logs hold now. Reads the run directory; writes nothing.
     """
+    from dopflow.harnesses import harness_log_reader
+    from dopflow.session_view import find_session, list_sessions, render_said
     runs_dir = _default_runs_dir(runs_dir)
     with _session_errors():
         sessions = (
@@ -3983,10 +4457,33 @@ def session_log(
     starts that wrote to the same log (a retry of one attempt) print together. Prints what the log
     holds now; `dop tail` follows a running session. Reads the run directory; writes nothing.
     """
+    from dopflow.harnesses import harness_log_reader
+    from dopflow.session_view import find_session, render_log
     runs_dir = _default_runs_dir(runs_dir)
     with _session_errors():
         session = find_session(runs_dir, ref)
         typer.echo(render_log(session, harness_log_reader(session.harness), full=full), nl=False)
+
+
+@session_app.command("outline")
+def session_outline(
+    run_id: Annotated[str, typer.Argument(help="A run; a wave run shows its own steps and names its unit runs")],
+    runs_dir: SessionRunsDir = None,
+) -> None:
+    """Print every attempt of a run as one JSON document for a yard-tui `show = "outline"` window.
+
+    One section per attempt in journal order, agent and exec steps alike, with the entries Input
+    (the prompt as sent, or the command; from the second attempt on what changed stands first),
+    Session (the log, tool output shortened as `dop session log` does) and Output (declared outputs,
+    findings, exit code and error). `live` is true while a process runs the run. Reads the run
+    directory; writes nothing.
+    """
+    from dopflow.session_outline import build_outline
+
+    runs_dir = _default_runs_dir(runs_dir)
+    with _session_errors():
+        document = build_outline(runs_dir, run_id)
+    typer.echo(json.dumps(document, ensure_ascii=False, indent=2))
 
 
 @app.command("audit")
@@ -3994,7 +4491,8 @@ def audit_command(
     rev: Annotated[
         str,
         typer.Argument(
-            help="The commit (a sha or any git revision), or a node attempt `<run>/<task>/<node>#<attempt>`"
+            help="The commit (a sha or any git revision), a range `a..b`, or a node attempt "
+            "`<run>/<task>/<node>#<attempt>`"
         ),
     ],
     runs_dir: Annotated[
@@ -4012,6 +4510,13 @@ def audit_command(
 ) -> None:
     """Show the run that made a commit: its report for the commit's task and that task's journal.
 
+    A range `a..b` (as `git log` reads it, merge commits included) gives the evidence of every commit
+    in it, oldest first, such as `v1.1..v1.2`: run, task, task meta, run configuration, gate and review
+    results, and journaled configuration changes and acceptances, as Markdown. `--json` prints an array
+    with one object per commit: the keys of a single commit plus `subject`, or `{commit, subject,
+    reason}` for a commit whose run journal is not found, which does not change the exit code.
+    An empty range exits 0; `a...b` is refused.
+
     The task and run come from the commit's `Dopflow:` trailer, `Dopflow: <task id> | <run id> | …`.
     A commit without it is looked up in the journals: the oldest run with a node that moved
     the lane's HEAD (commit, rebase) or the base HEAD (merge) to it. Run journals stay on the machine that ran
@@ -4025,6 +4530,18 @@ def audit_command(
     too; `--json` prints `{ref, run_id, task, node, attempt, outcome, error, outputs}`. It needs
     only the runs directory, not the worktree the run started from.
     """
+    from dopflow.audit import (
+        AuditError,
+        attempt_audit,
+        build_audit,
+        build_range_audit,
+        find_audit_target,
+        is_range,
+        parse_attempt_ref,
+        render_attempt_audit,
+        render_audit,
+        render_range_audit,
+    )
     runs_dir = _default_runs_dir(runs_dir, repo=repo)
     attempt = parse_attempt_ref(rev)
     if attempt is not None:
@@ -4036,6 +4553,14 @@ def audit_command(
         typer.echo(json.dumps(shown, ensure_ascii=False, indent=2) if as_json else render_attempt_audit(shown))
         return
     try:
+        if is_range(repo, rev):
+            audits = build_range_audit(
+                repo, rev, runs_dir=runs_dir, feedback=_read_feedback(feedback_file, repo=repo)
+            )
+            typer.echo(
+                json.dumps(audits, ensure_ascii=False, indent=2) if as_json else render_range_audit(rev, audits)
+            )
+            return
         target = find_audit_target(repo, rev, runs_dir)
     except AuditError as exc:
         err_console.print(f"[yellow]{escape(str(exc))}[/yellow]", soft_wrap=True)
@@ -4096,6 +4621,7 @@ def findings_collect_command(
     Reads `events.jsonl` directly (including interrupted runs), preserves existing triage state on
     every re-sync, and writes atomically via temp file + fsync + rename.
     """
+    from dopflow.findings_store import collect_into_file, parse_severities
     target_runs = _default_runs_dir(runs_dir, repo=repo, policy=policy)
     target_output = _findings_path(output, repo=repo, policy=policy)
     severities = parse_severities(severity)
@@ -4128,7 +4654,8 @@ def findings_collect_command(
     mode = " (dry-run)" if result.dry_run else ""
     typer.echo(
         f"findings collect{mode}: scanned {result.runs_scanned} run(s) -> "
-        f"+{result.added} new, {result.merged} merged, {result.existing} existing, "
+        f"+{result.added} new, {result.merged} merged, {result.updated} updated, "
+        f"{result.existing} existing, "
         f"{result.total} total ({result.output})"
     )
 
@@ -4176,6 +4703,8 @@ def findings_list_command(
     ] = None,
 ) -> None:
     """List findings from the triage JSONL file as a table or JSON."""
+    from dopflow.findings_store import load_findings, parse_severities
+    from dopflow.findings_view import filter_records, render_table
     if status_filter not in STATUS_FILTERS:
         err_console.print(
             f"[red]Error:[/red] --filter must be one of: {', '.join(STATUS_FILTERS)}",
@@ -4256,6 +4785,7 @@ def findings_mark_command(
     ] = None,
 ) -> None:
     """Update the triage status of one finding atomically."""
+    from dopflow.findings_store import update_triage_atomic
     target = _findings_path(file, repo=repo, policy=policy)
     try:
         _, updated = update_triage_atomic(target, finding_id, status=status, task=task, reason=reason)
@@ -4311,6 +4841,9 @@ def findings_view_command(
     Falls back to a static table when `--dump` is set, stdout/stdin is not a TTY, or curses is
     unavailable. Press `?` inside the viewer for keybindings.
     """
+    from dopflow.findings_store import load_findings
+    from dopflow.findings_view import curses_available, render_table, run_view_tui
+    from dopflow.terminal import attached_terminal
     if status_filter not in STATUS_FILTERS:
         err_console.print(
             f"[red]Error:[/red] --filter must be one of: {', '.join(STATUS_FILTERS)}",
@@ -4343,6 +4876,9 @@ def findings_view_command(
         )
         return
     run_view_tui(target, records, initial_filter=status_filter, initial_search=search)
+
+
+app.command("diff")(diff_command)
 
 
 def _mount_plugin_commands(target: typer.Typer) -> None:

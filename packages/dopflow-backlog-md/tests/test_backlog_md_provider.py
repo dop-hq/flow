@@ -244,6 +244,50 @@ def test_the_backlog_provider_creates_a_task_with_its_board_status(tmp_path: Pat
     ]
 
 
+@pytest.mark.parametrize(
+    ("config", "typed"),
+    [
+        ('types: ["bug", "task"]\n', True),
+        ("types:\n  - Task\n", True),
+        ('types: ["bug", "feature"]\n', False),
+        ("types: []\n", False),
+        ("types: subtask\n", False),
+        ("project_name: demo\n", False),
+        (None, False),
+    ],
+)
+def test_a_draft_of_kind_task_is_filed_as_task_where_the_boards_types_list_it(
+    tmp_path: Path, config: str | None, typed: bool
+) -> None:
+    _board(tmp_path, {"TASK-1": ("Ready", [])})
+    if config is not None:
+        (tmp_path / ".backlog" / "config.yml").write_text(config, encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def command(args: Sequence[str], cwd: Path) -> str:
+        calls.append(list(args))
+        return "Created task TASK-1\n"
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=command)
+    provider.create_task(TaskSpec(title="Fix", status="ready"))
+    assert calls == [["task", "create", "Fix", "-s", "Ready", *(["--type", "task"] if typed else [])]]
+
+
+def test_the_root_config_names_the_types_before_the_board_folders_config(tmp_path: Path) -> None:
+    _board(tmp_path, {"TASK-1": ("Ready", [])})
+    (tmp_path / ".backlog" / "config.yml").write_text("types: [task]\n", encoding="utf-8")
+    (tmp_path / "backlog.config.yml").write_text("types: [bug]\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def command(args: Sequence[str], cwd: Path) -> str:
+        calls.append(list(args))
+        return "Created task TASK-1\n"
+
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=command)
+    provider.create_task(TaskSpec(title="Fix", status="ready"))
+    assert "--type" not in calls[0]
+
+
 def test_parse_task_file_reports_verifier_of_each_item() -> None:
     text = """---
 id: TASK-0001
@@ -381,7 +425,7 @@ def test_workflow_configures_blocked_label_under_tasks(tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert "TASK-1: status blocked, intake takes ready" in res.output
-    assert "Task: TASK-2" in res.output
+    assert "Planned task: TASK-2" in res.output
 
 
 def test_backlog_md_provider_records_and_reads_task_runs(tmp_path: Path) -> None:
@@ -854,3 +898,23 @@ def test_another_refused_write_still_fails(tmp_path: Path) -> None:
     provider = BacklogMdProvider(root, rules=FakeStatusRule(), command=refused)
     with pytest.raises(BacklogError, match="Unchecked"):
         provider.set_status("TASK-1", "done", owner="lane-1")
+
+
+def test_list_done_tasks_reads_completed_and_archived_done_tasks_and_leaves_list_tasks(tmp_path: Path) -> None:
+    board = tmp_path / "backlog"
+    for folder, num, status in (
+        ("tasks", 1, "To Do"),
+        ("completed", 2, "Done"),
+        ("archive/tasks", 3, "Done"),
+        ("archive/tasks", 4, "To Do"),
+    ):
+        (board / folder).mkdir(parents=True, exist_ok=True)
+        (board / folder / f"task-{num} - t.md").write_text(
+            f"---\nid: TASK-{num}\ntitle: t{num}\nstatus: {status}\n---\n", encoding="utf-8"
+        )
+    (board / "completed" / "task-5 - broken.md").write_text("---\nid: [\n---\n", encoding="utf-8")
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule())
+    done = provider.list_done_tasks()
+    assert [t.id for t in done.tasks] == ["TASK-2", "TASK-3"]
+    assert done.unread == 1
+    assert [t.id for t in provider.list_tasks()] == ["TASK-1"]

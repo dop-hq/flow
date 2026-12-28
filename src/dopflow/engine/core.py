@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import inspect
 import logging
@@ -12,12 +13,13 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 from pydantic import BaseModel, Field
 
 from dopflow import __version__
 from dopflow.actor import Actor, git_actor
+from dopflow.choices import HarnessSwitchMode, PoolIntake, PoolOrder
 from dopflow.engine.agent import AgentMixin, HarnessFactory
 from dopflow.engine.context import ContextMixin, render_template
 from dopflow.engine.edges import _FAILURE_KEYS, EdgeMixin, _findings_key, truncate_tail
@@ -31,18 +33,21 @@ from dopflow.engine.errors import (
 )
 from dopflow.engine.file_tasks import FileTasksMixin
 from dopflow.engine.landing import LandingMixin
+from dopflow.engine.locks import TrackedLock
 from dopflow.engine.nodes import ExecRunner, NodeMixin, default_exec_runner
 from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
 from dopflow.engine.reconcile import BoardWritesMixin
 from dopflow.engine.resume_config import diff_run_config, module_fingerprint, unaccepted_changes
-from dopflow.engine.routing import HarnessSwitchMode, RoutingMixin, SleepFn
+from dopflow.engine.routing import RoutingMixin, SleepFn
 from dopflow.engine.run_files import (
     _journal_source_changes,
     _keep_source,
     _running_code_checkout,
     _task_as_read,
+    journaled_spec,
 )
 from dopflow.engine.run_state import LiveRun, UnitLink, WaveInfo, met_agent_criteria
+from dopflow.engine.silence import DEFAULT_SILENT_STEP_AFTER_MIN, SilenceClock, SystemClock
 from dopflow.engine.wave import UnitEnd, WaveMixin, _WaveStateFile
 from dopflow.harnesses import build_harness, resolve_harness
 from dopflow.journal import (
@@ -73,6 +78,7 @@ from dopflow.journal import (
     new_run_id,
     node_key,
     reconstruct_state,
+    run_hold,
     run_segments_ms,
 )
 from dopflow.moves import spend_move
@@ -89,8 +95,9 @@ from dopflow.protocols import (
 )
 from dopflow.resets import spend_reset
 from dopflow.routing import PolicyRouter
-from dopflow.rules import PoolIntake, PoolOrder, Rules
+from dopflow.rules import IntakeFilter, Rules, filtered
 from dopflow.schema import EdgeSpec, ModuleSpec, StepSpec, TaskEvent, WorkflowSpec
+from dopflow.slots import machine_slots
 from dopflow.terminal import Terminal
 from dopflow.unit_plan import PLAN_KEY, LeftOut, PlanRefused, check_plan, parse_plan
 
@@ -165,6 +172,7 @@ class StepEngine(
         on_resume_plan: Callable[[list[ResumePlanItem]], None] | None = None,
         on_journal_event: Callable[[JournalEvent], None] | None = None,
         rules: Rules | None = None,
+        intake_filters: Sequence[IntakeFilter] = (),
         land: bool = True,
         sandbox: SandboxProvider | None = None,
         withheld: list[str] | None = None,
@@ -176,8 +184,13 @@ class StepEngine(
         locks: dict[str, int] | None = None,
         notifiers: list[Notifier] | None = None,
         accept_changes: bool = False,
+        silent_step_after_min: int | None = None,
+        silence_clock: SilenceClock | None = None,
+        tasks_for: Callable[[WorkflowSpec], TaskProvider | None] | None = None,
     ) -> None:
         self.workflow = workflow
+        # the task provider of another workflow, for a run that continues on its journaled one
+        self._tasks_for = tasks_for
         # the files the workflow and policy were loaded from; each start of a run hashes and copies
         # the workflow and policy text the engine parsed
         self.workflow_path = workflow_path
@@ -202,7 +215,10 @@ class StepEngine(
         # policy.yaml `enforcement.read_only`: `disposable-checkout` runs read-only nodes in a
         # throwaway copy of their lane
         self.read_only = read_only
-        self.rules: Rules = rules or workflow.rules()
+        # `--intake`: what narrows the workflow's intake; the rules before it are `_base_rules`
+        self.intake_filters = tuple(intake_filters)
+        self._base_rules: Rules = rules or workflow.rules()
+        self.rules: Rules = filtered(self._base_rules, self.intake_filters)
         self.runs_dir = runs_dir.resolve()  # runners start in the lane worktree; hand them absolute paths
         self.router = router
         self.tasks = tasks
@@ -210,6 +226,13 @@ class StepEngine(
         self.harness_factory: HarnessFactory = harness_factory or build_harness
         self.exec_runner: ExecRunner = exec_runner or default_exec_runner
         self.sleep_fn: SleepFn = sleep_fn or asyncio.sleep
+        # policy.yaml `policy.silent_step_after_min`: a step silent for longer is reported; 0: never
+        if silent_step_after_min is None:
+            silent_step_after_min = (
+                router.spec.policy.silent_step_after_min if router is not None else DEFAULT_SILENT_STEP_AFTER_MIN
+            )
+        self.silent_step_after_min = silent_step_after_min
+        self.silence_clock: SilenceClock = silence_clock or SystemClock()
         self.workflow_dir = workflow_dir or Path.cwd()
         self.base_ref = base_ref
         self.harness_override = harness_override
@@ -241,10 +264,12 @@ class StepEngine(
             if isinstance(count, bool) or count < 1:
                 raise ValueError(f"locks['{lock_name}'] must be at least 1, got {count!r}")
         self.lock_counts: dict[str, int] = dict(raw_locks)
+        # the slots the dop processes of this machine share, for the locks `locks:` lists
+        self.slots = machine_slots()
         # named semaphores of `lock:`, shared by every lane this engine runs
-        self._locks: dict[str, asyncio.Semaphore] = {}
+        self._locks: dict[str, TrackedLock] = {}
         # per-target-branch locks serialising concurrent unit `scheduler.land` runs in a wave
-        self._land_locks: dict[tuple[Path | None, str], asyncio.Lock] = {}
+        self._land_locks: dict[tuple[Path | None, str], TrackedLock] = {}
         # engine-wide lock serialising live board writes across parallel lanes
         self._board_lock: threading.Lock = threading.Lock()
         # the wave of each wave run and unit run this engine runs, by run id
@@ -291,8 +316,38 @@ class StepEngine(
         resume_prompt_ref: str | None = None,
     ) -> str:
         return module_fingerprint(
-            mod, self.workflow_dir, cwd=cwd, prompt_ref=prompt_ref, resume_prompt_ref=resume_prompt_ref
+            mod,
+            self.workflow_dir,
+            base_dirs=self.workflow.prompt_dirs(self.workflow_dir)[1:],
+            cwd=cwd,
+            prompt_ref=prompt_ref,
+            resume_prompt_ref=resume_prompt_ref,
         )
+
+    def _continuing(self, journal: EventJournal) -> Self:
+        """The engine that continues the run of `journal`: this one, or, for a run of a workflow with
+        `extends` whose files now merge differently, a copy that runs the workflow the run started
+        with. The copy shares this engine's locks and caches."""
+        spec = journaled_spec(journal.run_dir, journal.read_events()) if journal.events_path.is_file() else None
+        if spec is None or spec.source == self.workflow_source:
+            return self
+        engine = copy.copy(self)
+        engine.workflow = spec
+        engine.workflow_source = spec.source
+        engine._base_rules = spec.rules()
+        engine.rules = filtered(engine._base_rules, engine.intake_filters)
+        board = (spec.tasks, spec.intake, spec.units)
+        if self._tasks_for is not None and board != (self.workflow.tasks, self.workflow.intake, self.workflow.units):
+            engine.tasks = self._tasks_for(spec)
+        return engine
+
+    def _with_intake(self, intake_filters: tuple[IntakeFilter, ...]) -> Self:
+        """A copy of this engine that narrows the intake by `intake_filters`, sharing its locks and
+        caches."""
+        engine = copy.copy(self)
+        engine.intake_filters = intake_filters
+        engine.rules = filtered(engine._base_rules, intake_filters)
+        return engine
 
     def _resume_changes(
         self, events: list[JournalEvent], *, task: Task | None, lane: str, base: str
@@ -319,6 +374,7 @@ class StepEngine(
             events,
             self.workflow,
             workflow_dir=self.workflow_dir,
+            runs_dir=self.runs_dir,
             workflow_sha256=wf_sha,
             policy_sha256=pol_sha,
             dopflow_version=__version__,
@@ -359,8 +415,14 @@ class StepEngine(
         only_task: str,
         run_id: str | None = None,
         unit: UnitLink | None = None,
+        resume: bool = False,
     ) -> RunOutcome:
-        """Run `only_task` through the entry flow and the land flow, or resume its interrupted run.
+        """Run `only_task` through the entry flow and the land flow, or resume its interrupted run
+        (`find_resumable_run`, which `resume` turns to the rules of `dop resume`).
+
+        `only_task` is any spelling of the id the board knows: the lane, the journal and every board
+        write name it as the board spells it, and an id the board does not know raises `KeyError`
+        before a run or a lane exists.
 
         With `unit`, the run is a unit run of a wave: a fresh run, or with `run_id` the unit run its
         pool continues after an account's reset, through the pool's flow instead of the entry flow,
@@ -370,6 +432,8 @@ class StepEngine(
 
         The call owns the task's lane and the run until it returns; when another process owns either,
         it raises `OwnedElsewhere` and journals nothing."""
+        if unit is None:  # a unit run's id is the one its pool formed from the board's tasks
+            only_task = self._read_task(only_task).id
         reason = f"dopflow run of {only_task}"
         with contextlib.ExitStack() as owned:
             lane_owner = owned.enter_context(lane_lock(self.runs_dir, f"lane-{only_task}"))
@@ -379,7 +443,7 @@ class StepEngine(
                 lane_owner.note(run_id=owned_run)
 
             try:
-                outcome = await self._run(only_task=only_task, run_id=run_id, unit=unit, own=own)
+                outcome = await self._run(only_task=only_task, run_id=run_id, unit=unit, resume=resume, own=own)
                 reason = f"dopflow run {outcome.run_id}"
                 return outcome
             finally:
@@ -402,7 +466,13 @@ class StepEngine(
             logger.warning("the board writes of the %s stay uncommitted: %s", reason, exc)
 
     async def _run(
-        self, *, only_task: str, run_id: str | None, unit: UnitLink | None, own: Callable[[str], None]
+        self,
+        *,
+        only_task: str,
+        run_id: str | None,
+        unit: UnitLink | None,
+        resume: bool = False,
+        own: Callable[[str], None],
     ) -> RunOutcome:
         """`run` without the board commit at its end; `own` takes the ownership of a run, before
         its journal is read."""
@@ -434,11 +504,21 @@ class StepEngine(
                 if state_before.status == "closed":
                     raise RuntimeError(f"run {run_id} is closed and cannot be continued")
                 if state_before.status != "completed":
+                    hold = run_hold(self.runs_dir, journal, resume=False) if unit is None else None
+                    if hold is not None:
+                        # `dop close` takes no run that already ended
+                        interrupted = state_before.status == "interrupted"
+                        close = f"; close it with dop close {run_id}" if interrupted else ""
+                        raise RuntimeError(f"run {run_id} is not continued, as {hold.note} after it{close}")
                     resumed = True
                     replay = journal.replay_log()
         elif unit is None:
             existing = find_resumable_run(
-                self.runs_dir, workflow=self.workflow.name, only_task=task.id
+                self.runs_dir,
+                workflow=self.workflow.name,
+                only_task=task.id,
+                workflow_path=self.workflow_path,
+                resume=resume,
             )
             if existing is not None:
                 own(existing.run_id)
@@ -450,6 +530,13 @@ class StepEngine(
                 events_before = journal.read_events()
                 state_before = journal.reconstruct()
                 replay = journal.replay_log()
+
+        if resumed and journal is not None and (engine := self._continuing(journal)) is not self:
+            try:
+                return await engine._run(only_task=only_task, run_id=journal.run_id, unit=unit, own=lambda _: None)
+            finally:
+                if engine.tasks is not self.tasks:
+                    engine._commit_board(f"dopflow run {journal.run_id}", scope="unit" if unit is not None else "run")
 
         lane = f"lane-{only_task}"
         base = self.base_ref if unit is None else unit.wave_ws.branch or unit.wave_ws.base_name or self.base_ref
@@ -548,7 +635,10 @@ class StepEngine(
         )
 
         workflow_file = (
-            _keep_source(journal.run_dir, "workflow", self.workflow_path, self.workflow_source)
+            _keep_source(
+                journal.run_dir, "workflow", self.workflow_path, self.workflow_source,
+                extends=self.workflow.extends_files,
+            )
             if self.workflow_path is not None and self.workflow_source is not None
             else None
         )
@@ -566,6 +656,11 @@ class StepEngine(
                 entry=self.workflow.entry,
                 only_task=only_task,
                 resumed=resumed,
+                intake_filters=(
+                    first_start.intake_filters
+                    if first_start is not None
+                    else [str(f) for f in self.intake_filters] or None
+                ),
                 task=_task_as_read(current_task),
                 unit_tasks=task_ids if len(task_ids) > 1 else None,
                 workflow_file=workflow_file,
@@ -716,10 +811,13 @@ class StepEngine(
                 for flow_name in flows:
                     if flow_name == land:
                         run.landing = True
-                        held_land: Any = self._land_lock(run.ws) if unit is not None else contextlib.nullcontext()
-                        async with held_land:
+                        held_land: Any = (
+                            self._land_turn(run, flow_name=flow_name) if unit is not None else contextlib.nullcontext()
+                        )
+                        async with held_land as run.land_hold:
                             tip = self._land_tip(run)  # what the land flow rebases and merges
                             await self._run_flow(run, flow_name=flow_name)
+                        run.land_hold = None
                         # the land flow ran to its end: its merge node merged the lane
                         landed = True
                     else:

@@ -110,7 +110,7 @@ def test_move_journals_the_move_with_its_overlaps_and_plan_starts_the_unit(tmp_p
     wf, tasks_file = _files(tmp_path, BOARD, concurrency=3)
     runs = tmp_path / "runs"
     plan = ["plan", str(wf), "--tasks", str(tasks_file), "--repo", str(tmp_path), "--runs-dir", str(runs)]
-    assert "T-2: path src/pkg/mod.py overlaps src/pkg of running task T-1" in _invoke(*plan).output
+    assert "T-2: path src/pkg/mod.py overlaps src/pkg of in-progress task T-1" in _invoke(*plan).output
 
     res = _invoke("move", "T-2", "--workflow", str(wf), "--tasks", str(tasks_file), "--runs-dir", str(runs))
     assert res.exit_code == 0, res.output
@@ -122,7 +122,7 @@ def test_move_journals_the_move_with_its_overlaps_and_plan_starts_the_unit(tmp_p
         {"task_id": "T-1", "path": "src/pkg/mod.py", "theirs": "src/pkg"},
         {"task_id": "T-3", "path": "docs/b.md", "theirs": "docs/*.md"},
     ]
-    assert "Task: T-2" in _invoke(*plan).output
+    assert "Planned task: T-2" in _invoke(*plan).output
 
 
 def test_move_names_dependencies_the_unit_still_waits_for(tmp_path: Path) -> None:

@@ -16,7 +16,7 @@ To see what the base brought in: the lane branch's reflog holds its tip before t
 
 1. Read the failure above and find its cause in the commits the base brought in and the lane's change.
 2. Fix the cause in this worktree so both intents hold: the base's change and the task's change. Bring a new base file in line with the lane's change (an import of a renamed module, a call to a changed signature) rather than undoing either side. When you fix a failure, check the failing test's file for the same cause and fix every instance in one repair. Do not delete or skip a test to make it pass.
-3. Finish when `uv run pytest -q && uv run ruff check src tests packages` passes here.
+3. Finish when `uv run pytest -q && uv run ruff check conftest.py src tests packages examples` passes here.
 4. Leave your work uncommitted; dopflow reviews and commits it, then merges the lane. Do not run `git push`, `git merge`, `git rebase` or `git reset`, and do not touch the base checkout. Do not edit the board.
 5. End with a short summary: what failed after the rebase, which base commit it came from, and how you fixed it.
 

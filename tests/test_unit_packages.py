@@ -2,21 +2,21 @@
 a pool's `split:` module delivers `unit.packages`, the engine checks it before the first pass, and a
 unit run journals it and keeps it on resume."""
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_wave import Execs, FakeHarness, _data, _engine, _events, _tasks, _unit_runs, _wave
-from test_wave_resume import HangingHarness
+from test_wave_resume import HangingHarness, _interrupt
 
-from dopflow.engine import ExecResult, StepEngine, interrupted_waves
+from dopflow.engine import ExecResult, ResumeConfigChanged, StepEngine, interrupted_waves
 from dopflow.journal import (
     BoardTransitionEvent,
     EventJournal,
     NodeStartedEvent,
     PassEndedEvent,
+    ResumeConfigChangedEvent,
     RunStartedEvent,
     UnitPlannedEvent,
     UnitRunEndedEvent,
@@ -25,7 +25,7 @@ from dopflow.protocols import Task
 from dopflow.schema import WorkflowSpec
 from dopflow.unit_plan import PlanRefused, UnitPlan, check_plan, default_plan, parse_plan
 
-pytestmark = pytest.mark.usefixtures("pool_order")
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
 
 
 class PlanExecs(Execs):
@@ -397,11 +397,7 @@ def test_a_resumed_unit_run_keeps_the_split_its_journal_records(tmp_path: Path) 
     execs = PlanExecs(_plan(["T-1", "T-2"], ["T-3"]))
     engine: StepEngine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-3"}), execs)
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
-
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    _interrupt(engine, hung="T-3")
     (journal,) = interrupted_waves(engine.runs_dir)
     assert execs.splits() == 1
     # the board changed meanwhile, and the split would now say something else
@@ -429,11 +425,7 @@ def test_a_resumed_unit_run_that_began_before_it_had_a_plan_runs_one_package_per
     wf = WorkflowSpec.model_validate(data)
     engine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), PlanExecs(None))
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
-
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    _interrupt(engine, hung="T-2")
     # the workflow gains a split while the run is interrupted: the run began, so it keeps its passes
     execs = PlanExecs(_plan(["T-1", "T-2", "T-3"]))
     harness = FakeHarness()
@@ -546,11 +538,7 @@ def test_dop_plan_names_the_packages_of_the_unit_run_it_would_continue(tmp_path:
     execs = PlanExecs(_plan(["T-1", "T-2"], ["T-3"], left_out=[]))
     engine = _engine(wf, tmp_path, tasks, HangingHarness(hang={"T-3"}), execs)
 
-    async def go() -> None:
-        await asyncio.wait_for(engine.run_wave(), timeout=1.0)
-
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(go())
+    _interrupt(engine, hung="T-3")
     plan = build_plan(wf, runs_dir=tmp_path / "runs", task=Task(id="P", title="P"))
     assert plan.packages == [["T-1", "T-2"], ["T-3"]]
 
@@ -721,3 +709,192 @@ def test_a_package_holds_one_arm_of_an_experiment_on_a_tier_the_tasks_do_not_hav
     )
     unit = next(u for u in _wave(engine).units if u.unit_id == "P")
     assert unit.status == "failed" and "mixes experiment arms" in (unit.error or "")
+
+
+# ------------------------------------------------------------------ resume compares the split node
+
+
+def _interrupted_split(tmp_path: Path, data: dict[str, Any], *, router: Any = None) -> tuple[Any, str]:
+    """A unit of the two tasks T-1 and T-2, split into two packages and interrupted in the second."""
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    engine = _split_engine(data, tmp_path, tasks, HangingHarness(hang={"T-2"}), router=router)
+    _interrupt(engine, hung="T-2")
+    return tasks, _events_of_unit(tmp_path)
+
+
+def _split_engine(
+    data: dict[str, Any], tmp_path: Path, tasks: Any, harness: Any, *, router: Any = None, execs: Any = None
+) -> StepEngine:
+    engine = _engine(
+        WorkflowSpec.model_validate(data), tmp_path, tasks, harness, execs or PlanExecs(_plan(["T-1"], ["T-2"])),
+        router=router,
+    )
+    engine.workflow_dir = tmp_path
+    return engine
+
+
+def _events_of_unit(tmp_path: Path) -> str:
+    (path,) = [
+        p
+        for p in (tmp_path / "runs").glob("*/events.jsonl")
+        if any(isinstance(e, UnitPlannedEvent) for e in EventJournal(p.parent).read_events())
+    ]
+    return path.parent.name
+
+
+def _split_agent_data() -> dict[str, Any]:
+    data = _split_data()
+    data["resume"] = {"on_change": "stop"}
+    data["modules"]["split"] = {
+        "type": "agent",
+        "requires": "llm(task)",
+        "access": "read-only",
+        "prompt": "split.md",
+        "outputs": ["unit.packages"],
+    }
+    return data
+
+
+class SplitHarness(HangingHarness):
+    """The split session delivers one package per task."""
+
+    async def run(self, req: Any, *, on_event: Any = None) -> Any:
+        result = await super().run(req, on_event=on_event)
+        if req.prompt.startswith("Split"):
+            return result.model_copy(update={"text": json.dumps({"unit.packages": _plan(["T-1"], ["T-2"])})})
+        return result
+
+
+def _arm_router() -> Any:
+    from dopflow.routing import PolicyRouter
+    from dopflow.schema import PolicySpec
+
+    return PolicyRouter(
+        PolicySpec.model_validate(
+            {
+                "accounts": {"acct": {"harness": "claude", "models": {"session": "opus"}}},
+                "routes": {"task": ["acct"]},
+                "experiments": {
+                    "flows": {
+                        "applies_to": "task",
+                        "arms": {"a": {"account": "acct", "flow": "other"}, "b": {"account": "acct", "flow": "other"}},
+                    }
+                },
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("arm_flow", [False, True], ids=["the pool's flow", "an experiment arm's flow"])
+def test_resuming_a_split_unit_of_two_tasks_reports_no_configuration_change(tmp_path: Path, arm_flow: bool) -> None:
+    data = _split_data()
+    data["resume"] = {"on_change": "stop"}
+    router = None
+    if arm_flow:
+        data["flows"]["other"] = data["flows"]["unit"]
+        # a later pool with another split runs the arm's flow itself
+        data["modules"]["split2"] = dict(data["modules"]["split"], cmd="split2 {{unit.tasks}}")
+        data["flows"]["build"].append(dict(data["flows"]["build"][0], id="more", run="other", split="split2"))
+        router = _arm_router()
+    tasks, run_id = _interrupted_split(tmp_path, data, router=router)
+    flow = "other" if arm_flow else "unit"
+    journal = EventJournal(tmp_path / "runs" / run_id)
+    assert any(isinstance(e, NodeStartedEvent) and e.node_id == f"{flow}/split" for e in journal.read_events())
+
+    execs = PlanExecs(None)
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness(), router=router, execs=execs))
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert execs.splits() == 0
+    assert not [e for e in journal.read_events() if isinstance(e, ResumeConfigChangedEvent)]
+    assert not [e for e in _events(outcome.events_path) if isinstance(e, ResumeConfigChangedEvent)]
+
+
+@pytest.mark.parametrize("change", ["module", "prompt", "another module", "removed"])
+def test_a_changed_split_is_reported_on_resume(tmp_path: Path, change: str) -> None:
+    (tmp_path / "split.md").write_text("Split {{unit.tasks}}")
+    data = _split_agent_data()
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    _interrupt(_split_engine(data, tmp_path, tasks, SplitHarness(hang={"T-2"})), hung="T-2")
+
+    if change == "prompt":
+        (tmp_path / "split.md").write_text("Split {{unit.tasks}} carefully")
+    elif change == "module":
+        data["modules"]["split"]["access"] = "worktree-write"
+    elif change == "another module":
+        data["modules"]["split2"] = dict(data["modules"]["split"], access="worktree-write")
+        data["flows"]["build"][0]["split"] = "split2"
+    else:
+        del data["flows"]["build"][0]["split"]
+
+    with pytest.raises(ResumeConfigChanged) as err:
+        _wave(_split_engine(data, tmp_path, tasks, FakeHarness()))
+
+    assert [c.item for c in err.value.changes if c.item.startswith("node:")] == ["node:T-1::unit/split"]
+
+
+# ------------------------------------------------------------------ every task of a package
+
+
+def test_every_task_of_the_last_package_gets_its_status(tmp_path: Path) -> None:
+    data = _split_data()
+    data["tasks"]["transitions"]["success"] = {"to": "in_review", "labels": {"add": ["passed"]}}
+    outcome, tasks, _, _ = _run(tmp_path, _plan(["T-1"], ["T-2", "T-3"]), data=data)
+
+    assert outcome.ok, outcome.error
+    assert {t.id: t.labels for t in tasks.list_tasks()} == {t: ["passed"] for t in ("T-1", "T-2", "T-3")}
+
+
+def test_every_task_of_a_failed_package_gets_the_failure_transition(tmp_path: Path) -> None:
+    harness = FakeHarness(fail={"T-1"}, delay=0)
+    outcome, tasks, _, _ = _run(tmp_path, _plan(["T-1", "T-2"], ["T-3"]), harness=harness)
+
+    unit = next(u for u in outcome.units if u.unit_id == "P")
+    assert unit.status == "failed", unit.error
+    assert _status(tasks) == {"T-1": "blocked", "T-2": "blocked", "T-3": "ready"}
+
+
+class HangingSplit(HangingHarness):
+    """The split session hangs while `hang` names its task; else it delivers one package of all."""
+
+    async def run(self, req: Any, *, on_event: Any = None) -> Any:
+        result = await super().run(req, on_event=on_event)
+        if req.prompt.startswith("Split"):
+            return result.model_copy(update={"text": json.dumps({"unit.packages": _plan(["T-1", "T-2", "T-3"])})})
+        return result
+
+
+def test_a_unit_run_stopped_in_its_split_splits_again_and_starts_every_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "split.md").write_text("Split", encoding="utf-8")
+    tasks = _board(tmp_path)
+    data = _split_data()
+    data["modules"]["split"] = {"type": "agent", "prompt": "split.md", "outputs": ["unit.packages"]}
+    wf = WorkflowSpec.model_validate(data)
+    _interrupt(_engine(wf, tmp_path, tasks, HangingSplit(hang={"T-1"}), PlanExecs(None)), hung="T-1")
+
+    harness = HangingSplit()
+    outcome = _wave(_engine(wf, tmp_path, tasks, harness, PlanExecs(None)))
+
+    assert outcome.ok, outcome.error
+    run = _unit_runs(outcome)["P"]
+    assert run.reconstruct().packages == [["T-1", "T-2", "T-3"]]
+    starts = [e.task_id for e in run.read_events() if isinstance(e, BoardTransitionEvent) and e.task_event == "start"]
+    assert starts == ["T-1", "T-2", "T-3"]
+
+
+def test_a_task_the_split_left_out_is_parked_once_across_a_resume(tmp_path: Path) -> None:
+    tasks = _board(tmp_path)
+    wf = WorkflowSpec.model_validate(_split_data())
+    execs = PlanExecs(_plan(["T-1"], ["T-2"], left_out=[{"task": "T-3", "reason": "which API?"}]))
+    _interrupt(_engine(wf, tmp_path, tasks, HangingHarness(hang={"T-2"}), execs), hung="T-2")
+
+    outcome = _wave(_engine(wf, tmp_path, tasks, FakeHarness(delay=0), execs))
+
+    assert outcome.ok, outcome.error
+    events = _unit_runs(outcome)["P"].read_events()
+    parks = [e.task_id for e in events if isinstance(e, BoardTransitionEvent) and e.task_event == "parked"]
+    assert parks == ["T-3"]
+    assert [tid for tid, status, *_ in tasks.status_updates if status == "blocked"] == ["T-3"]

@@ -13,6 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
+from waits import until
 
 from dopflow.cli import app
 from dopflow.engine import (
@@ -47,11 +48,13 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 class FakeHarness(FakeRunnerAdapter):
-    """Fake sessions: a task in `fail` fails its session; counts the sessions running at once."""
+    """Fake sessions: a task in `fail` fails its session; counts the sessions running at once, and
+    holds each until `together` of them ran at once."""
 
-    def __init__(self, *, fail: set[str] | None = None, delay: float = 0.02) -> None:
+    def __init__(self, *, fail: set[str] | None = None, delay: float = 0.02, together: int = 1) -> None:
         self.fail = fail or set()
         self.delay = delay
+        self.together = together
         self.active = 0
         self.peak = 0
         super().__init__("claude", handler=self._run_session)
@@ -61,6 +64,7 @@ class FakeHarness(FakeRunnerAdapter):
         self.active += 1
         self.peak = max(self.peak, self.active)
         try:
+            await until(lambda: self.peak >= self.together, f"{self.together} sessions at once")
             await asyncio.sleep(self.delay)
             if task in self.fail:
                 return SessionResult(ok=False, end_kind="error", error=f"impl of {task} failed")
@@ -231,6 +235,7 @@ def _repo(tmp_path: Path) -> Path:
     return repo
 
 
+@pytest.mark.order_free
 def test_a_unit_lane_is_cut_from_the_wave_lane_and_lands_on_it_and_the_wave_lands_on_the_base(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     data = _data()
@@ -272,12 +277,18 @@ def test_a_unit_lane_is_cut_from_the_wave_lane_and_lands_on_it_and_the_wave_land
 
 def test_the_build_examples_land_flow_lands_every_concurrent_unit_of_a_pool(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
+    built = tmp_path / "built"
     merge = load_workflow(EXAMPLES / "build.yaml").modules["merge"].model_dump(exclude_none=True)
     data = _data()
     data["modules"] = {
         "impl": {
             "type": "exec",
-            "cmd": "sleep 0.3 && echo {{task.id}} > {{task.id}}.txt && git add -A && git commit -qm {{task.id}}",
+            # no unit lands before all three built: their land flows meet
+            "cmd": (
+                f"mkdir -p {built} && touch {built}/{{{{task.id}}}} && n=0 && "
+                f"while [ $(ls {built} | wc -l) -lt 3 ]; do n=$((n+1)); [ $n -lt 1200 ] || exit 1; sleep 0.05; done && "
+                "echo {{task.id}} > {{task.id}}.txt && git add -A && git commit -qm {{task.id}}"
+            ),
         },
         "merge": merge,
     }
@@ -301,6 +312,7 @@ def test_the_build_examples_land_flow_lands_every_concurrent_unit_of_a_pool(tmp_
     assert sorted(p.name for p in repo.iterdir() if p.suffix == ".txt") == ["T-1.txt", "T-2.txt", "T-3.txt"]
 
 
+@pytest.mark.order_free
 def test_dop_run_runs_a_wave_workflow_as_a_wave_and_a_workflow_without_a_pool_in_scheduler_mode(tmp_path: Path) -> None:
     from dopflow.harnesses import register_harness, unregister_harness
 
@@ -335,13 +347,13 @@ def test_dop_run_runs_a_wave_workflow_as_a_wave_and_a_workflow_without_a_pool_in
 
 def test_pool_concurrency_counts_the_unit_runs_and_the_accounts_cap_it(tmp_path: Path) -> None:
     ids = [{"id": f"T-{n}"} for n in range(1, 6)]
-    harness = FakeHarness(delay=0.05)
+    harness = FakeHarness(together=3)
     data = _data()
     data["flows"]["build"][1]["concurrency"] = 3
     wf = WorkflowSpec.model_validate(data)
     assert _wave(_engine(wf, tmp_path / "a", _tasks(tmp_path / "a.yaml", *ids), harness, Execs())).ok
     assert harness.peak == 3
-    capped = FakeHarness(delay=0.05)
+    capped = FakeHarness(together=2)
     router = PolicyRouter(_policy(max_concurrent=2))
     assert _wave(_engine(wf, tmp_path / "b", _tasks(tmp_path / "b.yaml", *ids), capped, Execs(), router=router)).ok
     assert capped.peak == 2
@@ -359,6 +371,7 @@ def test_a_unit_whose_dependency_is_in_the_wave_starts_once_that_unit_landed(tmp
     assert order.index(("UnitRunEndedEvent", "T-1")) < order.index(("UnitRunStartedEvent", "T-2"))
 
 
+@pytest.mark.order_free
 def test_hard_paths_keep_units_with_overlapping_paths_apart(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "paths": ["src/a"]}, {"id": "T-2", "paths": ["src/a/b.py"]})
     harness = FakeHarness(delay=0.05)
@@ -429,6 +442,7 @@ def test_a_wave_that_fails_after_its_pool_fails_every_landed_task_naming_the_wav
         assert any(f"dopflow wave run {outcome.run_id} failed" in n for n in task.meta["notes"])
 
 
+@pytest.mark.order_free
 def test_no_land_keeps_the_wave_lane_and_applies_no_landed(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     execs = Execs()
@@ -443,6 +457,7 @@ def test_no_land_keeps_the_wave_lane_and_applies_no_landed(tmp_path: Path) -> No
 # ------------------------------------------------------------------ #3 a unit run reads the wave's outputs
 
 
+@pytest.mark.order_free
 def test_a_unit_run_reads_the_outputs_of_the_wave_steps_before_its_pool_journaled_at_its_start(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     execs = Execs()
@@ -453,6 +468,7 @@ def test_a_unit_run_reads_the_outputs_of_the_wave_steps_before_its_pool_journale
     assert "commit T-1 from-the-wave" in execs.cmds()
 
 
+@pytest.mark.order_free
 def test_validate_refuses_a_pool_flow_reading_an_output_of_a_wave_step_after_the_pool() -> None:
     data = _data()
     data["modules"]["finish"]["outputs"] = ["finish.note"]
@@ -466,6 +482,7 @@ def test_validate_refuses_a_pool_flow_reading_an_output_of_a_wave_step_after_the
         WorkflowSpec.model_validate(data)
 
 
+@pytest.mark.order_free
 def test_validate_takes_a_pool_flow_reading_an_output_it_delivers_that_a_later_wave_step_delivers_too() -> None:
     data = _data()
     data["modules"]["finish"]["outputs"] = ["shared.note"]
@@ -474,6 +491,7 @@ def test_validate_takes_a_pool_flow_reading_an_output_it_delivers_that_a_later_w
     WorkflowSpec.model_validate(data)
 
 
+@pytest.mark.order_free
 def test_validate_refuses_a_pool_flow_file_tasks_step_reading_an_output_of_a_wave_step_after_the_pool() -> None:
     data = _data()
     data["modules"]["finish"]["outputs"] = ["finish.note"]
@@ -486,6 +504,7 @@ def test_validate_refuses_a_pool_flow_file_tasks_step_reading_an_output_of_a_wav
         WorkflowSpec.model_validate(data)
 
 
+@pytest.mark.order_free
 def test_validate_refuses_a_pool_flow_reading_the_created_tasks_of_a_file_tasks_wave_step_after_the_pool() -> None:
     data = _data()
     data["modules"]["plan"] = {"type": "agent", "prompt": "Plan", "outputs": ["plan.drafts"]}
@@ -501,6 +520,7 @@ def test_validate_refuses_a_pool_flow_reading_the_created_tasks_of_a_file_tasks_
 # ------------------------------------------------------------------ #4 the validator and the run-start refusals
 
 
+@pytest.mark.order_free
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -536,6 +556,7 @@ def test_validate_refuses_what_a_wave_workflow_does_not_take(change: Any, messag
         WorkflowSpec.model_validate(data)
 
 
+@pytest.mark.order_free
 def test_task_names_stay_free_in_a_pool_flow_and_in_a_workflow_without_a_pool() -> None:
     WorkflowSpec.model_validate(_data())  # commit and impl read task.id inside the pool's flow
     flat = _data(flows={"build": [{"use": "finish"}, {"use": "impl"}], "land": [{"use": "merge"}]})
@@ -544,12 +565,14 @@ def test_task_names_stay_free_in_a_pool_flow_and_in_a_workflow_without_a_pool() 
     assert not WorkflowSpec.model_validate(flat).is_wave
 
 
+@pytest.mark.order_free
 def test_lane_concurrency_is_gone_and_the_scheduler_mode_counts_scheduler_concurrency_else_one() -> None:
     assert not hasattr(WorkflowSpec, "lane_concurrency")
     flat = WorkflowSpec.model_validate(_data(flows={"build": [{"use": "impl"}], "land": [{"use": "merge"}]}))
     assert flat.lane_count() == (1, "default, no scheduler.concurrency")
 
 
+@pytest.mark.order_free
 @pytest.mark.parametrize(
     ("items", "message"),
     [
@@ -603,6 +626,7 @@ def _fix_data() -> dict[str, Any]:
     return data
 
 
+@pytest.mark.order_free
 def test_a_pool_with_items_from_a_declared_output_starts_one_unit_run_per_unit_the_intake_keeps(tmp_path: Path) -> None:
     tasks = _tasks(
         tmp_path / "tasks.yaml",
@@ -652,6 +676,7 @@ def test_the_board_decides_whatever_the_output_names(tmp_path: Path) -> None:
     assert all(k.reason.startswith("status in_review") for k in fixes.kept_out)
 
 
+@pytest.mark.order_free
 def test_an_empty_list_starts_no_unit_run_and_the_pool_ends_ok(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     execs = PlanExecs(tasks, [])
@@ -666,6 +691,7 @@ def test_an_empty_list_starts_no_unit_run_and_the_pool_ends_ok(tmp_path: Path) -
     assert f"finish {outcome.run_id} fixed='[]' not='[]'" in execs.cmds()
 
 
+@pytest.mark.order_free
 @pytest.mark.parametrize(
     ("ids", "message"),
     [
@@ -682,6 +708,7 @@ def test_a_pool_whose_items_is_no_list_of_task_ids_fails_the_wave(tmp_path: Path
     assert not any(c.startswith("finish") for c in execs.cmds())
 
 
+@pytest.mark.order_free
 def test_a_provider_error_reading_a_pool_task_fails_the_wave_instead_of_keeping_it_out(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
     execs = PlanExecs(tasks, ["T-7"])
@@ -699,6 +726,7 @@ def test_a_provider_error_reading_a_pool_task_fails_the_wave_instead_of_keeping_
     assert not any(c.startswith("finish") for c in execs.cmds())
 
 
+@pytest.mark.order_free
 def test_a_pool_whose_items_output_was_never_delivered_fails_the_wave(tmp_path: Path) -> None:
     data = _fix_data()
     data["flows"]["build"][2]["when"] = "lanes.not_landed"  # plan is skipped: every unit landed
@@ -711,6 +739,7 @@ def test_a_pool_whose_items_output_was_never_delivered_fails_the_wave(tmp_path: 
     assert outcome.ok, outcome.error
 
 
+@pytest.mark.order_free
 def test_dop_run_refuses_a_new_wave_while_another_workflows_wave_is_interrupted_and_names_dop_close(
     tmp_path: Path,
 ) -> None:
@@ -726,6 +755,7 @@ def test_dop_run_refuses_a_new_wave_while_another_workflows_wave_is_interrupted_
     assert _wave(_engine(wf, tmp_path, tasks, FakeHarness(), execs)).ok
 
 
+@pytest.mark.order_free
 def test_dop_resume_on_a_wave_workflow_names_another_workflows_interrupted_wave_for_dop_close(tmp_path: Path) -> None:
     wave_file = tmp_path / "wave.yaml"
     wave_file.write_text(yaml.safe_dump(_data()), encoding="utf-8")
@@ -737,6 +767,7 @@ def test_dop_resume_on_a_wave_workflow_names_another_workflows_interrupted_wave_
     assert f"dop close {old.run_id}" in " ".join(res.output.split())
 
 
+@pytest.mark.order_free
 def test_a_wave_step_sees_no_task(tmp_path: Path) -> None:
     data = _data()
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"})
@@ -754,6 +785,7 @@ def test_a_wave_step_sees_no_task(tmp_path: Path) -> None:
 # ------------------------------------------------------------------ #5 the example
 
 
+@pytest.mark.order_free
 def test_the_build_example_is_a_wave_workflow_whose_wave_steps_name_the_wave() -> None:
     wf = load_workflow(EXAMPLES / "build.yaml")
     assert wf.is_wave and wf.scheduler.land
@@ -761,6 +793,7 @@ def test_the_build_example_is_a_wave_workflow_whose_wave_steps_name_the_wave() -
     assert [s.step_id for _, s in wf.wave_pools()] == ["build-lanes", "fix-lanes"]
 
 
+@pytest.mark.order_free
 def test_status_json_names_the_running_wave(tmp_path: Path) -> None:
     from dopflow.journal import find_open_runs
 
@@ -774,6 +807,7 @@ def test_status_json_names_the_running_wave(tmp_path: Path) -> None:
     assert [j.run_id for j, _ in find_open_runs(runs)] == ["w-1"]
 
 
+@pytest.mark.order_free
 def test_plan_names_the_wave_and_each_pools_concurrency(tmp_path: Path) -> None:
     wave_file = tmp_path / "wave.yaml"
     wave_file.write_text(yaml.safe_dump(_data()), encoding="utf-8")
@@ -801,6 +835,7 @@ def _prompted(tmp_path: Path, finish_prompt: str, impl_prompt: str) -> Path:
     return wf_file
 
 
+@pytest.mark.order_free
 @pytest.mark.parametrize(
     ("finish_prompt", "impl_prompt", "message"),
     [
@@ -834,12 +869,14 @@ def test_a_prompt_file_that_reads_what_its_side_of_the_wave_lacks_fails_validate
     assert execs.calls == []
 
 
+@pytest.mark.order_free
 def test_prompt_files_that_read_their_own_side_of_the_wave_validate(tmp_path: Path) -> None:
     wf_file = _prompted(tmp_path, "Review wave {{wave.id}}: {{prep.note}}", "Implement {{task.id}}: {{prep.note}}")
     res = CliRunner().invoke(app, ["validate", str(wf_file)])
     assert res.exit_code == 0, res.output
 
 
+@pytest.mark.order_free
 def test_a_wave_another_process_runs_is_reported_as_running_not_interrupted(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     live = EventJournal(runs / "20261211-0900-aaaa")
@@ -855,6 +892,7 @@ def test_a_wave_another_process_runs_is_reported_as_running_not_interrupted(tmp_
         _wave(engine)
 
 
+@pytest.mark.order_free
 def test_closing_an_interrupted_wave_closes_its_open_unit_runs_and_the_refusal_names_them(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     wave = EventJournal(runs / "20261211-0900-aaaa")
@@ -919,7 +957,7 @@ def test_wave_cli_concurrency_overrides_each_pools_concurrency_and_accounts_cap_
     _tasks(tasks_cap, {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"}, {"id": "T-4"})
     pol_two = tmp_path / "policy-two.yaml"
     pol_two.write_text(yaml.safe_dump(_policy(max_concurrent=2).model_dump(mode="json")), encoding="utf-8")
-    harness_cap = FakeHarness(delay=0.05)
+    harness_cap = FakeHarness(together=2)
     register_harness("claude", lambda: harness_cap)
     try:
         res = CliRunner().invoke(
@@ -1011,6 +1049,7 @@ def _run_file(wf_file: Path, tasks: FakeTaskProvider) -> tuple[WaveOutcome, Fake
     return _wave(engine), harness, execs
 
 
+@pytest.mark.order_free
 def test_a_land_prompt_reads_the_landing_task_and_nothing_when_the_wave_lands(tmp_path: Path) -> None:
     wf_file = _landing(tmp_path, "Settle [{{task.id}}|{{task.title}}|{{unit.id}}|{{task.criteria}}]")
     res = CliRunner().invoke(app, ["validate", str(wf_file)])
@@ -1022,6 +1061,7 @@ def test_a_land_prompt_reads_the_landing_task_and_nothing_when_the_wave_lands(tm
     assert settled == ["Settle [T-1|Dots|T-1|#1 [verifier: agent] a dot shows]", "Settle [|||]"]
 
 
+@pytest.mark.order_free
 def test_a_land_prompt_that_a_wave_step_also_runs_may_not_read_the_task(tmp_path: Path) -> None:
     wf_file = _landing(tmp_path, "Settle {{task.id}}")
     data = yaml.safe_load(wf_file.read_text(encoding="utf-8"))
@@ -1032,6 +1072,7 @@ def test_a_land_prompt_that_a_wave_step_also_runs_may_not_read_the_task(tmp_path
     assert "prompt file 'prompts/settle.md' reads task.id, but a wave step has no task" in " ".join(res.output.split())
 
 
+@pytest.mark.order_free
 @pytest.mark.parametrize("key", ["requires", "prompt"])
 def test_a_land_module_reads_the_task_in_its_prompt_file_only(tmp_path: Path, key: str) -> None:
     value = {"requires": "llm(task:{{task.tier}})", "prompt": "prompts/{{task.kind}}.md"}[key]
@@ -1061,6 +1102,7 @@ def test_a_wave_step_reads_the_landed_tasks_with_title_and_criteria(tmp_path: Pa
     assert "commit T-1 []" in execs.cmds()
 
 
+@pytest.mark.order_free
 def test_a_landed_task_the_provider_cannot_read_keeps_its_id(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "title": "Dots"})
     engine = _engine(WorkflowSpec.model_validate(_data()), tmp_path, tasks, FakeHarness(), Execs())
@@ -1070,12 +1112,15 @@ def test_a_landed_task_the_provider_cannot_read_keeps_its_id(tmp_path: Path) -> 
     ]
 
 
+@pytest.mark.order_free
 def test_a_landed_task_carries_its_description_and_only_the_ruling_paragraphs_of_its_notes(tmp_path: Path) -> None:
     notes = (
         "Plan: build it in two steps.\n\n"
         "Ruling (author, 2026-12-17): one walk per wave,\nheadless.\n\n"
         "Operator, 2026-12-18 (build round): leave the trial open.\n\n"
+        "Author ruling (2026-12-19): keep the dots.\n\n"
         "Rulings are listed elsewhere.\n\n"
+        "Author rulings are pending.\n\n"
         "Built 2026-12-18: the Operator said nothing new."
     )
     tasks = _tasks(
@@ -1090,11 +1135,13 @@ def test_a_landed_task_carries_its_description_and_only_the_ruling_paragraphs_of
     assert one["rulings"] == [
         "Ruling (author, 2026-12-17): one walk per wave,\nheadless.",
         "Operator, 2026-12-18 (build round): leave the trial open.",
+        "Author ruling (2026-12-19): keep the dots.",
     ]
     assert two["rulings"] == ["Ruling: a list", "Operator: of notes"]
     assert three["rulings"] == []
 
 
+@pytest.mark.order_free
 def test_a_wave_whose_templates_do_not_name_the_landed_tasks_reads_no_board_for_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1132,6 +1179,7 @@ def test_each_unit_run_commits_its_board_writes_and_the_wave_run_after_them(tmp_
     assert tasks.commits[-1] == (f"dopflow wave run {outcome.run_id}", len(tasks.status_updates))
 
 
+@pytest.mark.order_free
 def test_a_run_that_crashes_commits_its_board_writes_and_a_failing_commit_keeps_the_outcome(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1296,6 +1344,27 @@ def test_standalone_run_with_commit_wave_and_wave_with_commit_true(tmp_path: Pat
     assert _board_git(board_true, "rev-list", "--count", "HEAD") == "4"
 
 
+@pytest.mark.order_free
 def test_dopflow_yaml_sets_commit_wave() -> None:
     wf = load_workflow(Path(__file__).resolve().parents[1] / "dopflow.yaml")
     assert wf.tasks.options.get("commit") == "wave"
+
+
+def test_a_unit_run_that_raises_ends_failed_and_its_sibling_still_lands(tmp_path: Path) -> None:
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"})
+    engine = _engine(WorkflowSpec.model_validate(_data()), tmp_path, tasks, FakeHarness(delay=0), Execs())
+    run_unit = engine.run
+
+    async def run(**kwargs: Any) -> Any:
+        if kwargs["only_task"] == "T-1":
+            raise RuntimeError("disk on fire")
+        return await run_unit(**kwargs)
+
+    engine.run = run  # type: ignore[method-assign]
+    outcome = _wave(engine)
+
+    assert outcome.ok and outcome.landed, outcome.error
+    units = {u.unit_id: u for u in outcome.units}
+    assert units["T-2"].landed and units["T-2"].status == "ok"
+    assert not units["T-1"].landed and units["T-1"].status == "failed"
+    assert units["T-1"].error == "RuntimeError: disk on fire"

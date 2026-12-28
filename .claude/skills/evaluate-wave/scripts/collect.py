@@ -672,6 +672,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
         "entry": entry,
         "only_task": started_info.get("only_task"),
         "resumed": started_info.get("resumed"),
+        "is_wave": started_info.get("wave_units") is not None,
         "resumes": max(0, counts.get("run_started", 0) - 1),
         "missing_run_started": started is None,
         "start": start_ts,
@@ -692,10 +693,11 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
 
 
 def overlaps(runs: list[dict]) -> int:
-    """Highest number of runs active at the same moment."""
+    """Highest number of runs active at the same moment. A wave run is not counted: it only encloses
+    the unit runs it starts."""
     marks = []
     for r in runs:
-        if r["start"] and r["end"]:
+        if not r["is_wave"] and r["start"] and r["end"]:
             marks += [(ts(r["start"]), 1), (ts(r["end"]), -1)]
     best = cur = 0
     for _, d in sorted(marks):

@@ -15,6 +15,8 @@ from rich.control import Control
 from rich.table import Table
 from typer.testing import CliRunner
 
+import dopflow.engine
+import dopflow.scheduler
 from dopflow import cli
 from dopflow.engine import IntakeRefused, RunOutcome
 from dopflow.journal import (
@@ -228,7 +230,7 @@ def test_run_prints_bracketed_intake_refusal_and_unit_error_literally(
         err = io.StringIO()
         monkeypatch.setattr(cli, "console", _console(out))
         monkeypatch.setattr(cli, "err_console", _console(err))
-        monkeypatch.setattr(cli, "StepEngine", engine_cls)
+        monkeypatch.setattr(dopflow.engine, "StepEngine", engine_cls)
         res = CliRunner().invoke(
             cli.app,
             [
@@ -271,7 +273,7 @@ def test_scheduler_prints_bracketed_stop_reason_and_unit_error_literally(
     err = io.StringIO()
     monkeypatch.setattr(cli, "console", _console(out))
     monkeypatch.setattr(cli, "err_console", _console(err))
-    monkeypatch.setattr(cli, "Scheduler", FakeScheduler)
+    monkeypatch.setattr(dopflow.scheduler, "Scheduler", FakeScheduler)
     res = CliRunner().invoke(
         cli.app,
         [
@@ -369,6 +371,7 @@ def test_plan_planned_nodes_escapes_arms_paths_reasons_and_conditions(
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_run_with_bracketed_label_unit_id_and_unit_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -574,3 +577,16 @@ def test_plan_preserves_backslash_before_bracket_in_title(
     )
     assert res.exit_code == 0, f"stdout={out.getvalue()!r} stderr={err.getvalue()!r} exc={res.exception!r}"
     assert f"T-1 — {title}" in out.getvalue()
+
+
+def test_emoji_codes_print_verbatim() -> None:
+    line = "tests/test_a.py:100: AssertionError"
+    out = io.StringIO()
+    console = _console(out)
+    console.print(line)
+    console.print(line, markup=False, highlight=False)
+    table = Table(title=line, caption=line)
+    table.add_column(line)
+    table.add_row(line)
+    console.print(table)
+    assert out.getvalue().count(line) == 6

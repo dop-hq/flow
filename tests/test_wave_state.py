@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from rich.console import Console
 from test_wave import Execs, _data, _engine, _policy, _tasks
+from waits import BOUND_S
 
 from dopflow.engine import StepEngine
 from dopflow.protocols import EventCallback, RateWindow, SessionRequest, SessionResult
@@ -17,7 +18,7 @@ from dopflow.schema import WorkflowSpec
 from dopflow.status_view import render_status
 from dopflow.testing import FakeRunnerAdapter
 
-pytestmark = pytest.mark.usefixtures("pool_order")
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
 
 
 def _state(tmp_path: Path) -> dict[str, Any]:
@@ -92,7 +93,7 @@ def test_a_running_wave_refreshes_quota_windows_off_the_event_loop(tmp_path: Pat
         loop_thread = threading.get_ident()
         quota.window = RateWindow(seven_day_util=0.5)  # no node starts or ends from here on
         quota.threads.clear()
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(BOUND_S):
             while _account(_state(tmp_path))["seven_day_util"] != 0.5:
                 await asyncio.sleep(0.01)
         assert quota.threads and loop_thread not in quota.threads
@@ -110,7 +111,7 @@ def test_a_reported_window_shows_in_the_state_file_while_the_node_runs(tmp_path:
 
     async def watch() -> None:
         router.report_rate("acct", RateWindow(seven_day_util=0.05))
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(BOUND_S):
             while _account(_state(tmp_path))["seven_day_util"] != 0.05:
                 await asyncio.sleep(0.01)
         seen.append(_state(tmp_path))

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -40,6 +41,7 @@ from dopflow.journal import (
 from dopflow.live_usage import load_journaled_policy, read_live_session_stats, split_session_cost
 from dopflow.ownership import run_owned
 from dopflow.plugins import available_task_providers
+from dopflow.prompt_files import prompt_files
 from dopflow.protocols import LogStep, RouteRequest
 from dopflow.report import build_report
 from dopflow.rules import IntakeConfig, UnitConfig
@@ -55,10 +57,20 @@ from dopflow.schema import (
     TaskConfig,
     TaskTransitions,
     WorkflowSpec,
+    journaled_workflow_spec,
     load_policy,
+    workflow_of,
 )
-from dopflow.tail import session_log_path
+from dopflow.tail import may_be_file, session_log_path
 from dopflow.wave_view import build_wave_view, running_or_latest_wave, unit_run_journals
+from dopflow.workflow_files import (
+    WorkflowDocument,
+    WorkflowFileError,
+    WorkflowLayer,
+    current_source,
+    read_document,
+    stated_in,
+)
 
 AttemptStatus = Literal["running", "waiting", "completed", "failed"]
 
@@ -85,7 +97,8 @@ class AttemptRead(BaseModel):
     runner reported one; `cost_usd_estimated` dopflow's estimate apart from it. `waiting` says what
     a waiting attempt waits for, `resets_at` the account's reset (epoch seconds) when one is known.
     `edge` is the edge taken after the attempt ended, if any. `has_prompt` and `has_log` say whether
-    `read_attempt_prompt` and `read_attempt_log` find a file. `experiment` and `arm` name the
+    `read_attempt_prompt` and `read_attempt_log` find a file; also true for one below a folder that
+    cannot be entered, which those two raise `OSError` for. `experiment` and `arm` name the
     policy experiment and the arm that routed the attempt, None when no experiment applied.
     """
 
@@ -416,8 +429,14 @@ def _attempts(
     events: list[JournalEvent],
     *,
     policy: PolicySpec | None = None,
+    starts: list[list[NodeStartedEvent]] | None = None,
+    parks: dict[int, str] | None = None,
 ) -> tuple[list[AttemptRead], int, float | None, float | None]:
+    """The attempts `events` tell of; `starts`, when given, gets each attempt's `node_started`
+    events at the attempt's index, and `parks` the park reason of each attempt the run parked on,
+    by its index."""
     attempts: list[AttemptRead] = []
+    starts_of: dict[int, list[NodeStartedEvent]] = {}  # id(attempt) -> its starts
     latest: dict[str, AttemptRead] = {}  # node key -> its latest attempt
     meta: dict[int, tuple[str | None, str | None, str | None]] = {}  # id(attempt) -> (harness, log_path, model)
     for ev in events:
@@ -427,14 +446,15 @@ def _attempts(
             current = latest.get(key)
             if current is not None and current.attempt == ev.attempt and current.ended_at is None:
                 current.status = "running"  # a start that continues an interrupted attempt
-                current.waiting = current.resets_at = None
+                starts_of[id(current)].append(ev)
+                current.waiting = current.resets_at = current.cmd = current.exit_code = None
                 if ev.harness:
                     current.runner = runner_label(ev.harness, ev.model)
                 if ev.account:
                     current.account = ev.account
                 if ev.log_path:
                     cont_log = session_log_path(run_dir, ev.log_path)
-                    current.has_log = cont_log is not None and cont_log.is_file()
+                    current.has_log = cont_log is not None and may_be_file(cont_log)
                 meta[id(current)] = (ev.harness, ev.log_path, ev.model)
                 continue
             prompt = (run_dir / ev.prompt_path) if ev.prompt_path else None
@@ -458,12 +478,15 @@ def _attempts(
                 experiment=ev.experiment,
                 arm=ev.arm,
                 head=ev.head,
-                has_prompt=prompt is not None and prompt.is_file(),
-                has_log=log is not None and log.is_file(),
+                has_prompt=prompt is not None and may_be_file(prompt),
+                has_log=log is not None and may_be_file(log),
             )
             latest[key] = current
             meta[id(current)] = (ev.harness, ev.log_path, ev.model)
             attempts.append(current)
+            starts_of[id(current)] = [ev]
+            if starts is not None:
+                starts.append(starts_of[id(current)])
         elif isinstance(ev, NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent):
             rec = latest.get(node_key(ev.node_id, ev.task_id))
             if rec is None:
@@ -472,18 +495,21 @@ def _attempts(
             rec.cost_usd = _add(rec.cost_usd, ev.cost_usd)
             rec.cost_usd_estimated = _add(rec.cost_usd_estimated, ev.cost_usd_estimated)
             rec.duration_ms += ev.duration_ms
+            # a wait that parks the run on an ended attempt carries neither: the attempt keeps its own
+            rec.cmd = rec.cmd if ev.cmd is None else ev.cmd
+            rec.exit_code = rec.exit_code if ev.exit_code is None else ev.exit_code
             if isinstance(ev, NodeWaitingEvent):
                 rec.status = "waiting"
                 rec.waiting = ev.reason
                 rec.resets_at = ev.resets_at
+                if ev.parks_step and parks is not None:
+                    parks[next(i for i, a in enumerate(attempts) if a is rec)] = ev.reason
                 continue
             rec.status = "completed" if isinstance(ev, NodeCompletedEvent) else "failed"
             rec.ended_at = ev.ts
             rec.waiting = rec.resets_at = None
             rec.outputs = dict(ev.outputs)
             rec.absent = list(ev.absent or [])
-            rec.cmd = ev.cmd
-            rec.exit_code = ev.exit_code
             if isinstance(ev, NodeCompletedEvent):
                 rec.head_after = ev.head
             else:
@@ -537,7 +563,12 @@ def _experiments(events: list[JournalEvent]) -> dict[str, dict[str, str]]:
     return arms
 
 
-def _run(journal: EventJournal) -> RunRead:
+def _run(
+    journal: EventJournal,
+    *,
+    starts: list[list[NodeStartedEvent]] | None = None,
+    parks: dict[int, str] | None = None,
+) -> RunRead:
     events = journal.read_events()
     state = journal.reconstruct()
     policy = load_journaled_policy(journal.run_dir, events)
@@ -545,7 +576,9 @@ def _run(journal: EventJournal) -> RunRead:
     if not tasks:
         started = (board_task(ev.task_id, journal.run_id) for ev in events if isinstance(ev, NodeStartedEvent))
         tasks = list(dict.fromkeys(t for t in started if t))
-    attempts, live_tokens, live_cost, live_est = _attempts(journal.run_id, journal.run_dir, events, policy=policy)
+    attempts, live_tokens, live_cost, live_est = _attempts(
+        journal.run_id, journal.run_dir, events, policy=policy, starts=starts, parks=parks
+    )
     cost_usd = _add(state.total_cost_usd if state.has_known_cost else None, live_cost)
     cost_usd_estimated = _add(state.total_cost_usd_estimated if state.has_estimated_cost else None, live_est)
     tokens = state.total_tokens + live_tokens
@@ -607,6 +640,20 @@ def read_run(runs_dir: Path, run_id: str) -> RunRead:
         LookupError: `run_id` names no run under `runs_dir`.
     """
     return _run(EventJournal(_run_dir(runs_dir, run_id)))
+
+
+def read_run_starts(
+    runs_dir: Path, run_id: str
+) -> tuple[RunRead, list[list[NodeStartedEvent]], dict[int, str]]:
+    """`read_run`, with the `node_started` events of each attempt at the attempt's index, and the
+    park reason of each attempt the run parked on (`on_fail.park`), by its index.
+
+    Raises:
+        LookupError: `run_id` names no run under `runs_dir`.
+    """
+    starts: list[list[NodeStartedEvent]] = []
+    parks: dict[int, str] = {}
+    return _run(EventJournal(_run_dir(runs_dir, run_id)), starts=starts, parks=parks), starts, parks
 
 
 def read_experiments(policy_path: Path | None) -> dict[str, ExperimentRead]:
@@ -723,8 +770,16 @@ def read_attempt_prompt(
     starts = [ev for ev in _started(run_dir, node_id, attempt, task_id) if ev.prompt_path]
     if not starts:
         return None
-    path = (run_dir / str(starts[-1].prompt_path)).resolve()
-    if not path.is_relative_to(run_dir.resolve()) or not path.is_file():
+    return read_prompt_file(run_dir, starts[-1].prompt_path)
+
+
+def read_prompt_file(run_dir: Path, prompt_path: str | None) -> str | None:
+    """The prompt file `prompt_path` of the run in `run_dir`; None when it is gone, lies outside
+    the run directory or none is named."""
+    if not prompt_path:
+        return None
+    path = (run_dir / prompt_path).resolve()
+    if not path.is_relative_to(run_dir.resolve()) or not may_be_file(path):
         return None
     return path.read_text(encoding="utf-8", errors="replace")
 
@@ -740,11 +795,17 @@ def read_attempt_log(
         LookupError: no such run or attempt.
     """
     run_dir = _run_dir(runs_dir, run_id)
-    starts = [ev for ev in _started(run_dir, node_id, attempt, task_id) if ev.log_path]
+    return read_log_of_starts(run_dir, _started(run_dir, node_id, attempt, task_id))
+
+
+def read_log_of_starts(run_dir: Path, attempt_starts: list[NodeStartedEvent]) -> AttemptLog | None:
+    """`read_attempt_log` for the attempt of the run in `run_dir` whose `node_started` events are
+    `attempt_starts`, without reading the journal."""
+    starts = [ev for ev in attempt_starts if ev.log_path]
     if not starts:
         return None
     path = session_log_path(run_dir, str(starts[-1].log_path))
-    if not path.is_file():
+    if not may_be_file(path):
         return None
     lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln.strip()]
     harness = starts[-1].harness
@@ -933,8 +994,9 @@ class BoardRead(BaseModel):
 class WorkflowFileRead(BaseModel):
     """A workflow read for review.
 
-    `path` is the file read, `sha256` its digest, `workflow_dir` the directory its prompt files are
-    read from. For a journaled copy, `run_id` is the run that journaled it, `source_path` the file
+    `path` is the file read, `sha256` the digest of the workflow read from it, `workflow_dir` the
+    directory its prompt files are read from, before those of the files it `extends`. A workflow
+    with `extends` or variables is read merged and expanded. For a journaled copy, `run_id` is the run that journaled it, `source_path` the file
     it was copied from, and `source_changed` whether that file now differs from the copy (None when
     it is gone). `valid` is False when the workflow does not load as `dop run` loads it; its
     structure then comes from a lenient read and `modules` and `outputs` hold what still parses.
@@ -1005,9 +1067,12 @@ def _lenient_board(data: dict[str, Any]) -> BoardRead | None:
 _PLACE = re.compile(r"flow '([^']+)'(?: step '([^']+)')?|module '([^']+)'")
 
 
-def _load_issues(exc: ValidationError, data: dict[str, Any]) -> list[IssueRead]:
+def _load_issues(
+    exc: ValidationError, data: dict[str, Any], layers: Sequence[WorkflowLayer] = ()
+) -> list[IssueRead]:
     """The errors of a workflow that does not load, each placed at the flow and step or the module
-    its location or its message names."""
+    its location or its message names; for a workflow with `extends`, its `layers` say which files
+    state the key."""
     issues: list[IssueRead] = []
     flows = data.get("flows") if isinstance(data.get("flows"), dict) else {}
     for err in exc.errors():
@@ -1027,20 +1092,22 @@ def _load_issues(exc: ValidationError, data: dict[str, Any]) -> list[IssueRead]:
                 step = str(entry.get("id") or entry.get("use") or entry.get("run") or index)
         elif not loc and (found := _PLACE.search(message)):
             flow, step, module = found.group(1), found.group(2), found.group(3)
-        issues.append(IssueRead(severity="error", message=f"{where}: {message}" if where else message, flow=flow, step=step, module=module))
+        note = stated_in(layers, err["loc"], message) if layers else ""
+        message = (f"{where}: {message}" if where else message) + note
+        issues.append(IssueRead(severity="error", message=message, flow=flow, step=step, module=module))
     return issues
 
 
 def _modules_read(
-    wf_modules: dict[str, ModuleSpec], flows: dict[str, list[StepRead]], workflow_dir: Path
+    wf_modules: dict[str, ModuleSpec], flows: dict[str, list[StepRead]], prompt_dirs: Sequence[Path]
 ) -> dict[str, ModuleRead]:
     from dopflow.validation import prompt_text, resume_prompt_text
 
     template = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
     modules: dict[str, ModuleRead] = {}
     for name, mod in wf_modules.items():
-        text = prompt_text(mod, workflow_dir)
-        resume = resume_prompt_text(mod, workflow_dir)
+        text = prompt_text(mod, prompt_dirs)
+        resume = resume_prompt_text(mod, prompt_dirs)
         names = set(template.findall(text or "")) | set(template.findall(resume or "")) | set(template.findall(mod.cmd or ""))
         used_by = [f"{flow}/{step.step_id}" for flow, steps in flows.items() for step in steps if step.module == name]
         called_by = [
@@ -1057,10 +1124,10 @@ def _modules_read(
             requires=mod.requires,
             cmd=mod.cmd,
             prompt=mod.prompt,
-            prompt_file=bool(mod.prompt) and (workflow_dir / (mod.prompt or "")).is_file(),
+            prompt_file=bool(mod.prompt) and any(prompt_files(mod.prompt or "", prompt_dirs, template=mod.prompt or "")),
             prompt_text=text,
             resume_prompt=mod.resume_prompt,
-            resume_prompt_file=bool(mod.resume_prompt) and (workflow_dir / (mod.resume_prompt or "")).is_file(),
+            resume_prompt_file=bool(mod.resume_prompt) and any(prompt_files(mod.resume_prompt or "", prompt_dirs, template=mod.resume_prompt or "")),
             resume_prompt_text=resume,
             prompt_source=mod.prompt_source,
             session=mod.session,
@@ -1172,34 +1239,56 @@ def _routes_read(wf: WorkflowSpec, policy: PolicySpec) -> dict[str, ModuleRouteR
 
 
 def _read_workflow_file(
-    path: Path, workflow_dir: Path, policy_path: Path | None, *, run_id: str | None = None, source: Path | None = None
+    path: Path,
+    workflow_dir: Path,
+    policy_path: Path | None,
+    *,
+    run_id: str | None = None,
+    source: Path | None = None,
+    extends: Sequence[str] | None = None,
 ) -> WorkflowFileRead:
+    """`read_workflow` of `path`; with `run_id`, `path` is the copy that run journaled of `source`,
+    and `extends` the base files it names."""
     # dopflow.validation and dopflow.routing import the engine, which imports this module
     from dopflow.validation import all_prompt_texts, arm_flows, validate_policy, validate_workflow
 
-    raw = path.read_bytes()
     try:
-        data = yaml.safe_load(raw.decode("utf-8"))
+        if run_id is None:
+            document = read_document(path)
+        else:  # merged and expanded when the run started
+            raw = path.read_bytes()
+            data = yaml.safe_load(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError(f"{path}: expected a YAML mapping")
+            document = WorkflowDocument(data=data, source=raw)
     except (yaml.YAMLError, UnicodeDecodeError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise TypeError(f"{path}: expected a YAML mapping")
+    data = document.data
+    bases = document.bases if run_id is None else tuple(Path(base) for base in extends or ())
+    prompt_dirs = tuple(dict.fromkeys((workflow_dir, *(base.parent for base in bases))))
     lenient = workflow_read(data)
     read = WorkflowFileRead(
         path=str(path),
-        sha256=hashlib.sha256(raw).hexdigest(),
+        sha256=hashlib.sha256(document.source).hexdigest(),
         workflow_dir=str(workflow_dir),
         run_id=run_id,
         source_path=str(source) if source is not None else None,
         workflow=lenient,
     )
     if source is not None:
-        read.source_changed = hashlib.sha256(source.read_bytes()).hexdigest() != read.sha256 if source.is_file() else None
+        now = current_source(source) if source.is_file() else None
+        read.source_changed = hashlib.sha256(now).hexdigest() != read.sha256 if now is not None else None
     try:
-        wf = WorkflowSpec.model_validate(data, context={UNCHECKED_PLUGINS: True})
-    except ValidationError as exc:
+        wf = (
+            workflow_of(document, context={UNCHECKED_PLUGINS: True})
+            if run_id is None
+            else journaled_workflow_spec(document.source, extends or (), context={UNCHECKED_PLUGINS: True})
+        )
+    except (ValidationError, WorkflowFileError) as exc:
+        cause = exc if isinstance(exc, ValidationError) else exc.__cause__
+        assert isinstance(cause, ValidationError)
         read.valid = False
-        read.issues = _load_issues(exc, data)
+        read.issues = _load_issues(cause, data, document.layers)
         read.board = _lenient_board(data)
         modules: dict[str, ModuleSpec] = {}
         for name, entry in (data.get("modules") or {}).items():
@@ -1207,7 +1296,7 @@ def _read_workflow_file(
                 modules[str(name)] = ModuleSpec.model_validate(entry)
             except ValueError:
                 continue
-        read.modules = _modules_read(modules, lenient.flows, workflow_dir)
+        read.modules = _modules_read(modules, lenient.flows, prompt_dirs)
         read.flow_order = list(lenient.flows)
         return read
 
@@ -1231,7 +1320,7 @@ def _read_workflow_file(
             policy_error = str(exc)
     report = validate_workflow(wf, workflow_dir, arm_flows=arm_flows(policy) if policy else ())
     read.issues += [IssueRead(**vars(issue)) for issue in report.issues]
-    read.modules = _modules_read(wf.modules, lenient.flows, workflow_dir)
+    read.modules = _modules_read(wf.modules, lenient.flows, prompt_dirs)
     read.outputs = _outputs_read(wf, all_prompt_texts(wf, workflow_dir))
     reached = wf.reached_flows()
     read.flow_order = wf.flow_order()
@@ -1257,7 +1346,8 @@ def read_workflow(path: Path, policy_path: Path | None = None) -> WorkflowFileRe
 
     Raises:
         OSError: the file cannot be read.
-        ValueError: the file is no YAML.
+        ValueError: the file is no YAML, a file it `extends` is missing or forms a cycle, or a
+            variable it names is unset.
         TypeError: the file holds no YAML mapping.
     """
     return _read_workflow_file(path, path.resolve().parent, policy_path)
@@ -1265,7 +1355,7 @@ def read_workflow(path: Path, policy_path: Path | None = None) -> WorkflowFileRe
 
 def read_journaled_workflow(runs_dir: Path, run_id: str, policy_path: Path | None = None) -> WorkflowFileRead | None:
     """The workflow run `run_id` journaled at its latest start, read as `read_workflow` reads a file.
-    The journal keeps a copy of the workflow file only: the prompt templates come from the files
+    The journal keeps a copy of the workflow only, merged for a workflow with `extends`: the prompt templates come from the files
     next to the file the copy was taken from, as they are now. None when the run journaled no
     workflow or its copy is gone.
 
@@ -1283,4 +1373,6 @@ def read_journaled_workflow(runs_dir: Path, run_id: str, policy_path: Path | Non
     if not copy.is_relative_to(run_dir.resolve()) or not copy.is_file():
         return None
     original = Path(source.path)
-    return _read_workflow_file(copy, original.parent, policy_path, run_id=run_id, source=original)
+    return _read_workflow_file(
+        copy, original.parent, policy_path, run_id=run_id, source=original, extends=source.extends
+    )

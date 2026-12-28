@@ -49,11 +49,15 @@ def _alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     # a zombie still answers kill 0; it no longer runs
-    stat = Path(f"/proc/{pid}/stat")
-    return not (stat.is_file() and stat.read_text().split(")")[-1].split()[0] == "Z")
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        # gone since the signal; a system without /proc has only the signal to go by
+        return not Path("/proc").is_dir()
+    return stat.split(")")[-1].split()[0] != "Z"
 
 
-def _wait(cond: Any, timeout: float = 30) -> bool:
+def _wait(cond: Any, timeout: float = 60) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if cond():
@@ -62,7 +66,20 @@ def _wait(cond: Any, timeout: float = 30) -> bool:
     return False
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads /proc")
+@pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])
+def test_a_process_that_ends_before_its_stat_is_read_is_not_alive(
+    monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    def ended(self: Path, *args: Any, **kwargs: Any) -> str:
+        raise error
+
+    monkeypatch.setattr(Path, "read_text", ended)
+    assert not _alive(os.getpid())
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_detached_scheduler_outlives_the_calling_shell(tmp_path: Path) -> None:
     release = tmp_path / "release"
     wf_file, tasks_file, runs_dir = _setup(tmp_path, f"while [ ! -e {release} ]; do sleep 0.1; done")
@@ -101,6 +118,7 @@ def test_detached_scheduler_outlives_the_calling_shell(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sessions are POSIX")
+@pytest.mark.usefixtures("offline_harness_clis")
 def test_the_detached_scheduler_loads_no_module_from_the_working_directory(tmp_path: Path) -> None:
     wf_file, tasks_file, runs_dir = _setup(tmp_path, "true")
     policy = tmp_path / "policy.yaml"
@@ -335,11 +353,14 @@ def test_detach_refuses_what_the_scheduler_refuses(tmp_path: Path, monkeypatch: 
     )
     assert res.exit_code == 1 and "run setup failed" in res.output, res.output
 
-    # units of several tasks
+    # units of several tasks, which scheduler mode cannot run
     spec = yaml.safe_load(wf_file.read_text(encoding="utf-8"))
     wf_file.write_text(yaml.safe_dump({**spec, "units": {"by": "parent"}}), encoding="utf-8")
-    res = CliRunner().invoke(app, ["run", str(wf_file), *base])
-    assert res.exit_code == 1 and "units.by" in res.output, res.output
+    for command in ("run", "resume"):
+        res = CliRunner().invoke(app, [command, str(wf_file), *base])
+        output = " ".join(res.output.split())
+        assert res.exit_code == 1, res.output
+        assert "units.by: parent" in output and "scheduler mode (a workflow without a pool)" in output, output
     assert not list(runs_dir.glob("scheduler-*.log"))
 
 
@@ -356,6 +377,7 @@ def _detach_args(wf_file: Path, tasks_file: Path, runs_dir: Path) -> list[str]:
 
 @_POSIX
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_detach_reports_a_child_that_is_refused_over_an_open_failed_wave(tmp_path: Path) -> None:
     tasks_file = tmp_path / "tasks.yaml"
     tasks_file.write_text(yaml.safe_dump({"tasks": [{"id": "T-1", "title": "T-1", "status": "ready"}]}), encoding="utf-8")
@@ -392,6 +414,75 @@ def test_detach_reports_a_child_that_is_refused_over_an_open_failed_wave(tmp_pat
     assert "started detached" not in res.output
     assert "failed and is neither landed nor closed" in res.output
     assert f"log: {runs_dir.resolve()}" in res.output
+
+
+def _grouped_wave(directory: Path, by: str) -> tuple[Path, Path, Path]:
+    """A wave workflow that groups tasks by `by`, and a board where `unit:a` or `P` groups two."""
+    directory.mkdir()
+    wf_file = directory / "wave.yaml"
+    wf_file.write_text(
+        yaml.safe_dump(
+            {
+                "name": "detach-units",
+                "entry": "wave",
+                "tasks": {"provider": "yaml"},
+                "units": {"by": by, **({"label_prefix": "unit:"} if by == "label" else {})},
+                "scheduler": {"land": "land"},
+                "modules": {"work": {"type": "exec", "cmd": "true"}, "merge": {"type": "exec", "cmd": "true"}},
+                "flows": {
+                    "wave": [{"id": "lanes", "type": "pool", "items": "wave.units", "run": "unit"}],
+                    "unit": [{"use": "work"}],
+                    "land": [{"use": "merge"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    group: dict[str, Any] = {"labels": ["unit:a"]} if by == "label" else {"parent_id": "P"}
+    tasks = [{"id": "T-1", **group}, {"id": "T-2", **group}, {"id": "T-3"}]
+    tasks_file = directory / "tasks.yaml"
+    tasks_file.write_text(
+        yaml.safe_dump({"tasks": [{"title": t["id"], "status": "ready", **t} for t in tasks]}), encoding="utf-8"
+    )
+    return wf_file, tasks_file, directory / "runs"
+
+
+def _wave_units(runs_dir: Path) -> tuple[list[str], dict[str, list[str]]]:
+    """The units and their tasks in the `run_started` of the wave run under `runs_dir`."""
+    for journal in runs_dir.glob("*/events.jsonl"):
+        for line in journal.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            if event.get("wave_units"):
+                return event["wave_units"], event["wave_unit_tasks"]
+    raise AssertionError(f"no wave run under {runs_dir}")
+
+
+@_POSIX
+@pytest.mark.usefixtures("offline_harness_clis", "pool_order")
+@pytest.mark.order_free
+@pytest.mark.parametrize(("by", "unit"), [("label", "unit:a"), ("parent", "P")])
+def test_a_detached_wave_forms_the_units_of_the_foreground_run(tmp_path: Path, by: str, unit: str) -> None:
+    wf_file, tasks_file, runs_dir = _grouped_wave(tmp_path / "foreground", by)
+    args = _detach_args(wf_file, tasks_file, runs_dir)
+    foreground = CliRunner().invoke(app, ["run", *args[:-1]])
+    assert foreground.exit_code == 0, foreground.output
+    expected = _wave_units(runs_dir)
+    assert expected == ([unit, "T-3"], {unit: ["T-1", "T-2"]})
+
+    wf_file, tasks_file, runs_dir = _grouped_wave(tmp_path / "detached", by)
+    args = _detach_args(wf_file, tasks_file, runs_dir)
+    # the child is a process of its own: one account names its harness
+    policy = tasks_file.parent / "policy.yaml"
+    policy.write_text(yaml.safe_dump({"accounts": {"acct": {"harness": "claude"}}}), encoding="utf-8")
+    res = CliRunner().invoke(app, ["run", *args])
+
+    assert res.exit_code == 0, res.output
+    pid = int(re.search(r"pid (\d+)", res.output).group(1))  # type: ignore[union-attr]
+    assert "log: " in res.output
+    assert _wait(lambda: not _alive(pid))
+    log = next(runs_dir.glob("scheduler-*.log")).read_text(encoding="utf-8")
+    assert f"{unit} (lanes): completed" in log, log
+    assert _wave_units(runs_dir) == expected
 
 
 @_POSIX

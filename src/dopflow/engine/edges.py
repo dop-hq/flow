@@ -10,7 +10,9 @@ from dopflow.engine.host import EngineHost
 from dopflow.engine.run_state import LiveRun
 from dopflow.journal import (
     EdgeTakenEvent,
+    JournalEvent,
     LoopEndedEvent,
+    NodeStartedEvent,
     NodeWaitingEvent,
     node_key,
 )
@@ -64,6 +66,30 @@ def _attempt_findings(
     return value
 
 
+def _sent_back(events: list[JournalEvent], nid: str, task_id: str | None, attempt: int) -> bool:
+    """Whether the journal holds an `on_findings` edge of node `nid` taken on attempt `attempt`: after
+    that attempt started and before the node started another."""
+    started: int | None = None
+    for ev in events:
+        if isinstance(ev, NodeStartedEvent) and (ev.node_id, ev.task_id) == (nid, task_id):
+            started = ev.attempt
+        elif (
+            isinstance(ev, EdgeTakenEvent)
+            and (ev.node_id, ev.task_id, ev.edge) == (nid, task_id, "on_findings")
+            and started == attempt
+        ):
+            return True
+    return False
+
+
+def _loop_end_journaled(events: list[JournalEvent], nid: str, task_id: str | None, attempt: int) -> bool:
+    """Whether the journal holds the `loop_ended` of attempt `attempt` of node `nid`."""
+    return any(
+        isinstance(ev, LoopEndedEvent) and (ev.node_id, ev.task_id, ev.attempt) == (nid, task_id, attempt)
+        for ev in events
+    )
+
+
 class EdgeMixin(EngineHost):
     """How a `StepEngine` takes `on_fail` and `on_findings` edges and ends a findings loop.
 
@@ -84,11 +110,12 @@ class EdgeMixin(EngineHost):
     ) -> bool:
         """Decide an `on_findings` edge after a review attempt that has findings.
 
-        In order: no blocking finding lets the flow go on; stagnation (with `stop_on_stagnation`)
-        or an edge already taken `max` times ends the loop with the `exhausted` outcome (upgraded
+        In order: no blocking finding lets the flow go on; stagnation (with `stop_on_stagnation`,
+        judged against an attempt before whose findings this edge sent back) or an edge already taken `max` times ends the loop with the `exhausted` outcome (upgraded
         to `fail` when `fail_severity` is set and an actionable finding at or above it remains
         open); otherwise the edge is taken (True). A loop that ends journals its reason and open
-        findings; with outcome `fail` it then fails the flow as exhausted.
+        findings, once per attempt: a resume that comes to the attempt again journals nothing when
+        the journal holds its loop end. With outcome `fail` it then fails the flow as exhausted.
         """
         task, journal = run.task, run.journal
         blocking = _blocking(findings, edge.min_severity)
@@ -101,7 +128,7 @@ class EdgeMixin(EngineHost):
             before = attempt - 1 - len(run.replay.rerun_attempts(nkey, attempt))
             previous = (
                 _attempt_findings(journal.history(task.id), nid, before, findings_key)
-                if edge.stop_on_stagnation and before > 0
+                if edge.stop_on_stagnation and before > 0 and _sent_back(journal.journaled(), nid, task.id, before)
                 else None
             )
             if previous is not None and len(blocking) >= len(_blocking(previous, edge.min_severity)):
@@ -127,19 +154,20 @@ class EdgeMixin(EngineHost):
         ):
             outcome = "fail"
             detail = f"{detail}; actionable findings at or above fail_severity={edge.fail_severity} remain open"
-        journal.append(
-            LoopEndedEvent(
-                node_id=nid,
-                task_id=task.id,
-                flow=flow_name,
-                step_id=step.step_id,
-                attempt=attempt,
-                reason=reason,
-                outcome=outcome,
-                open_findings=findings,
-                residual=self._residual_setting(step),
+        if not _loop_end_journaled(journal.journaled(), nid, task.id, attempt):
+            journal.append(
+                LoopEndedEvent(
+                    node_id=nid,
+                    task_id=task.id,
+                    flow=flow_name,
+                    step_id=step.step_id,
+                    attempt=attempt,
+                    reason=reason,
+                    outcome=outcome,
+                    open_findings=findings,
+                    residual=self._residual_setting(step),
+                )
             )
-        )
         if outcome == "fail":
             raise _FlowFailure(detail, exhausted=True, findings=findings)
         return False
@@ -200,8 +228,11 @@ class EdgeMixin(EngineHost):
             )
 
         if edge.goto:
-            if edge.session == "resume":
-                run.force_resume_nodes.add(node_key(f"{flow_name}/{edge.goto}", task.id))
+            target = node_key(f"{flow_name}/{edge.goto}", task.id)
+            if edge.session is None:
+                run.edge_sessions.pop(target, None)
+            else:
+                run.edge_sessions[target] = edge.session
             return index_by_id[edge.goto]
 
         assert edge.call is not None

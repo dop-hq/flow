@@ -14,6 +14,6 @@
 ## Checklist
 
 - [ ] Tests cover the new or changed behaviour
-- [ ] `uv run pytest -q && uv run ruff check src tests && uv run mypy` passes
+- [ ] `uv run pytest -q && uv run ruff check conftest.py src tests packages examples && uv run mypy` passes
 - [ ] Commit messages follow [CONTRIBUTING.md](CONTRIBUTING.md#commit-form) (subject, unwrapped body lines, trailers)
 - [ ] If this breaks the format or provisional plugin API in `0.x`, a `CHANGELOG.md` entry is included

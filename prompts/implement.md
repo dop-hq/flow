@@ -22,7 +22,7 @@ The notes above are the task's notes: rulings on open points, open questions and
 1. Read `CLAUDE.md` and the premises in `docs/adr/0001-architecture.md`; your change must hold up against them.
 2. Before you change behaviour a documentation page describes, read `docs/contributing/documentation.md`: it decides which pages, docstrings and `CHANGELOG.md` entries your change updates. Update them with the change.
 3. Work test-first: a test that fails for the missing behaviour, then the change that makes it pass.
-4. Finish when every acceptance criterion is met and `uv run pytest -q && uv run ruff check src tests packages && uv run mypy` passes. dopflow runs exactly this gate after you.
+4. Finish when every acceptance criterion is met and `uv run pytest -q && uv run ruff check conftest.py src tests packages examples && uv run mypy` passes. dopflow runs exactly this gate after you.
 5. Leave your work uncommitted; dopflow reviews and commits it. Do not edit the board; dopflow manages it.
 6. End with a short summary: what changed, and which test covers each acceptance criterion.
 

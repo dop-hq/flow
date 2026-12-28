@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.6",
+  "contract_version": "4.10",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -384,6 +384,21 @@
       },
       "kind": "model"
     },
+    "DoneTasks": {
+      "fields": {
+        "tasks": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[dopflow.protocols.Task]"
+        },
+        "unread": {
+          "default": "0",
+          "required": false,
+          "type": "int"
+        }
+      },
+      "kind": "model"
+    },
     "DraftStatus": {
       "kind": "alias",
       "type": "typing.Literal['ready', 'todo']"
@@ -503,6 +518,25 @@
       },
       "kind": "model"
     },
+    "FileChange": {
+      "fields": {
+        "added": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "deleted": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "path": {
+          "required": true,
+          "type": "str"
+        }
+      },
+      "kind": "model"
+    },
     "HUMAN_MARKER": {
       "kind": "constant",
       "value": "'(human)'"
@@ -531,6 +565,35 @@
           "default": "None",
           "required": false,
           "type": "str | None"
+        }
+      },
+      "kind": "model"
+    },
+    "LaneDiff": {
+      "fields": {
+        "base": {
+          "required": true,
+          "type": "str"
+        },
+        "files": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[dopflow.protocols.FileChange]"
+        },
+        "patch": {
+          "default": "''",
+          "required": false,
+          "type": "str"
+        },
+        "problem": {
+          "default": "''",
+          "required": false,
+          "type": "str"
+        },
+        "subject": {
+          "default": "''",
+          "required": false,
+          "type": "str"
         }
       },
       "kind": "model"
@@ -596,6 +659,10 @@
         }
       },
       "kind": "model"
+    },
+    "MAX_ARGUMENT_BYTES": {
+      "kind": "constant",
+      "value": "131071"
     },
     "ModuleRead": {
       "fields": {
@@ -1298,7 +1365,7 @@
       "attributes": {},
       "kind": "protocol",
       "methods": {
-        "__call__": "async def (self, argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None) -> ProcessResult"
+        "__call__": "async def (self, argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None, stdin: str | None = None) -> ProcessResult"
       },
       "properties": {}
     },
@@ -1651,6 +1718,11 @@
           "default": "'run_started'",
           "required": false,
           "type": "typing.Literal['run_started']"
+        },
+        "intake_filters": {
+          "default": "None",
+          "required": false,
+          "type": "list[str] | None"
         },
         "only_task": {
           "default": "None",
@@ -2819,11 +2891,15 @@
     },
     "default_process_spawner": {
       "kind": "function",
-      "signature": "async def (argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None) -> ProcessResult"
+      "signature": "async def (argv: Sequence[str], *, cwd: Path, env: dict[str, str], on_line: LineCallback | None = None, withhold_credentials: Sequence[str] | None = None, stdin: str | None = None) -> ProcessResult"
     },
     "ended_by_cancel": {
       "kind": "function",
       "signature": "def (returncode: int) -> bool"
+    },
+    "fits_one_argument": {
+      "kind": "function",
+      "signature": "def (text: str) -> bool"
     },
     "read_attempt_log": {
       "kind": "function",

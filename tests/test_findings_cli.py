@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import dopflow.cli as cli_mod
+import dopflow.findings_store as store
+from dopflow import findings_view, terminal
 from dopflow.cli import app
 from dopflow.findings_store import (
     CollectedFinding,
@@ -20,7 +25,13 @@ from dopflow.findings_store import (
     merge_collected,
     update_triage_atomic,
 )
-from dopflow.findings_view import filter_records, format_location, format_status, format_verdict
+from dopflow.findings_view import (
+    filter_records,
+    format_location,
+    format_status,
+    format_verdict,
+    render_table,
+)
 from dopflow.journal import (
     EventJournal,
     LoopEndedEvent,
@@ -30,6 +41,7 @@ from dopflow.journal import (
     RunStartedEvent,
     UnitRunStartedEvent,
 )
+from dopflow.plain_console import PlainTextConsole
 
 runner = CliRunner()
 
@@ -400,6 +412,103 @@ def test_update_triage_atomic_reloads_and_preserves_concurrent_collect(tmp_path:
     assert {r.body for r in load_findings(out)} == {"First", "Second"}
 
 
+def _during_scan(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:
+    """Run `action` once, right after `collect` first reads a run journal."""
+    real = store._read_run_findings
+    pending = [action]
+
+    def read(journal: EventJournal) -> Any:
+        run = real(journal)
+        if pending:
+            pending.pop()()
+        return run
+
+    monkeypatch.setattr(store, "_read_run_findings", read)
+
+
+@pytest.mark.parametrize("change", ["updated", "merged", "added"])
+def test_triage_saved_while_collect_scans_survives_the_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    if change == "updated":
+        journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+    else:
+        finding = _NIT if change == "merged" else {**_NIT, "line": 2, "body": "Other"}
+        _write_events(runs, "20261224-1100-b002", [_review_round("2026-12-24T11:01:00Z", finding)])
+    first_id = load_findings(out)[0].id
+    _during_scan(monkeypatch, lambda: update_triage_atomic(out, first_id, status="task", task="T-9"))
+
+    res = collect_into_file(runs, out)
+
+    assert getattr(res, change) == 1
+    records = load_findings(out)
+    assert (records[0].triage.status, records[0].triage.task) == ("task", "T-9")
+    assert len(records) == (2 if change == "added" else 1)
+    assert (records[0].verdict is not None) == (change == "updated")
+    assert records[0].last_seen.count == (2 if change == "merged" else 1)
+    assert list(tmp_path.glob("*findings*")) == [out]  # no lock or temp file stays behind
+
+
+def test_collect_scans_again_when_another_collect_writes_during_its_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+
+    def finish_the_run_and_collect() -> None:
+        journal.append(_clean_end("2026-12-24T10:03:00Z"))
+        _write_events(
+            runs, "20261224-1100-b002", [_review_round("2026-12-24T11:01:00Z", {**_NIT, "body": "Other"})]
+        )
+        collect_into_file(runs, out)
+
+    _during_scan(monkeypatch, finish_the_run_and_collect)
+
+    collect_into_file(runs, out)
+
+    assert [(r.body, r.resolved) for r in load_findings(out)] == [("Nit", True), ("Other", False)]
+
+
+@pytest.mark.parametrize("first", ["collect", "mark"])
+def test_collect_and_triage_writes_take_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+    first_id = load_findings(out)[0].id
+    writers: dict[str, Callable[[], object]] = {
+        "collect": lambda: collect_into_file(runs, out),
+        "mark": lambda: update_triage_atomic(out, first_id, status="skipped"),
+    }
+    second = "mark" if first == "collect" else "collect"
+    real_write = store.write_findings_atomic
+    writing, release = threading.Event(), threading.Event()
+
+    def write(path: Path, records: Any) -> None:
+        if threading.current_thread().name == first:
+            writing.set()
+            assert release.wait(10)
+        real_write(path, records)
+
+    monkeypatch.setattr(store, "write_findings_atomic", write)
+    holder = threading.Thread(target=writers[first], name=first, daemon=True)
+    waiter = threading.Thread(target=writers[second], name=second, daemon=True)
+    holder.start()
+    assert writing.wait(10)
+    waiter.start()
+    waiter.join(0.5)
+    blocked = waiter.is_alive()
+    release.set()
+    holder.join(10)
+    waiter.join(10)
+
+    assert blocked, f"{second} did not wait for {first}"
+    rec = load_findings(out)[0]
+    assert rec.triage.status == "skipped"
+    assert rec.verdict is not None and rec.verdict.status == "rejected"
+
+
 def test_cli_collect_list_mark_and_view_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runs = tmp_path / "runs"
     out = tmp_path / "triage.jsonl"
@@ -483,9 +592,9 @@ def test_cli_collect_list_mark_and_view_end_to_end(tmp_path: Path, monkeypatch: 
     def fake_tui(path: Path, records: list[CollectedFinding], *, initial_filter: str, initial_search: str) -> None:
         captured.update(path=path, count=len(records), initial_filter=initial_filter, initial_search=initial_search)
 
-    monkeypatch.setattr(cli_mod, "run_view_tui", fake_tui)
-    monkeypatch.setattr(cli_mod, "curses_available", lambda: True)
-    monkeypatch.setattr(cli_mod, "attached_terminal", lambda: True)
+    monkeypatch.setattr(findings_view, "run_view_tui", fake_tui)
+    monkeypatch.setattr(findings_view, "curses_available", lambda: True)
+    monkeypatch.setattr(terminal, "attached_terminal", lambda: True)
     res_tui = runner.invoke(app, ["findings", "view", str(out), "--filter", "rejected", "--search", "branch"])
     assert res_tui.exit_code == 0, res_tui.output
     assert captured == {"path": out, "count": 2, "initial_filter": "rejected", "initial_search": "branch"}
@@ -527,3 +636,229 @@ def test_findings_path_precedence_and_helpers(tmp_path: Path, monkeypatch: pytes
     assert format_location(merged[0]) == "a.py:1"
     assert format_verdict(merged[0]) == "-"
     assert len(filter_records(merged, status_filter="open", severities={"low"}, nodes={"review"})) == 2
+
+
+def _review_round(ts: str, *findings: dict[str, Any]) -> NodeCompletedEvent:
+    return NodeCompletedEvent(
+        ts=ts, node_id="unit/review", task_id="TASK-1", outputs={"review.findings": list(findings)}
+    )
+
+
+def _verdict(ts: str, verdict: str, reason: str | None = None) -> NodeCompletedEvent:
+    entry = {"id": "F1", "verdict": verdict, "reason": reason}
+    return NodeCompletedEvent(
+        ts=ts, node_id="unit/implement", task_id="TASK-1", outputs={"implement.verdicts": [entry]}
+    )
+
+
+def _clean_end(ts: str) -> LoopEndedEvent:
+    return LoopEndedEvent(
+        ts=ts,
+        node_id="unit/review",
+        task_id="TASK-1",
+        flow="unit",
+        step_id="review",
+        attempt=2,
+        reason="no_blocking",
+        outcome="pass",
+        open_findings=[],
+    )
+
+
+_NIT = {"id": "F1", "file": "a.py", "line": 1, "severity": "low", "body": "Nit"}
+
+
+def _open_run(tmp_path: Path) -> tuple[Path, Path, EventJournal]:
+    """A run still in progress whose review delivered one finding, collected once."""
+    runs = tmp_path / "runs"
+    out = tmp_path / "findings.jsonl"
+    journal = _write_events(
+        runs,
+        "20261224-1000-a001",
+        [
+            RunStartedEvent(ts="2026-12-24T10:00:00Z", run_id="20261224-1000-a001", workflow="wf", entry="unit"),
+            _review_round("2026-12-24T10:01:00Z", _NIT),
+        ],
+    )
+    assert collect_into_file(runs, out).added == 1
+    return runs, out, journal
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_finding_collected_during_a_run_and_fixed_later_is_not_offered_as_new(
+    tmp_path: Path, answered: bool
+) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    if answered:
+        journal.append(_verdict("2026-12-24T10:02:00Z", "fixed"))
+    journal.append(_review_round("2026-12-24T10:03:00Z"))
+    journal.append(_clean_end("2026-12-24T10:03:01Z"))
+
+    res = collect_into_file(runs, out)
+    assert (res.added, res.merged, res.updated, res.total) == (0, 0, 1, 1)
+    rec = load_findings(out)[0]
+    assert rec.resolved is True
+    assert rec.triage.status == "new" and rec.triage.updated_at is None
+    assert (rec.verdict.status if rec.verdict else None) == ("fixed" if answered else None)
+    for status in ("open", "new"):
+        assert filter_records([rec], status_filter=status) == []
+    assert filter_records([rec], status_filter="all") == [rec]
+    assert format_status(rec) == "resolved"
+
+
+def test_late_rejection_is_stored(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+
+    res = collect_into_file(runs, out)
+    assert (res.added, res.merged, res.updated) == (0, 0, 1)
+    rec = load_findings(out)[0]
+    assert rec.verdict is not None
+    assert (rec.verdict.status, rec.verdict.reason) == ("rejected", "by design")
+    assert rec.resolved is False
+
+
+@pytest.mark.parametrize("status", ["new", "skipped", "task", "rejected"])
+def test_collect_keeps_the_triage_a_person_entered_on_a_resolved_finding(tmp_path: Path, status: Any) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    _, marked = update_triage_atomic(out, load_findings(out)[0].id, status=status, task="TASK-9", reason="mine")
+    journal.append(_clean_end("2026-12-24T10:03:00Z"))
+
+    collect_into_file(runs, out)
+    rec = load_findings(out)[0]
+    assert rec.triage == marked.triage
+    assert rec.resolved is True
+    assert filter_records([rec], status_filter=status) == [rec]
+    assert format_status(rec) == ("TASK-9" if status == "task" else status)
+
+
+def test_resolved_finding_that_a_review_delivers_again_is_offered_again(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "fixed"))
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is True
+
+    journal.append(_review_round("2026-12-24T10:03:00Z", _NIT))
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is False
+
+
+def test_finding_another_run_leaves_open_or_cannot_show_stays_unresolved(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    other = _write_events(
+        runs,
+        "20261224-1100-b002",
+        [
+            RunStartedEvent(ts="2026-12-24T11:00:00Z", run_id="20261224-1100-b002", workflow="wf", entry="unit"),
+            _review_round("2026-12-24T11:01:00Z", _NIT),
+        ],
+    )
+    collect_into_file(runs, out)
+    journal.append(_clean_end("2026-12-24T10:03:00Z"))
+
+    collect_into_file(runs, out, run_ids=[journal.run_id])
+    assert load_findings(out)[0].resolved is False
+
+    other.events_path.unlink()
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is False
+
+
+def test_collect_that_changes_nothing_does_not_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(_verdict("2026-12-24T10:02:00Z", "rejected", "by design"))
+    collect_into_file(runs, out)
+
+    def refuse(*args: Any) -> None:
+        raise AssertionError("wrote the findings file")
+
+    monkeypatch.setattr("dopflow.findings_store.write_findings_atomic", refuse)
+    res = collect_into_file(runs, out)
+    assert (res.added, res.merged, res.updated) == (0, 0, 0)
+
+
+def _literal_finding(**overrides: Any) -> CollectedFinding:
+    fields: dict[str, Any] = {
+        "id": "f_1",
+        "dedup_key": "k1",
+        "file": "app/[id]/page.tsx",
+        "body": "fix [/login] route",
+        "severity": "low",
+        "source": {"run_id": "r", "node": "unit/review", "found_at": "2026-12-25T00:00:00Z"},
+        "last_seen": {"run_id": "r", "found_at": "2026-12-25T00:00:00Z"},
+    }
+    return CollectedFinding.model_validate({**fields, **overrides})
+
+
+@pytest.mark.parametrize("command", [["list"], ["view", "--dump"]])
+def test_cli_tables_print_external_text_literally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    monkeypatch.setattr(cli_mod, "console", PlainTextConsole(width=400, color_system=None))
+    path = tmp_path / "findings.jsonl"
+    path.write_text(_literal_finding().model_dump_json() + "\n", encoding="utf-8")
+    res = runner.invoke(app, ["findings", command[0], str(path), *command[1:]])
+    assert res.exit_code == 0, res.output
+    for text in ("fix [/login] route", "app/[id]/page.tsx", "[filter=open]"):
+        assert text in res.output
+
+
+@pytest.mark.parametrize("own_console", [True, False])
+def test_render_table_prints_every_external_cell_verbatim(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, own_console: bool
+) -> None:
+    def text(name: str) -> str:
+        return rf"{name}\[x] [/y] :100:"
+
+    rec = _literal_finding(
+        file=text("file"),
+        body=text("body"),
+        severity=text("sev"),
+        source={"run_id": "r", "node": text("node"), "task": text("source"), "found_at": "now"},
+        verdict={"status": text("verdict"), "node": "n"},
+        triage={"status": "task", "task": text("linked")},
+    )
+    monkeypatch.setenv("COLUMNS", "400")
+    render_table([rec], status_filter="all", console=None if own_console else Console(width=400))
+    out = capsys.readouterr().out
+    for name in ("file", "body", "sev", "node", "source", "verdict", "linked"):
+        assert text(name) in out, name
+    assert "[filter=all]" in out
+
+
+def test_finding_in_loop_end_stays_despite_a_later_fixed_verdict(tmp_path: Path) -> None:
+    runs, out, journal = _open_run(tmp_path)
+    journal.append(
+        _clean_end("2026-12-24T10:02:00Z").model_copy(update={"open_findings": [_NIT]})
+    )
+    journal.append(_verdict("2026-12-24T10:03:00Z", "fixed"))
+
+    collect_into_file(runs, out)
+    assert load_findings(out)[0].resolved is False
+
+
+def test_fixed_verdict_of_one_task_leaves_the_same_finding_id_of_another_open(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    out = tmp_path / "findings.jsonl"
+
+    def review(task: str, body: str) -> NodeCompletedEvent:
+        finding = {**_NIT, "body": body}
+        return NodeCompletedEvent(node_id="unit/review", task_id=task, outputs={"review.findings": [finding]})
+
+    _write_events(
+        runs,
+        "20261224-1000-a001",
+        [
+            RunStartedEvent(run_id="20261224-1000-a001", workflow="wf", entry="unit"),
+            review("TASK-1", "Nit of task one"),
+            review("TASK-2", "Nit of task two"),
+            NodeCompletedEvent(
+                node_id="unit/implement",
+                task_id="TASK-1",
+                outputs={"implement.verdicts": [{"id": "F1", "verdict": "fixed"}]},
+            ),
+        ],
+    )
+
+    collect_into_file(runs, out)
+    assert [(r.body, r.verdict, r.resolved) for r in load_findings(out)] == [("Nit of task two", None, False)]

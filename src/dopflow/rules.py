@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from typing import Literal, Protocol, get_args
+from typing import Any, Literal, Protocol, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dopflow.choices import PoolOrder
 from dopflow.protocols import CanonicalStatus, StatusRule, Task, TaskProvider
 
 log = logging.getLogger(__name__)
@@ -24,8 +26,6 @@ log = logging.getLogger(__name__)
 CANONICAL_STATUSES: tuple[str, ...] = get_args(CanonicalStatus)
 UnitBy = Literal["task", "parent", "label"]
 ConflictRule = Literal["hard-paths", "none"]
-PoolOrder = Literal["critical-path", "board"]
-PoolIntake = Literal["fixed", "live"]
 OrderSource = Literal["workflow", "cli"]
 _GLOB_CHARS = "*?["
 
@@ -84,10 +84,15 @@ class Rules(StatusRule, Protocol):
         running: Sequence[Task],
         *,
         provider: TaskProvider | None = None,
+        would_start: Collection[str] | None = None,
     ) -> str | None:
         """None when the admitted `task` may start now, else the reason it waits. `board` holds the
         provider's active tasks, `running` the tasks of the units running now, and `provider` lets
-        start rules resolve dependencies absent from `board` via `TaskProvider.get_task`."""
+        start rules resolve dependencies absent from `board` via `TaskProvider.get_task`.
+
+        `would_start` words the reason for a preview of a simulated start: it holds the ids of the
+        tasks of `running` that the simulation starts, and no reason calls a task running. None
+        words it for a scheduler that runs the tasks."""
         ...
 
 
@@ -155,6 +160,7 @@ class BuiltinRules:
         running: Sequence[Task],
         *,
         provider: TaskProvider | None = None,
+        would_start: Collection[str] | None = None,
     ) -> str | None:
         by_id = {t.id: t for t in board}
         for dep in task.dependencies:
@@ -176,6 +182,8 @@ class BuiltinRules:
                         "as archived" if other.meta.get("archived") else "via provider",
                     )
             if other.status != "done":
+                if would_start is not None and dep in would_start:
+                    return f"dependency {dep} would start first, not done"
                 return f"dependency {dep} is {other.status}, not done"
         if self.conflict_rule == "hard-paths":
             for other in running:
@@ -184,8 +192,131 @@ class BuiltinRules:
                 for mine in task.paths:
                     for theirs in other.paths:
                         if paths_overlap(mine, theirs):
-                            return f"path {mine} overlaps {theirs} of running task {other.id}"
+                            if would_start is None:
+                                holder = f"running task {other.id}"
+                            elif other.id in would_start:
+                                holder = f"task {other.id}, which would start first"
+                            else:
+                                holder = f"in-progress task {other.id}"
+                            return f"path {mine} overlaps {theirs} of {holder}"
         return None
+
+
+CANONICAL_FILTER_KEYS: tuple[str, ...] = ("status", "label", "labels", "kind", "tier", "parent")
+"""The `--intake` keys that name a `Task` field; every other key names a `task.meta` entry."""
+
+
+@dataclass(frozen=True)
+class IntakeFilter:
+    """One `--intake` clause, `<field>=<value>` or `<field>!=<value>`; `str` gives it back."""
+
+    field: str
+    op: Literal["=", "!="]
+    value: str
+
+    def __str__(self) -> str:
+        return f"{self.field}{self.op}{self.value}"
+
+    def meets(self, task: Task) -> bool:
+        """`=` holds when the field is the value or, for a list, holds it; `!=` is its negation.
+        Matching is exact; a task without the field never meets `=` and always meets `!=`."""
+        return (self.value in filter_values(task, self.field)) == (self.op == "=")
+
+
+def split_clause(clause: str) -> tuple[str, Literal["=", "!="], str] | None:
+    """The key, operator and value of `clause`, split at its first `=` or `!=` and without the blanks
+    around key and value; None without an operator."""
+    key, equals, value = clause.partition("=")
+    if not equals:
+        return None
+    if key.endswith("!"):
+        return key[:-1].strip(), "!=", value.strip()
+    return key.strip(), "=", value.strip()
+
+
+def parse_intake_filters(values: Sequence[str]) -> tuple[IntakeFilter, ...]:
+    """The clauses of `values`, each one clause or several separated by commas, without repeats.
+
+    Raises:
+        ValueError: a clause has no `=` or `!=`, or an empty key or value.
+    """
+    found: dict[IntakeFilter, None] = {}
+    for entry in values:
+        for clause in entry.split(","):
+            parts = split_clause(clause)
+            if parts is None or not parts[0] or not parts[2]:
+                raise ValueError(f"--intake '{entry}': '{clause}' is no <field>=<value> or <field>!=<value>")
+            found[IntakeFilter(*parts)] = None
+    return tuple(found)
+
+
+def _text(value: Any) -> str:
+    """A scalar of `task.meta` as `--intake` compares it; empty for none."""
+    if value is None or isinstance(value, dict):
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def filter_values(task: Task, key: str) -> list[str]:
+    """The values `task` has for the `--intake` key `key`: the items of a list field, else its one
+    value; empty when the task lacks the field."""
+    value: Any
+    if key in ("label", "labels"):
+        value = task.labels
+    elif key == "parent":
+        value = task.parent_id
+    elif key in CANONICAL_FILTER_KEYS:
+        value = getattr(task, key)
+    else:
+        value = task.meta.get(key)
+    items = value if isinstance(value, list | tuple) else [value]
+    return [text for item in items if (text := _text(item))]
+
+
+def unknown_filter_keys(filters: Sequence[IntakeFilter], board: Sequence[Task]) -> list[str]:
+    """The keys of `filters` that are no canonical field and that no task of `board` carries."""
+    keys = dict.fromkeys(f.field for f in filters if f.field not in CANONICAL_FILTER_KEYS)
+    return [k for k in keys if not any(k in task.meta for task in board)]
+
+
+class _FilteredRules:
+    """`base` with its intake narrowed by `filters`."""
+
+    def __init__(self, base: Rules, filters: tuple[IntakeFilter, ...]) -> None:
+        self.base = base
+        self.filters = filters
+
+    def canonical_status(
+        self, board_status: str, labels: Sequence[str], status_map: Mapping[str, str | Sequence[str]]
+    ) -> CanonicalStatus:
+        return self.base.canonical_status(board_status, labels, status_map)
+
+    def intake(self, task: Task) -> str | None:
+        if (reason := self.base.intake(task)) is not None:
+            return reason
+        unmet = next((f for f in self.filters if not f.meets(task)), None)
+        return None if unmet is None else f"does not meet --intake {unmet}"
+
+    def units(self, tasks: Sequence[Task]) -> list[Unit]:
+        return self.base.units(tasks)
+
+    def start(
+        self,
+        task: Task,
+        board: Sequence[Task],
+        running: Sequence[Task],
+        *,
+        provider: TaskProvider | None = None,
+        would_start: Collection[str] | None = None,
+    ) -> str | None:
+        return self.base.start(task, board, running, provider=provider, would_start=would_start)
+
+
+def filtered(rules: Rules, filters: Sequence[IntakeFilter]) -> Rules:
+    """`rules`, admitting only what also meets every filter; `rules` itself without filters."""
+    return _FilteredRules(rules, tuple(filters)) if filters else rules
 
 
 def in_dependency_order(tasks: Sequence[Task]) -> list[Task]:
@@ -283,14 +414,17 @@ def waiting_tasks(
     *,
     moved: Collection[str] = (),
     provider: TaskProvider | None = None,
+    would_start: Collection[str] | None = None,
 ) -> tuple[list[Task], list[tuple[Task, str]]]:
     """Admitted tasks that may start now, and each other admitted task with the reason it waits. A
     task in `moved` (`dop move`) is asked to start without running tasks, so only what the board
-    says (its dependencies) holds it back, not the paths of the running ones."""
+    says (its dependencies) holds it back, not the paths of the running ones. `would_start` words the
+    reasons for a preview (`Rules.start`)."""
     ready: list[Task] = []
     waiting: list[tuple[Task, str]] = []
     for task in admitted:
-        reason = rules.start(task, board, () if task.id in moved else running, provider=provider)
+        held_by = () if task.id in moved else running
+        reason = rules.start(task, board, held_by, provider=provider, would_start=would_start)
         if reason is None:
             ready.append(task)
         else:
@@ -308,13 +442,15 @@ def start_order(
     taken: int = 0,
     moved: Collection[str] = (),
     provider: TaskProvider | None = None,
+    preview: bool = False,
 ) -> tuple[list[Task], list[tuple[Task, str]]]:
     """The admitted tasks a scheduler with `lanes` lanes, `taken` of them busy, starts first, and
     each other admitted task with the reason it waits. Follows the scheduler's pick: the first task
     of the first unit `waiting_tasks` lets start, again until the lanes are full or no task may
     start; each started task then counts as running for the start rule and reads `in_progress` on
     the board, as after its start transition. A task in `moved` waits for no running task's paths
-    and comes first, so the next free lane starts it once its dependencies are met."""
+    and comes first, so the next free lane starts it once its dependencies are met. With `preview`
+    the reasons read as those of a simulated start, for `dop plan`, which starts nothing."""
     started: list[Task] = []
     pending = sorted(admitted, key=lambda t: t.id not in moved)
     sim_board = list(board)
@@ -327,8 +463,16 @@ def start_order(
         started.append(first)
         pending.remove(first)
         sim_board = [t.model_copy(update={"status": "in_progress"}) if t.id == first.id else t for t in sim_board]
-    startable, waiting = waiting_tasks(pending, sim_board, [*running, *started], rules, moved=moved, provider=provider)
-    full = f"every lane is taken ({lanes} of {lanes})"
+    startable, waiting = waiting_tasks(
+        pending,
+        sim_board,
+        [*running, *started],
+        rules,
+        moved=moved,
+        provider=provider,
+        would_start={t.id for t in started} if preview else None,
+    )
+    full = "waits: no free slot" if preview else f"every lane is taken ({lanes} of {lanes})"
     lane_waits = [(t, full) for t in startable]
     order = {t.id: i for i, t in enumerate(pending)}
     return started, sorted([*waiting, *lane_waits], key=lambda tw: order[tw[0].id])

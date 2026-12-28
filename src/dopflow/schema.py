@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, cast, get_args
@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from dopflow.choices import PoolIntake, PoolOrder, Prefer
 from dopflow.conditions import ConditionError, parse_condition
 from dopflow.outputs import (
     PARK_KEY,
@@ -31,15 +32,16 @@ from dopflow.outputs import (
     output_aliases,
 )
 from dopflow.protocols import AccessLevel, CanonicalStatus, Severity, TokenUsage
-from dopflow.rules import (
-    BuiltinRules,
-    ConflictRule,
-    IntakeConfig,
-    PoolIntake,
-    PoolOrder,
-    UnitConfig,
-)
+from dopflow.rules import BuiltinRules, ConflictRule, IntakeConfig, UnitConfig
 from dopflow.unit_plan import PLAN_KEY
+from dopflow.workflow_files import (
+    WorkflowDocument,
+    WorkflowFileError,
+    WorkflowLayer,
+    explain,
+    read_document,
+    stated_in,
+)
 
 ModuleType = Literal["exec", "agent"]
 SessionMode = Literal["fresh", "resume"]
@@ -291,7 +293,7 @@ class ModuleSpec(BaseModel):
     prompt: str | None = None
     resume_prompt: str | None = None
     """An agent module only: a second prompt, a file name or inline text like `prompt`, sent in its
-    place when the node's session continues after a `goto` with `session: resume` (the full `prompt`
+    place when the node runs again and continues its session (`session: resume`; the full `prompt`
     goes to every other start)."""
     # Where the prompt file is read from. "workflow" (default): the workflow directory only, which
     # no node's agents write. "lane": the lane worktree first, so a task may change the prompts it
@@ -307,8 +309,8 @@ class ModuleSpec(BaseModel):
     """Outputs declared with `record: true`: measurements `dop report --json` lists per task."""
     lock: str | None = None
     """Name of a lock the node holds while it runs: nodes holding the same lock run at most as many
-    at once, across the lanes of one scheduler process, as `policy.yaml` `locks:` counts for it (1
-    when it does not list the lock)."""
+    at once as `policy.yaml` `locks:` counts for it, across every run on the machine; a lock it does
+    not list counts 1 across the lanes of one `dop` process."""
     interactive: bool = False
     """An exec module only: when `dop run` is attached to a terminal, the command gets its stdin,
     stdout and stderr, one interactive node at a time; without a terminal it runs with stdin closed
@@ -437,8 +439,8 @@ class EdgeSpec(BaseModel):
 
     `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings`
     loop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the
-    loop ends once an attempt has at least as many blocking findings as the attempt before; a loop
-    that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on
+    loop ends once the edge was taken on an attempt and the next one has at least as many blocking
+    findings; a loop that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on
     (`exhausted: pass`), except that with `fail_severity` an actionable finding at or above
     `fail_severity` still fails the flow as exhausted.
 
@@ -879,13 +881,32 @@ class WorkflowSpec(BaseModel):
     flows: dict[str, list[StepSpec]]
     flow_descriptions: dict[str, DescriptionText] = Field(default_factory=dict)
     """The `description:` of each flow written as a mapping (`flows.<name>: {description, steps}`), by flow."""
-    # the bytes `load_workflow` parsed this spec from; None for a spec built in code
+    # the text a run journals for this spec; None for a spec built in code
     _source: bytes | None = PrivateAttr(default=None)
+    # the files this spec extends, nearest first, and every file it was merged from with its keys
+    _extends: tuple[Path, ...] = PrivateAttr(default=())
+    _layers: tuple[WorkflowLayer, ...] = PrivateAttr(default=())
 
     @property
     def source(self) -> bytes | None:
-        """The workflow text this spec was parsed from, as read; None for a spec built in code."""
+        """The workflow text a run journals: the file as read, or, with `extends` or an expanded
+        variable, the merged and expanded workflow; None for a spec built in code."""
         return self._source
+
+    @property
+    def extends_files(self) -> tuple[Path, ...]:
+        """The base files the workflow extends, nearest first."""
+        return self._extends
+
+    def prompt_dirs(self, workflow_dir: Path) -> tuple[Path, ...]:
+        """The directories a relative prompt path is looked up in, in order: `workflow_dir`, that
+        of the file being run, then those of its bases."""
+        return tuple(dict.fromkeys((workflow_dir, *(base.parent for base in self._extends))))
+
+    def name_files(self, loc: Sequence[str], message: str) -> str:
+        """`message` about the key at `loc` with the files that state it, for a workflow with
+        `extends`; else `message` alone."""
+        return message + stated_in(self._layers, loc, message) if self._layers else message
 
     @model_validator(mode="before")
     @classmethod
@@ -1846,11 +1867,6 @@ class ExperimentSpec(BaseModel):
         return self
 
 
-Prefer = Literal["order", "least-busy", "least-headroom", "most-headroom"]
-"""How a route chooses among its free accounts: the first in list order, the fewest running sessions,
-or the least or most quota headroom; ties go by list order."""
-
-
 class RouteBranch(BaseModel):
     """Accounts in list order, an optional preference and optional `fallback` accounts for an
     `after:` branch of a route; None `prefer` takes the parent route's `prefer`, else `policy.prefer`."""
@@ -1911,9 +1927,10 @@ class RouteOverrideEntry(BaseModel):
 class RouteOverride(BaseModel):
     """What `dop run --prefer`, `--route` and `--allow-harness` change in policy.yaml for one run:
     `prefer` replaces `policy.prefer` and every route's own `prefer`; `routes` replaces the
-    accounts, and with a `prefer` the preference, of the route under that key, `*` standing for
-    every route. A key naming a route wins over `*`; a `prefer` on a `routes` entry wins over
-    `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses."""
+    accounts, and with a `prefer` the preference, of the route under that key; a `<kind>` key
+    stands for every route of its kind (`<kind>` and each `<kind>:<tier>`) and `*` for every route.
+    A `<kind>:<tier>` key wins over its `<kind>`, and both win over `*`; a `prefer` on a `routes`
+    entry wins over `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -2045,6 +2062,8 @@ class PolicyOptions(BaseModel):
     wait_for_reset_up_to_min: int = Field(default=20, ge=0)
     # how often one node attempt continues after its session ended on an account limit
     limit_retries: int = Field(default=3, ge=1)
+    # a running agent or exec step that writes nothing to its log for longer is reported; 0: never
+    silent_step_after_min: int = Field(default=20, ge=0)
 
 
 DEFAULT_CREDENTIAL_VARIABLES: tuple[str, ...] = (
@@ -2319,13 +2338,38 @@ class PolicySpec(BaseModel):
 
 
 def load_workflow(path: Path) -> WorkflowSpec:
-    """Parse `path`; the spec keeps the bytes it was parsed from (`WorkflowSpec.source`)."""
-    raw = path.read_bytes()
-    data = yaml.safe_load(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise TypeError(f"{path}: expected a YAML mapping")
-    spec = WorkflowSpec.model_validate(data)
-    spec._source = raw
+    """Read `path`, merged with the bases its `extends` names (`workflow_files.read_document`);
+    the spec keeps the text a run journals (`WorkflowSpec.source`)."""
+    return workflow_of(read_document(path))
+
+
+def workflow_of(document: WorkflowDocument, *, context: dict[str, Any] | None = None) -> WorkflowSpec:
+    """The validated spec of a read workflow.
+
+    Raises:
+        ValidationError: a workflow without `extends` is invalid.
+        WorkflowFileError: a merged workflow is invalid; the message names the files.
+    """
+    try:
+        spec = WorkflowSpec.model_validate(document.data, context=context)
+    except ValidationError as exc:
+        if not document.layers:
+            raise
+        raise WorkflowFileError(explain(exc, document.layers)) from exc
+    spec._source = document.source
+    spec._extends = document.bases
+    spec._layers = document.layers
+    return spec
+
+
+def journaled_workflow_spec(
+    source: bytes, extends: Sequence[str], *, context: dict[str, Any] | None = None
+) -> WorkflowSpec:
+    """The spec of the workflow a run journaled: `source` is merged and expanded already, so it is
+    read as it is, and `extends` names the bases whose directories its prompts are looked up in."""
+    spec = WorkflowSpec.model_validate(yaml.safe_load(source.decode("utf-8")), context=context)
+    spec._source = source
+    spec._extends = tuple(Path(base) for base in extends)
     return spec
 
 

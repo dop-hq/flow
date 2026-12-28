@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from dopflow.protocols import RateWindow, RouteRequest
 from dopflow.routing import PolicyRouter, assign_experiment_arm
 from dopflow.schema import ExperimentArmSpec, PolicySpec, RouteOverride, load_policy
@@ -123,6 +125,8 @@ def test_an_opt_in_account_runs_automatically_only_where_the_run_allows_its_harn
     explicit = PolicyRouter(pol).pick_with_override(req, "metered")
     assert (explicit.harness, explicit.account) == ("metered", "mt")
 
+    router.release("cl")  # the slot of the machine is free for the next router
+
     # `--allow-harness metered` puts it in its place in the route
     allowed = PolicyRouter(pol, route_override=RouteOverride.parse(pol, allow_harnesses=["metered"]))
     assert allowed.candidates_for(req) == ["cl", "mt"]
@@ -189,3 +193,96 @@ def test_claude_route_without_suffix_passes_a_requested_effort() -> None:
     assert router.preview(RouteRequest(kind="review", task_id="TASK-1")).effort is None
     override = RouteRequest(kind="task", tier="mechanical", task_id="TASK-1", effort_override="xhigh")
     assert router.preview(override).effort == "xhigh"
+
+
+NOW = 1_700_000_000
+
+
+def _fallback_router(*, max_concurrent: int | None = None) -> PolicyRouter:
+    """Route `task` of the account `main` with the fallback `spare`, on a standing clock."""
+    account: dict[str, object] = {"harness": "claude", "models": {"task": "opus"}}
+    if max_concurrent is not None:
+        account["max_concurrent"] = max_concurrent
+    policy = PolicySpec.model_validate(
+        {
+            "accounts": {"main": account, "spare": account},
+            "routes": {"task": {"accounts": ["main"], "fallback": ["spare"]}},
+        }
+    )
+    return PolicyRouter(policy, clock=lambda: float(NOW))
+
+
+def test_a_later_shorter_limit_does_not_shorten_a_running_block() -> None:
+    router = _fallback_router()
+    router.report_limit("main", resets_at=NOW + 3600)
+    router.report_limit("main", resets_at=NOW + 60)
+    assert router.block_of("main")[:2] == (True, 3600 + 120)
+
+
+def test_a_limit_whose_reset_time_has_passed_still_blocks() -> None:
+    router = _fallback_router()
+    router.report_limit("main", resets_at=NOW - 3600)
+    assert router.block_of("main")[:2] == (True, 900)
+
+
+@pytest.mark.parametrize(("five_hour_in", "seven_day_in"), [(7200, 600), (600, 7200)])
+def test_of_two_windows_over_the_threshold_the_later_reset_counts(five_hour_in: int, seven_day_in: int) -> None:
+    router = _fallback_router()
+    router.report_rate(
+        "main",
+        RateWindow(
+            five_hour_util=1.0,
+            five_hour_resets_at=NOW + five_hour_in,
+            seven_day_util=1.0,
+            seven_day_resets_at=NOW + seven_day_in,
+        ),
+    )
+    assert router.block_of("main")[:2] == (True, 7200 + 120)
+
+
+@pytest.mark.parametrize(("five_hour_in", "seven_day_in"), [(7200, 600), (600, 7200)])
+def test_a_refused_window_waits_for_the_latest_reset(five_hour_in: int, seven_day_in: int) -> None:
+    router = _fallback_router()
+    router.report_rate(
+        "main",
+        RateWindow(
+            status="rejected",
+            five_hour_resets_at=NOW + five_hour_in,
+            seven_day_resets_at=NOW + seven_day_in,
+        ),
+    )
+    assert router.block_of("main") == (True, 7200 + 120, "quota rejected")
+
+
+@pytest.mark.parametrize(
+    ("main_in", "spare_in", "waits_for"),
+    [(3600, 600, "spare"), (600, 3600, "main")],
+)
+def test_two_blocked_routes_wait_for_the_one_that_frees_first(main_in: int, spare_in: int, waits_for: str) -> None:
+    router = _fallback_router()
+    router.report_limit("main", resets_at=NOW + main_in)
+    router.report_limit("spare", resets_at=NOW + spare_in)
+    decision = router.pick(RouteRequest(kind="task", task_id="TASK-1"))
+    assert (decision.wait_account, decision.wait_seconds) == (waits_for, 600 + 120)
+
+
+def test_a_blocked_main_route_with_a_full_fallback_waits_for_the_fallback_slot() -> None:
+    router = _fallback_router(max_concurrent=1)
+    router.report_limit("main", resets_at=NOW + 3600)
+    assert router.try_reserve("spare")
+    decision = router.pick(RouteRequest(kind="task", task_id="TASK-1"))
+    assert (decision.busy, decision.wait_seconds) == (True, None)
+    assert decision.reason == "accounts at max_concurrent: spare"
+
+
+@pytest.mark.parametrize("spare_state", ["blocked", "full"])
+def test_a_full_main_route_waits_for_its_own_slot(spare_state: str) -> None:
+    router = _fallback_router(max_concurrent=1)
+    assert router.try_reserve("main")
+    if spare_state == "blocked":
+        router.report_limit("spare", resets_at=NOW + 600)
+    else:
+        assert router.try_reserve("spare")
+    decision = router.pick(RouteRequest(kind="task", task_id="TASK-1"))
+    assert (decision.busy, decision.wait_seconds) == (True, None)
+    assert decision.reason == "accounts at max_concurrent: main"

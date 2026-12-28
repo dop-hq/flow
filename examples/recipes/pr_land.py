@@ -4,18 +4,24 @@ Four subcommands work together without adding any forge or pull-request concept 
 (ADR-0001 P4, P5):
 
 - `collect`: queries open ready pull requests targeting `--base`, matches them against existing
-  board tasks (via `pr:<nr>` label or task ID in the PR title/body), lets the operator toggle which
-  ones to include in a checkbox list, and marks/creates `ready` board tasks with label `pr:<nr>`.
+  board tasks (via `pr:<nr>` label, or a task ID in the PR title or in a trailer line of its body;
+  a mention never reopens a task that is done or in review; of several named tasks one without a
+  `pr:` label comes first), lets the operator toggle which ones to
+  include in a checkbox list, and marks/creates `ready` board tasks with label `pr:<nr>`. A task
+  takes one pull request: any further one is reported as not queued.
 - `classify`: reads `{{task.labels}}` (JSON list or comma-separated) and emits
   `{"classify.mode": "land-pr" | "build", "pr.number": "<nr>" | ""}` for a `type: switch` step.
-- `fetch`: checks that PR `#<nr>` is open, not a draft and targets `--base` (exiting 75 on mismatch
-  for `park_on_exit: 75`), fetches `pull/<nr>/head`, checks that the fetched commit is the head the
-  check saw, and merges it onto the unit lane (`--squash`: stages it uncommitted instead, and a
-  conflict exits 75), emitting `pr.number`, `pr.head_sha`, `pr.base_ref`, `pr.url` and `pr.title`.
+- `fetch`: checks that PR `#<nr>` is open, not a draft and targets `--base` (exiting 75 on mismatch,
+  and when the forge CLI cannot be started, fails or answers without readable JSON, or `git fetch`
+  fails, for `park_on_exit: 75`), fetches `pull/<nr>/head`,
+  checks that the fetched commit is the head the check saw, and merges it onto the unit lane
+  (`--squash`: stages it uncommitted instead, and a conflict exits 75), emitting `pr.number`, `pr.head_sha`, `pr.base_ref`, `pr.url` and `pr.title`.
 - `close`: checks that the remote PR still stands at the pinned `--head-sha` (exiting 75 if new
-  commits were pushed while the wave ran) and closes it with a comment naming the wave and commit.
+  commits were pushed while the wave ran, and when the forge CLI cannot be started or `pr view`
+  answers without readable JSON) and closes it with a comment naming the wave and commit.
   `close --wave <id> --runs-dir <dir>` closes every pull request the wave's landed unit runs fetched,
-  each at the head its unit run pinned, and leaves a moved one open.
+  each at the head its unit run pinned, and leaves open, naming it, one that moved or that the
+  forge would not close.
 
 The forge CLI defaults to `gh` (override with `--forge-cmd` or `DOP_FORGE_CMD`).
 """
@@ -42,6 +48,8 @@ if TYPE_CHECKING:  # `classify` and `fetch` run with a plain python3, without do
 PARK_EXIT = 75
 _PR_LABEL_RE = re.compile(r"^pr:([1-9][0-9]*)$", re.IGNORECASE)
 _CHECKLIST_RE = re.compile(r"^\s*[-*]\s+\[[ xX]\]\s+(.+?)\s*$")
+_TRAILER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):(.+)$")
+_FINISHED_STATUSES = ("done", "in_review")
 
 CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 
@@ -66,18 +74,22 @@ class PullRequest:
 
 @dataclass(frozen=True)
 class Candidate:
-    """One pull request paired with its matching board task, if any."""
+    """One pull request paired with its matching board task, if any. `others` holds the further
+    tasks the pull request names, one of which takes it when `task` cannot."""
 
     pr: PullRequest
     task: Task | None
+    others: tuple[Task, ...] = ()
 
 
 @dataclass(frozen=True)
 class CollectResult:
-    """Tasks updated or created by `collect_prs`."""
+    """Tasks updated or created by `apply_selection`, and the pull requests it did not queue, each
+    with the reason."""
 
     updated: tuple[tuple[PullRequest, Task], ...]
     created: tuple[tuple[PullRequest, Task], ...]
+    refused: tuple[tuple[PullRequest, str], ...] = ()
 
 
 def _default_runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -173,16 +185,91 @@ def pr_number_from_labels(labels: Sequence[str]) -> int | None:
     return None
 
 
-def match_task_for_pr(pr: PullRequest, tasks: Sequence[Task]) -> Task | None:
-    """Match a pull request to an existing board task by `pr:<nr>` label or task ID mention."""
+def _trailer_ids(body: str) -> tuple[list[str], list[str]]:
+    """The casefolded task IDs the body's trailer lines start with, without a leading `#`: those of
+    `Task:` lines and those of other trailers, each in text order. A trailer line is an unindented
+    `Key: value` whose value is one ID or a comma-separated list, optionally followed by `.`, ` (...`
+    or `| ...`, so a sentence after a colon is none. An ID may carry backticks or `#`, and the first
+    field of a `Dopflow:` trailer separates IDs by spaces too."""
+    task_ids: list[str] = []
+    other_ids: list[str] = []
+    for line in body.splitlines():
+        match = _TRAILER_RE.match(line.rstrip())
+        if match is None:
+            continue
+        key = match.group(1).casefold()
+        head = re.split(r"\||\s\(", match.group(2), maxsplit=1)[0].strip().rstrip(".")
+        if key == "dopflow":
+            head = ",".join(head.replace(",", " ").split())
+        items = [item.split() for item in head.split(",") if item.strip()]
+        if all(len(words) == 1 for words in items):
+            found = task_ids if key == "task" else other_ids
+            found.extend(words[0].strip("`").removeprefix("#").casefold() for words in items)
+    return task_ids, other_ids
+
+
+def _mentioned_tasks(pr: PullRequest, tasks: Sequence[Task]) -> list[Task]:
+    """The tasks the pull request names: those of a `Task:` trailer, then those of the title in the
+    order of its text, then those of other trailers."""
+    in_title: list[tuple[int, Task]] = []
+    for task in tasks:
+        # `TASK-1` is not named by `TASK-10` or by its subtask `TASK-1.2`
+        found = re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task.id)}(?![A-Za-z0-9_-]|\.[0-9])", pr.title, re.IGNORECASE)
+        if found:
+            in_title.append((found.start(), task))
+    by_id = {task.id.casefold().removeprefix("#"): task for task in tasks}
+    task_ids, other_ids = _trailer_ids(pr.body)
+    named = [
+        *(by_id[task_id] for task_id in task_ids if task_id in by_id),
+        *(task for _, task in sorted(in_title, key=lambda hit: hit[0])),
+        *(by_id[task_id] for task_id in other_ids if task_id in by_id),
+    ]
+    return list({task.id: task for task in named}.values())
+
+
+def match_tasks_for_pr(pr: PullRequest, tasks: Sequence[Task]) -> list[Task]:
+    """The board tasks that may stand for a pull request, the best one first. A task with the label
+    `pr:<nr>` is the only one, in any status. Otherwise they are the tasks its title or a trailer
+    line of its body names: first those neither done nor in review that carry no `pr:` label, then
+    those of them that carry one, then finished ones that carry one. `apply_selection` refuses the
+    pull request for a task that carries another one's label. A finished task without a `pr:` label
+    never matches."""
     for task in tasks:
         if pr_number_from_labels(task.labels) == pr.number:
-            return task
-    haystack = f"{pr.title}\n{pr.body}"
+            return [task]
     for task in tasks:
-        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(task.id)}(?![A-Za-z0-9_-])", haystack, re.IGNORECASE):
-            return task
-    return None
+        if any(pr_number_from_labels([label]) == pr.number for label in task.labels):
+            return [task]
+
+    def rank(task: Task) -> int:
+        if task.status in _FINISHED_STATUSES:
+            return 2
+        return 0 if pr_number_from_labels(task.labels) is None else 1
+
+    named = [
+        task
+        for task in _mentioned_tasks(pr, tasks)
+        if task.status not in _FINISHED_STATUSES or pr_number_from_labels(task.labels) is not None
+    ]
+    return sorted(named, key=rank)
+
+
+def match_task_for_pr(pr: PullRequest, tasks: Sequence[Task]) -> Task | None:
+    """The best of `match_tasks_for_pr`, or None."""
+    return next(iter(match_tasks_for_pr(pr, tasks)), None)
+
+
+def candidate_for(pr: PullRequest, tasks: Sequence[Task]) -> Candidate:
+    """Pair a pull request with the board tasks that may stand for it."""
+    matches = match_tasks_for_pr(pr, tasks)
+    return Candidate(pr=pr, task=matches[0] if matches else None, others=tuple(matches[1:]))
+
+
+def _takes(task: Task, number: int) -> bool:
+    """Whether the task takes pull request `number`: it carries its label, or it is unfinished and
+    carries none."""
+    queued = pr_number_from_labels(task.labels)
+    return queued == number or (queued is None and task.status not in _FINISHED_STATUSES)
 
 
 def extract_criteria(body: str) -> list[str]:
@@ -392,14 +479,33 @@ def apply_selection(
     untrusted_label: str = "untrusted",
 ) -> CollectResult:
     """Mark existing matched tasks as `ready` with `pr:<nr>` or create new tasks on the board. A
-    task without a tier gets `tier`, which routes the agents that fix the pull request's findings."""
+    task without a tier gets `tier`, which routes the agents that fix the pull request's findings.
+
+    `classify` lands the pull request of a task's first `pr:<nr>` label, so a task that carries
+    another one is left unchanged, as is a task that is done or in review without the label of this
+    pull request. The pull request then goes to the next task it names that takes it, and is refused
+    when none does. Of several selected pull requests for one task the lowest number is queued for
+    it. The board is read again first, since it may have changed while the operator chose."""
+    refused: list[tuple[PullRequest, str]] = []
     updated: list[tuple[PullRequest, Task]] = []
     created: list[tuple[PullRequest, Task]] = []
-    for candidate in selected:
+    if "can_sync" in provider.capabilities:
+        provider.sync()
+    for candidate in sorted(selected, key=lambda c: c.pr.number):
         pr = candidate.pr
         pr_label = f"pr:{pr.number}"
         if candidate.task is not None:
-            task = candidate.task
+            # with the labels queued just before
+            named = [provider.get_task(t.id) for t in (candidate.task, *candidate.others)]
+            task = next((t for t in named if _takes(t, pr.number)), named[0])
+            queued = pr_number_from_labels(task.labels)
+            if queued is not None and queued != pr.number:
+                reason = f"{task.id} already carries pr:{queued}; remove that label to queue #{pr.number}"
+                refused.append((pr, reason))
+                continue
+            if queued is None and task.status in _FINISHED_STATUSES:
+                refused.append((pr, f"{task.id} is {task.status}; a mention does not reopen it"))
+                continue
             tier_label = f"tier:{tier}" if tier and task.tier is None else ""
             to_add = [lbl for lbl in (pr_label, *extra_labels, tier_label) if lbl and lbl not in task.labels]
             if to_add:
@@ -415,7 +521,7 @@ def apply_selection(
             spec = build_task_spec(pr, extra_labels=extra_labels, tier=tier, untrusted_label=untrusted_label)
             res = provider.create_task(spec)
             created.append((pr, res.task))
-    return CollectResult(updated=tuple(updated), created=tuple(created))
+    return CollectResult(updated=tuple(updated), created=tuple(created), refused=tuple(refused))
 
 
 def classify_labels(raw_labels: str) -> dict[str, str]:
@@ -435,6 +541,67 @@ def classify_labels(raw_labels: str) -> dict[str, str]:
     return {"classify.mode": "build", "pr.number": ""}
 
 
+def _run_forge(
+    args: Sequence[str],
+    *,
+    label: str,
+    forge_cmd: str,
+    cwd: Path,
+    runner: CommandRunner,
+    undecodable: str = "answered with undecodable output",
+) -> tuple[subprocess.CompletedProcess[str] | None, str]:
+    """Run the forge CLI with `args`; returns `(process, "")`, or `(None, message)` when it cannot
+    be started or its output cannot be decoded."""
+    try:
+        return runner([*shlex.split(forge_cmd), *args], cwd), ""
+    except UnicodeDecodeError as exc:
+        return None, f"{label} {undecodable}: {exc}"
+    except (OSError, ValueError) as exc:  # not installed, not executable or an unbalanced quote
+        return None, f"{label} could not be started: {exc}"
+
+
+def _view_pr[T](
+    ref: int | str,
+    *,
+    fields: str,
+    parse: Callable[[Any], T],
+    forge_cmd: str,
+    cwd: Path,
+    runner: CommandRunner,
+) -> tuple[int, T | None, str]:
+    """`pr view` of `ref` (a number or a branch), its JSON answer read by `parse`.
+
+    Returns `(0, parsed, "")`, or `(exit_code, None, message)`: the forge CLI's own exit code when it
+    fails, and `PARK_EXIT` when it cannot be started or answers without JSON that `parse` can read.
+    """
+    name = f"#{ref}" if isinstance(ref, int) else ref
+    label = f"{forge_cmd} pr view {name}"
+    unreadable = "answered without readable JSON"
+    proc, fault = _run_forge(
+        ["pr", "view", str(ref), "--json", fields],
+        label=label,
+        forge_cmd=forge_cmd,
+        cwd=cwd,
+        runner=runner,
+        undecodable=unreadable,
+    )
+    if proc is None:
+        return PARK_EXIT, None, fault
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        return proc.returncode, None, f"{label} failed: {detail}"
+    try:
+        return 0, parse(json.loads(proc.stdout)), ""
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return PARK_EXIT, None, f"{label} {unreadable}: {proc.stdout.strip()[:200]!r}"
+
+
+def _json_object(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise TypeError("not a JSON object")
+    return raw
+
+
 def fetch_pr(
     *,
     pr_number: int,
@@ -448,21 +615,20 @@ def fetch_pr(
 ) -> tuple[int, dict[str, str] | None, str]:
     """Validate and merge PR `#pr_number` onto the current lane.
 
-    Returns `(exit_code, outputs_or_none, message)`. Pre-check failures (draft, closed, base branch
-    mismatch, a fork, an author outside `trusted_authors` when they are given, a head that moved
-    between the check and the fetch) return exit code 75
-    (`park_on_exit`). Without `squash` a merge conflict returns git's non-zero code so the
-    workflow's `on_fail: {call: resolve}` edge handles it. With `squash` the pull request's change
-    is staged uncommitted, for the workflow's own commit step, and a conflict resets the lane and
-    returns 75: the pull request needs a rebase onto the base.
+    Returns `(exit_code, outputs_or_none, message)`. A `pr view` that cannot be started, fails or
+    answers without readable JSON, a failed `git fetch` and the
+    pre-check failures (draft, closed, base branch mismatch, a fork, an author outside
+    `trusted_authors` when they are given, a head that moved between the check and the fetch) return
+    exit code 75 (`park_on_exit`): no change to the code repairs them. Without `squash` a merge
+    conflict returns git's non-zero code and names the conflicting files, so the workflow's
+    `on_fail: {call: resolve}` edge handles it. With `squash` the pull request's change is staged
+    uncommitted, for the workflow's own commit step, and a conflict resets the lane and returns 75:
+    the pull request needs a rebase onto the base.
     """
     fields = "number,state,isDraft,baseRefName,headRefName,headRefOid,title,url,body,author,isCrossRepository"
-    view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
-    view_proc = runner(view_argv, cwd)
-    if view_proc.returncode != 0:
-        detail = (view_proc.stderr or view_proc.stdout).strip()
-        return view_proc.returncode, None, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
-    pr = _parse_pr(json.loads(view_proc.stdout))
+    _, pr, fault = _view_pr(pr_number, fields=fields, parse=_parse_pr, forge_cmd=forge_cmd, cwd=cwd, runner=runner)
+    if pr is None:
+        return PARK_EXIT, None, fault
     if pr.state != "OPEN":
         return PARK_EXIT, None, f"PR #{pr.number} is {pr.state}, not OPEN"
     if pr.is_draft:
@@ -478,7 +644,7 @@ def fetch_pr(
     fetch_proc = runner(["git", "fetch", remote, f"pull/{pr.number}/head"], cwd)
     if fetch_proc.returncode != 0:
         detail = (fetch_proc.stderr or fetch_proc.stdout).strip()
-        return fetch_proc.returncode, None, f"git fetch PR #{pr.number} failed: {detail}"
+        return PARK_EXIT, None, f"git fetch PR #{pr.number} failed: {detail}"
     fetched = runner(["git", "rev-parse", "FETCH_HEAD"], cwd).stdout.strip()
     if pr.head_sha and fetched != pr.head_sha:
         return (
@@ -498,7 +664,11 @@ def fetch_pr(
         cwd,
     )
     if merge_proc.returncode != 0:
-        detail = (merge_proc.stderr or merge_proc.stdout).strip()
+        detail = (merge_proc.stdout + merge_proc.stderr).strip()
+        unmerged = runner(["git", "-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=U"], cwd)
+        if files := unmerged.stdout.strip():
+            # the list comes last: a long error is cut from the front
+            detail = f"{detail}\nPR #{pr.number} does not merge onto the lane. Conflicting files:\n{files}"
         return merge_proc.returncode, None, detail
     return 0, _fetch_outputs(pr), ""
 
@@ -529,14 +699,16 @@ def close_pr(
     """Close PR `#pr_number` after the wave lands, unless its remote head moved. `reference` (such
     as the wave's own pull request) goes into the closing comment; `delete_branch` then deletes the
     pull request's branch on `remote` when it lives in the same repository (the forge keeps its
-    commits reachable as `pull/<nr>/head`), and never a local branch."""
+    commits reachable as `pull/<nr>/head`), and never a local branch.
+
+    Returns `(exit_code, message)`: the forge CLI's own exit code when it fails, and 75 when the head
+    moved, the forge CLI cannot be started or `pr view` answers without readable JSON."""
     fields = "state,headRefOid,headRefName,isCrossRepository"
-    view_argv = [*shlex.split(forge_cmd), "pr", "view", str(pr_number), "--json", fields]
-    view_proc = runner(view_argv, cwd)
-    if view_proc.returncode != 0:
-        detail = (view_proc.stderr or view_proc.stdout).strip()
-        return view_proc.returncode, f"{forge_cmd} pr view #{pr_number} failed: {detail}"
-    data = json.loads(view_proc.stdout)
+    rc, data, fault = _view_pr(
+        pr_number, fields=fields, parse=_json_object, forge_cmd=forge_cmd, cwd=cwd, runner=runner
+    )
+    if data is None:
+        return rc, fault
     state = str(data.get("state") or "").upper()
     if state in {"MERGED", "CLOSED"}:
         return 0, f"PR #{pr_number} is already {state}"
@@ -548,8 +720,15 @@ def close_pr(
         )
     ref = f" ({commit[:12]})" if commit else ""
     comment = f"Landed in dopflow wave `{wave_id}`{ref}" + (f": {reference}" if reference else "") + "."
-    close_argv = [*shlex.split(forge_cmd), "pr", "close", str(pr_number), "--comment", comment]
-    close_proc = runner(close_argv, cwd)
+    close_proc, fault = _run_forge(
+        ["pr", "close", str(pr_number), "--comment", comment],
+        label=f"{forge_cmd} pr close #{pr_number}",
+        forge_cmd=forge_cmd,
+        cwd=cwd,
+        runner=runner,
+    )
+    if close_proc is None:
+        return PARK_EXIT, fault
     if close_proc.returncode != 0:
         detail = (close_proc.stderr or close_proc.stdout).strip()
         return close_proc.returncode, f"{forge_cmd} pr close #{pr_number} failed: {detail}"
@@ -583,9 +762,17 @@ def landed_pull_requests(runs_dir: Path, wave_id: str) -> list[tuple[int, str, s
 def _cmd_close(args: argparse.Namespace, runner: CommandRunner) -> int:
     reference = args.reference
     if args.reference_branch:
-        view = runner([*shlex.split(args.forge_cmd), "pr", "view", args.reference_branch, "--json", "url"], Path(args.repo))
-        if view.returncode == 0:
-            reference = str(json.loads(view.stdout).get("url") or "") or reference
+        # without a readable answer the comment keeps `--reference`
+        _, data, _ = _view_pr(
+            args.reference_branch,
+            fields="url",
+            parse=_json_object,
+            forge_cmd=args.forge_cmd,
+            cwd=Path(args.repo),
+            runner=runner,
+        )
+        if data is not None:
+            reference = str(data.get("url") or "") or reference
     if args.wave and args.pr is None:
         prs = landed_pull_requests(Path(args.runs_dir), args.wave)
         if not prs:
@@ -660,7 +847,7 @@ def _cmd_collect(args: argparse.Namespace, runner: CommandRunner) -> int:
         return 0
 
     tasks = [t for t in provider.list_tasks() if set(args.match_label) <= set(t.labels)]
-    candidates = [Candidate(pr=pr, task=match_task_for_pr(pr, tasks)) for pr in prs]
+    candidates = [candidate_for(pr, tasks) for pr in prs]
 
     chosen: list[Candidate] | None
     if args.all:
@@ -700,6 +887,8 @@ def _cmd_collect(args: argparse.Namespace, runner: CommandRunner) -> int:
         print(f"  ready   {task.id}  <- PR #{pr.number}: {pr.title}")
     for pr, task in result.created:
         print(f"  created {task.id}  <- PR #{pr.number}: {pr.title}")
+    for pr, reason in result.refused:
+        print(f"not queued: PR #{pr.number}: {reason}", file=sys.stderr)
     print(f"\nStart the wave with: dop run {args.workflow} --base-ref {args.base}")
     return 0
 

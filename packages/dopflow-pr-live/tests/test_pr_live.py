@@ -30,6 +30,9 @@ class Forge:
         pr = {"body": body, "isDraft": draft, "labels": [], "comments": []}
         (self.dir / "pr.json").write_text(json.dumps(pr), encoding="utf-8")
 
+    def fail(self, sub: str = "", *, code: int = 1, stderr: str = "forge exploded\n") -> None:
+        (self.dir / "fail").write_text(json.dumps({"sub": sub, "code": code, "stderr": stderr}), encoding="utf-8")
+
     @property
     def pr(self) -> dict:
         return json.loads((self.dir / "pr.json").read_text(encoding="utf-8"))
@@ -159,19 +162,66 @@ def test_options_read_from_the_environment(forge: Forge, tmp_path: Path, monkeyp
     assert forge.pr["labels"] == ["stop"] and forge.calls("view")[0][2] == f"x-{ROUND}"
 
 
-def test_without_a_pr_nothing_is_posted_and_the_failure_is_reported(forge: Forge, tmp_path: Path) -> None:
+def test_without_a_pr_every_event_is_skipped_without_a_failure(forge: Forge, tmp_path: Path) -> None:
     n = make(forge, tmp_path)
     failures: list[tuple[str, str, str]] = []
-    notify_all([n], RoundEnded(round_id=ROUND, ok=False, error="x"), on_failure=lambda *a: failures.append(a))
-    assert [c[1] for c in forge.calls()] == ["view"]
-    assert failures and failures[0][0] == "pr-live" and "no pull requests found" in failures[0][2]
-    with pytest.raises(LivePrUnavailable):
-        n.notify(RoundStarted(round_id=ROUND, units=["u"]))
+    for event in (
+        RoundStarted(round_id=ROUND, units=["u1"]),
+        unit("u1"),
+        VerifyResults(round_id=ROUND, unit_id="u1", run_id="run-u1", ok=True, criteria=[{"met": True}]),
+        RoundEnded(round_id=ROUND, ok=False, error="x"),
+    ):
+        notify_all([n], event, on_failure=lambda *a: failures.append(a))
+    assert failures == []
+    assert [c[1] for c in forge.calls()] == ["view"] * 4
+
+
+def test_state_collected_before_the_pr_shows_at_the_next_event(forge: Forge, tmp_path: Path) -> None:
+    make(forge, tmp_path).notify(unit("u1"))
+    forge.open_pr(OPENING)
+    make(forge, tmp_path).notify(RoundEnded(round_id=ROUND, ok=True, landed=True))
+    body = forge.pr["body"]
+    assert "| u1 | landed | 2 | — |" in body and "ended ok, landed" in body
+    assert body.startswith(HEADER) and body.endswith(FOOTER)
+
+
+NO_PR = f'no pull requests found for branch "wave/{ROUND}"'
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr"),
+    [
+        (1, "forge exploded\n"),
+        (4, "To get started with GitHub CLI, please run:  gh auth login\n"),
+        (1, "error connecting to api.github.com\n"),
+        (1, "HTTP 401: Bad credentials (https://api.github.com/graphql)\n"),
+        (2, f"{NO_PR}\n"),
+        (1, f"{NO_PR}\nHTTP 502: Bad Gateway\n"),
+        (1, f"HTTP 502: Bad Gateway\n{NO_PR}\n"),
+        (1, 'no pull requests found for branch "another"\n'),
+        (1, ""),
+    ],
+)
+def test_any_other_view_failure_is_reported(forge: Forge, tmp_path: Path, code: int, stderr: str) -> None:
+    forge.fail("view", code=code, stderr=stderr)
+    failures: list[tuple[str, str, str]] = []
+    notify_all([make(forge, tmp_path)], unit("u1"), on_failure=lambda *a: failures.append(a))
+    assert failures and failures[0][0] == "pr-live" and f"pr view failed ({code})" in failures[0][2]
+
+
+@pytest.mark.parametrize("stderr", ["forge exploded\n", f"{NO_PR}\n"])
+def test_a_failing_edit_of_an_existing_pr_is_reported(forge: Forge, tmp_path: Path, stderr: str) -> None:
+    forge.open_pr(OPENING)
+    forge.fail("edit", stderr=stderr)
+    failures: list[tuple[str, str, str]] = []
+    notify_all([make(forge, tmp_path)], unit("u1"), on_failure=lambda *a: failures.append(a))
+    assert failures and "pr edit failed (1)" in failures[0][2]
+    assert forge.pr["body"] == OPENING
 
 
 def test_forge_failure_never_propagates_through_the_engine_hook(forge: Forge, tmp_path: Path) -> None:
     forge.open_pr(OPENING)
-    (forge.dir / "fail").write_text("")
+    forge.fail()
     failures: list[tuple[str, str, str]] = []
     notify_all([make(forge, tmp_path)], unit("u1"), on_failure=lambda *a: failures.append(a))
     assert failures and "forge exploded" in failures[0][2]

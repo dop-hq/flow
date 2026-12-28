@@ -50,11 +50,26 @@ def _add_shorthands(name: str, schema: dict[str, Any]) -> None:
     """Add the input forms the models read through `before` validators to the schema.
 
     A pydantic JSON Schema describes the validated shape, so it would reject the shorthands a
-    file may use: an `outputs` entry written as a mapping, a flow written as `{description, steps}`
-    and a route written as a list of accounts.
+    file may use: an `outputs` entry written as a mapping, a flow written as `{description, steps}`,
+    a workflow that `extends` another and a route written as a list of accounts.
     """
     if name == "workflow":
         from dopflow.schema import OutputDecl
+
+        # `extends` is consumed before the models see the file, and a file with it states only
+        # what differs from its base, so no top-level key is required beside it
+        schema["properties"] = {
+            "extends": {
+                "type": "string",
+                "description": (
+                    "The workflow file this one is merged over, relative to this file; mappings merge key by key "
+                    "and every other value replaces the base's. Environment variables are expanded."
+                ),
+            },
+            **schema["properties"],
+        }
+        schema["if"] = {"required": ["extends"]}
+        schema["else"] = {"required": schema.pop("required")}
 
         defs = schema.setdefault("$defs", {})
         decl = OutputDecl.model_json_schema(ref_template="#/$defs/{model}")

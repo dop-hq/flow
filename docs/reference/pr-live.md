@@ -8,7 +8,8 @@ It opens no pull request, pushes nothing and marks nothing ready; the workflow d
 flowchart LR
     EV["round start, unit end, verify result, round end"] --> N["pr-live"]
     N --> VIEW["forge: pr view land branch"]
-    VIEW -->|"no PR or forge failure"| J["raise: journaled as notifier_failed"]
+    VIEW -->|"no PR yet"| SKIP["keep the state, post nothing"]
+    VIEW -->|"forge failure"| J["raise: journaled as notifier_failed"]
     VIEW -->|"PR found"| EDIT["forge: pr edit --body-file"]
     N -->|"unsuccessful round end"| RED["draft again, label, one comment"]
 ```
@@ -51,6 +52,7 @@ A body that already holds the section as it would write it is not edited.
 
 It never updates per node.
 The state of the round is kept in `<runs dir>/<run id>/pr-live.json`, so a resume continues where the earlier process stopped.
+`<runs dir>` is the folder `dop` writes the run's journals to, which the engine hands the notifier as `DOP_RUNS_DIR` ([Notifiers](policy.md#notifiers)).
 
 ## What the section says
 
@@ -70,11 +72,19 @@ Only a `RoundEnded` that is not ok (the wave itself failed or was aborted) marks
 The label and the comment are posted once per round, however many red round ends follow.
 A `RoundEnded` that is ok removes the label again; marking the PR ready stays with the workflow.
 
-## When there is nothing to update
+## Without a pull request
 
-Without a PR for the branch, or when a forge command fails, the notifier posts nothing more and raises `LivePrUnavailable` naming the command and its first error line.
+While the land branch has no PR, such as before the workflow opens it, the notifier keeps the round's state, posts nothing and reports no failure.
+The first event after the PR exists writes everything collected until then.
+A round that ends without success while there is no PR is not marked red.
+
+The notifier takes exactly one answer of `pr view <branch>` as "no PR yet": exit code 1 with `no pull requests found for branch "<branch>"` as all of its error output, which is how `gh` words it.
+A forge command of its own that has no PR for the branch answers the same way.
+
+## Forge failures
+
+When a forge command fails in any other way, such as on authentication or the network, the notifier raises `LivePrUnavailable` naming the command and its first error line.
 The engine journals a raising notifier as `notifier_failed` ([Runs](runs.md)) and the run goes on.
-A round that starts before the PR exists journals that once for the event and catches up at the next one.
 
 ## Options
 

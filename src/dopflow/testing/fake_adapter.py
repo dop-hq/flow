@@ -27,6 +27,11 @@ Decoder = Callable[[str], str | None]
 Reader = Callable[[Sequence[str]], list[LogStep]]
 EndOrder = Literal["forward", "reverse"] | Sequence[str]
 
+# how long a run waits for the ones ordered ahead of it before it ends out of turn, so that one
+# which cannot end (it needs this one to end first) never stalls the block
+_GRACE_S = 0.05  # `forward` and `reverse` of the active block
+_NAMED_GRACE_S = 1.0  # a sequence of unit ids, or an order the adapter was built with
+
 _active_end_order: ContextVar[EndOrder | None] = ContextVar("dopflow_testing_end_order", default=None)
 
 
@@ -44,7 +49,7 @@ def _make_pool_wait_hook(
     order: EndOrder,
 ) -> Callable[[dict[asyncio.Task[Any], str], float], Awaitable[list[asyncio.Task[Any]]]]:
     rank_of = _rank_fn(order)
-    grace_cap = 0.05 if isinstance(order, str) else 1.0
+    grace_cap = _GRACE_S if isinstance(order, str) else _NAMED_GRACE_S
 
     async def wait(running: dict[asyncio.Task[Any], str], timeout: float) -> list[asyncio.Task[Any]]:
         done, pending = await asyncio.wait(running, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
@@ -166,7 +171,7 @@ class FakeRunnerAdapter:
             preceding = tuple(order[: order.index(key)])
         else:
             preceding = tuple(order)
-        grace = 1.0 if (explicit or not isinstance(order, str)) else 0.05
+        grace = _NAMED_GRACE_S if (explicit or not isinstance(order, str)) else _GRACE_S
         deadline = asyncio.get_running_loop().time() + grace
         while any(p not in self._finished for p in preceding) or any(
             rank(s, k) < my_rank for s, k in self._inflight.items() if s != seq

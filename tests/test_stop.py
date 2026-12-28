@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from test_wave import _data, _events
 from test_wave_commands import GatedHarness, _invoke, _tasks, _wave_engine, _wf_file
+from waits import BOUND_S, journaled, until
 
 from dopflow.cli import _until_signal
 from dopflow.engine.nodes import default_exec_runner
@@ -32,7 +33,13 @@ from dopflow.processes import process_identity
 from dopflow.scheduler import Scheduler
 from dopflow.stops import request_stop, stop_requested
 
-pytestmark = pytest.mark.usefixtures("pool_order")
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
+
+
+async def _stopping(runs_dir: Path, stopping: bool) -> None:
+    """Return once the running pool journaled that it stops, or no longer does."""
+    what = f"the pool's stopping={stopping}"
+    await until(lambda: journaled(runs_dir, PoolStoppingEvent, stopping=stopping), what)
 
 
 def _one_lane(tmp_path: Path) -> tuple[dict[str, Any], Path]:
@@ -50,14 +57,14 @@ def test_dop_stop_lets_the_running_unit_land_and_the_wave_land_without_the_waiti
 
     async def run() -> Any:
         wave = asyncio.create_task(eng.run_wave())
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=BOUND_S)
         res = _invoke("stop", "--runs-dir", str(eng.runs_dir))
         assert res.exit_code == 0, res.output
         assert "T-1" in res.output and "T-2" in res.output
-        await asyncio.sleep(0.15)
+        await _stopping(eng.runs_dir, True)
         assert (read_state(eng.runs_dir) or {})["stopping"] is True
         release.set()
-        return await asyncio.wait_for(wave, timeout=10)
+        return await asyncio.wait_for(wave, timeout=BOUND_S)
 
     outcome = asyncio.run(run())
     assert outcome.ok and outcome.landed, outcome.error
@@ -81,15 +88,15 @@ def test_dop_stop_undo_lets_waiting_units_start_again(tmp_path: Path) -> None:
 
     async def run() -> Any:
         wave = asyncio.create_task(eng.run_wave())
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=BOUND_S)
         none = _invoke("stop", "--undo", "--runs-dir", str(eng.runs_dir))
         assert none.exit_code == 1, none.output
         assert _invoke("stop", "--runs-dir", str(eng.runs_dir)).exit_code == 0
-        await asyncio.sleep(0.15)
+        await _stopping(eng.runs_dir, True)
         assert _invoke("stop", "--undo", "--runs-dir", str(eng.runs_dir)).exit_code == 0
-        await asyncio.sleep(0.15)
+        await _stopping(eng.runs_dir, False)
         release.set()
-        return await asyncio.wait_for(wave, timeout=10)
+        return await asyncio.wait_for(wave, timeout=BOUND_S)
 
     outcome = asyncio.run(run())
     assert outcome.ok, outcome.error
@@ -111,11 +118,11 @@ def test_dop_stop_leaves_a_pool_over_a_declared_output_running(tmp_path: Path) -
 
     async def run() -> Any:
         wave = asyncio.create_task(eng.run_wave())
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=BOUND_S)
         assert _invoke("stop", "--runs-dir", str(eng.runs_dir)).exit_code == 0
-        await asyncio.sleep(0.15)
+        await _stopping(eng.runs_dir, True)
         release.set()
-        return await asyncio.wait_for(wave, timeout=10)
+        return await asyncio.wait_for(wave, timeout=BOUND_S)
 
     outcome = asyncio.run(run())
     assert outcome.ok, outcome.error
@@ -134,11 +141,11 @@ def test_a_stopped_scheduler_finishes_running_units_and_starts_no_other(tmp_path
 
     async def run() -> Any:
         job = asyncio.create_task(scheduler.run())
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=BOUND_S)
         res = _invoke("stop", "--runs-dir", str(eng.runs_dir))
         assert res.exit_code == 0, res.output
         release.set()
-        return await asyncio.wait_for(job, timeout=10)
+        return await asyncio.wait_for(job, timeout=BOUND_S)
 
     outcome = asyncio.run(run())
     assert harness.order == ["T-1"]
@@ -173,7 +180,7 @@ def test_dop_stop_now_terminates_the_running_process(tmp_path: Path) -> None:
         res = _invoke("stop", "--now", "--runs-dir", str(tmp_path))
         assert res.exit_code == 0, res.output
         assert "dop resume" in res.output
-        assert proc.wait(timeout=5) == -signal.SIGTERM
+        assert proc.wait(timeout=BOUND_S) == -signal.SIGTERM
     finally:
         proc.kill()
         proc.wait()
@@ -189,8 +196,9 @@ def test_dop_stop_now_spares_a_process_that_took_over_the_pid(tmp_path: Path, id
         # an identity that differs shows the recorded process gone; without one the command line tells
         refusal = "no wave or scheduler is running" if identity else str(proc.pid)
         assert res.exit_code == 1 and refusal in res.output
-        time.sleep(0.2)
-        assert proc.poll() is None
+        # a SIGTERM sent before would name the exit: the process was still running
+        proc.kill()
+        assert proc.wait(timeout=BOUND_S) == -signal.SIGKILL
     finally:
         proc.kill()
         proc.wait()
@@ -201,12 +209,11 @@ def test_the_first_sigint_stops_softly_and_the_second_cancels() -> None:
 
     async def run() -> Any:
         async def work() -> str:
-            await asyncio.sleep(0.05)
             os.kill(os.getpid(), signal.SIGINT)
-            await asyncio.sleep(0.05)
+            await until(lambda: soft, "the soft stop")
             assert soft == [1]  # still running after the first
             os.kill(os.getpid(), signal.SIGINT)
-            await asyncio.sleep(5)
+            await asyncio.sleep(BOUND_S)
             return "not cancelled"
 
         def stop() -> bool:
@@ -223,7 +230,7 @@ def test_sigterm_and_a_refused_soft_stop_cancel_at_once() -> None:
     async def run(sig: signal.Signals) -> Any:
         async def work() -> str:
             os.kill(os.getpid(), sig)
-            await asyncio.sleep(5)
+            await asyncio.sleep(BOUND_S)
             return "not cancelled"
 
         return await _until_signal(work(), soft_stop=lambda: sig == signal.SIGTERM)
@@ -233,7 +240,8 @@ def test_sigterm_and_a_refused_soft_stop_cancel_at_once() -> None:
 
 
 def _gone(pid: int) -> bool:
-    for _ in range(100):
+    end = time.monotonic() + BOUND_S
+    while time.monotonic() < end:
         try:
             os.kill(pid, 0)
             if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
@@ -255,8 +263,7 @@ def test_a_node_process_runs_in_its_own_session_and_ends_with_its_children_on_ca
             if kind == "exec"
             else default_process_spawner(["sh", "-c", script], cwd=tmp_path, env={})
         )
-        while not pids.exists():
-            await asyncio.sleep(0.02)
+        await until(pids.exists, "the processes of the node")
         shell, child = (int(p) for p in pids.read_text().split())
         assert os.getsid(shell) != os.getsid(0)  # a Ctrl-C in dopflow's terminal does not reach it
         job.cancel()

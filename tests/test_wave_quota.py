@@ -2,7 +2,7 @@
 continues the unit run with its sessions while units on other accounts go on, or, when the reset
 lies beyond `policy.wait_for_reset_up_to_min`, starts no further unit and parks the wave run."""
 
-import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,7 @@ from test_limit_retry import T0
 
 pytestmark = pytest.mark.usefixtures("pool_order")
 from test_wave import Execs, _data, _events, _tasks, _unit_runs, _wave
+from waits import journaled, until
 
 from dopflow.engine import StepEngine, interrupted_waves
 from dopflow.journal import (
@@ -27,24 +28,27 @@ from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 
 
 class Clock:
-    """The router's clock; a sleep moves it on, and yields to the other unit runs for a moment."""
+    """The router's clock; a sleep moves it on once `wake`, when set, is true."""
 
     def __init__(self) -> None:
         self.now = T0
         self.slept: list[float] = []
+        self.wake: Callable[[], object] | None = None
 
     def __call__(self) -> float:
         return self.now
 
     async def sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
-        await asyncio.sleep(0.05)
+        if self.wake is not None:
+            await until(self.wake, "what the sleep waits for")
         self.now += seconds + 1.0
 
 
 class QuotaHarness:
     """Fake sessions: the first session of a task in `limited` ends on acct-a's limit, which resets
-    `reset_in` seconds later; a session of a task in `slow` takes `slow_s` seconds of the clock."""
+    `reset_in` seconds later; a session of a task in `slow` ends once a unit run parked and takes
+    `slow_s` seconds of the clock."""
 
     name = "claude"
     supports_subagents = False
@@ -56,13 +60,13 @@ class QuotaHarness:
         self.slow = slow
         self.slow_s = slow_s
         self.calls: list[SessionRequest] = []
+        self.runs_dir: Path | None = None
 
     async def run(self, req: SessionRequest, *, on_event: EventCallback | None = None) -> SessionResult:
         task = req.env["DOP_TASK_ID"]
         first = task not in [r.env["DOP_TASK_ID"] for r in self.calls]
         self.calls.append(req)
         if task == self.limited and first:
-            await asyncio.sleep(0.01)
             return SessionResult(
                 ok=False,
                 session_id=f"s-{task}",
@@ -70,8 +74,10 @@ class QuotaHarness:
                 error="usage limit reached",
                 rate=RateWindow(status="rejected", five_hour_resets_at=int(self.clock.now) + self.reset_in),
             )
-        await asyncio.sleep(0.1 if task == self.slow else 0.02)
         if task == self.slow:
+            runs = self.runs_dir
+            assert runs is not None
+            await until(lambda: journaled(runs, UnitRunParkedEvent), "a parked unit run")
             self.clock.now += self.slow_s
         return SessionResult(ok=True, session_id=f"s-{task}", text="done")
 
@@ -111,6 +117,7 @@ def _engine(
     execs: Any,
     wait_min: int = 20,
 ) -> StepEngine:
+    harness.runs_dir = tmp_path / "runs"
     return StepEngine(
         _workflow(),
         runs_dir=tmp_path / "runs",
@@ -132,6 +139,7 @@ def test_a_parked_unit_run_continues_with_its_session_after_the_reset_while_unit
     # T-1 parks on acct-a, whose reset lies 30 min away; T-2 on acct-b takes 15 min, so the reset
     # comes within the 20 min wait once T-2 ends
     harness = QuotaHarness(clock, limited="T-1", reset_in=30 * 60, slow="T-2", slow_s=15 * 60)
+    clock.wake = lambda: journaled(tmp_path / "runs", UnitRunEndedEvent, unit="T-3")
     outcome = _wave(_engine(tmp_path, tasks, harness, clock, Execs()))
 
     assert outcome.ok and outcome.landed, outcome.error
@@ -188,6 +196,7 @@ def test_a_reset_beyond_the_wait_starts_no_further_unit_lets_the_running_ones_en
     assert [j.run_id for j in interrupted_waves(tmp_path / "runs")] == [outcome.run_id]
 
 
+@pytest.mark.order_free
 def test_a_wait_of_zero_minutes_holds_a_parked_unit_run_instead_of_waiting_for_its_reset(tmp_path: Path) -> None:
     clock = Clock()
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "tier": "a"})

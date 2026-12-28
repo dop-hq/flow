@@ -121,7 +121,8 @@ def scheduling_of(payload: Mapping[str, Any]) -> Scheduling:
 
 @dataclass(frozen=True)
 class RunSummary:
-    """One run as its journal events tell it."""
+    """One run as its journal events tell it. `last_event` and `last_event_ts` are those of its
+    latest activity: a `step_silent` reports the absence of it and is passed over."""
 
     run_id: str
     state: RunState = "interrupted"
@@ -169,7 +170,9 @@ def summarize_run(run_id: str, events: list[BaseModel]) -> RunSummary:
                 f"unit {held.unit} waits for the limit of account {held.account or '?'}"
             )
             resets_at = held.until
-    last_any = events[-1] if events else None
+    last_any = next(
+        (e for e in reversed(events) if getattr(e, "event", None) != "step_silent"), None
+    )
     workflow_file = start.workflow_file if start is not None else None
     return RunSummary(
         run_id=run_id,

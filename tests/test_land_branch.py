@@ -261,6 +261,7 @@ if args[:2] == ["pr", "create"]:
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_creates_draft_pr_lands_tasks_updates_body_and_marks_ready_with_dirty_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -482,6 +483,7 @@ def test_wave_creates_draft_pr_lands_tasks_updates_body_and_marks_ready_with_dir
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_no_land_does_not_mark_pr_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _repo(tmp_path)
     bin_dir = tmp_path / "bin"
@@ -556,6 +558,7 @@ def test_no_land_does_not_mark_pr_ready(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_pr_body_shows_commit_without_commit_module_and_reports_unknown_cost(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -672,6 +675,7 @@ def test_wave_refuses_land_branch_checked_out_in_base_before_starting(tmp_path: 
 
 
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
 def test_wave_terminates_cleanly_if_acquire_branch_fails_at_land(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     tasks = _tasks(tmp_path / "tasks.yaml", "T-1")

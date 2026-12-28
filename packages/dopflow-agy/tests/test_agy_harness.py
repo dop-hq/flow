@@ -309,7 +309,7 @@ def test_plan_status_shows_wait_and_zero_for_agy_account(monkeypatch: pytest.Mon
 def test_dop_plan_shows_wait_and_zero_for_agy_accounts(tmp_path, monkeypatch) -> None:
     from typer.testing import CliRunner
 
-    from dopflow import cli
+    from dopflow import cli, routing
 
     pol = _policy()
     pol_path = tmp_path / "policy.yaml"
@@ -318,8 +318,8 @@ def test_dop_plan_shows_wait_and_zero_for_agy_accounts(tmp_path, monkeypatch) ->
     monkeypatch.setattr(AgyHarness, "read_usage", lambda self, bucket=None: parsed.get(bucket or ""))
     reset = parse_agy_usage(AGY_USAGE_REAL)["gemini"].seven_day_resets_at
     assert reset is not None
-    router_cls = cli.PolicyRouter
-    monkeypatch.setattr(cli, "PolicyRouter", lambda pol, **kw: router_cls(pol, clock=lambda: reset - 3600.0, **kw))
+    router_cls = routing.PolicyRouter
+    monkeypatch.setattr(routing, "PolicyRouter", lambda pol, **kw: router_cls(pol, clock=lambda: reset - 3600.0, **kw))
     wf = tmp_path / "wf.yaml"
     wf.write_text(json.dumps(_workflow().model_dump(mode="json")), encoding="utf-8")
     res = CliRunner().invoke(

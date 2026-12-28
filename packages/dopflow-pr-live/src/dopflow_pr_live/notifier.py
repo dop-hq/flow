@@ -1,9 +1,10 @@
 """`dopflow.notifiers` plugin (`pr-live`): one live section of the wave run in the wave's PR body.
 
 Updates at round start, each unit end, each verify result and round end, never per node. The forge
-command (`gh` by default) reads and edits the pull request; nothing is pushed. A missing pull
-request or a failing forge command raises `LivePrUnavailable`: the engine journals a raising
-notifier as `notifier_failed` and the run goes on.
+command (`gh` by default) reads and edits the pull request; nothing is pushed. While the land
+branch has no pull request, an event updates the round's state only; the next event after the pull
+request exists shows it. A failing forge command raises `LivePrUnavailable`: the engine journals a
+raising notifier as `notifier_failed` and the run goes on.
 """
 
 from __future__ import annotations
@@ -29,13 +30,20 @@ from dopflow_pr_live.section import RoundState, UnitState, merge_section, render
 DEFAULT_BRANCH = "wave/{round_id}"
 DEFAULT_LABEL = "wave:red"
 STATE_FILE = "pr-live.json"
+# all `gh pr view <branch>` writes to stderr, with exit code 1, for a branch without a pull request
+NO_PR_STDERR = 'no pull requests found for branch "{branch}"'
 
 
 class LivePrUnavailable(RuntimeError):
-    """The wave's pull request cannot be read or edited: no PR for the land branch, or a failing forge command."""
+    """The wave's pull request cannot be read or edited: a failing forge command or an unreadable answer."""
 
 
 def _runs_dir() -> Path:
+    """The runs directory the notifying engine exports as `$DOP_RUNS_DIR`; without an engine, the one
+    the policy of `$DOP_POLICY` sets."""
+    exported = os.environ.get("DOP_RUNS_DIR", "")
+    if exported:
+        return Path(exported)
     policy = os.environ.get("DOP_POLICY", "").strip()
     return resolve_runs_dir(Path.cwd(), Path(policy).expanduser() if policy else None)
 
@@ -50,7 +58,7 @@ class PrLiveNotifier:
     """
 
     name: str = "pr-live"
-    contract_version: str = "4.6"  # dopflow.plugin contract this notifier is built against
+    contract_version: str = "4.10"  # dopflow.plugin contract this notifier is built against
 
     def __init__(
         self,
@@ -170,6 +178,8 @@ class PrLiveNotifier:
         run_folder = self._runs() / state.round_id
         problems: list[str] = []
         pr = self._view(branch)
+        if pr is None:
+            return
         body = merge_section(str(pr.get("body") or ""), render_section(state, str(run_folder)))
         if body != (pr.get("body") or ""):
             self._with_file(body, lambda path: self._forge_run(["pr", "edit", branch, "--body-file", path]))
@@ -210,8 +220,13 @@ class PrLiveNotifier:
                 problems.append(str(exc))
         self._save(state)
 
-    def _view(self, branch: str) -> dict[str, Any]:
-        out = self._forge_run(["pr", "view", branch, "--json", "body,isDraft"])
+    def _view(self, branch: str) -> dict[str, Any] | None:
+        """The pull request of `branch`, or None while the branch has none."""
+        args = ["pr", "view", branch, "--json", "body,isDraft"]
+        proc = self._forge_call(args)
+        if proc.returncode == 1 and proc.stderr.strip() == NO_PR_STDERR.format(branch=branch):
+            return None
+        out = self._checked(args, proc)
         try:
             data = json.loads(out)
         except ValueError as exc:
@@ -221,11 +236,17 @@ class PrLiveNotifier:
         return data
 
     def _forge_run(self, args: list[str]) -> str:
+        return self._checked(args, self._forge_call(args))
+
+    def _forge_call(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         cmd = [*self._forge, *args]
         try:
-            proc = subprocess.run(cmd, cwd=str(self._cwd), capture_output=True, text=True, check=False, timeout=60)
+            return subprocess.run(cmd, cwd=str(self._cwd), capture_output=True, text=True, check=False, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise LivePrUnavailable(f"{self._forge[0]} {' '.join(args[:2])} failed: {exc}") from exc
+
+    def _checked(self, args: list[str], proc: subprocess.CompletedProcess[str]) -> str:
+        """The stdout of a forge call; raises `LivePrUnavailable` when it failed."""
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip().splitlines()
             raise LivePrUnavailable(

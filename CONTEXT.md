@@ -35,6 +35,10 @@ yet released for work; `blocked` means waiting on something.
 **Workflow**:
 The checked-in definition of what runs: modules plus named flows, one of them the entry.
 
+**Base workflow**:
+A workflow file another one names with `extends` and is merged over. Unrelated to the git base a
+lane is cut from.
+
 **Flow**:
 An ordered list of steps.
 
@@ -91,6 +95,10 @@ The append-only event log of a run; the source of truth for resume and audit.
 
 **Lock**:
 A name a node holds while it runs; nodes holding the same lock never run at the same time, across all lanes.
+The policy can count a lock above 1, and a lock it counts holds across every run on the machine.
+
+**Slot**:
+One of the places an account's `max_concurrent` or a counted lock has on a machine; every `dop` process on it shares them.
 
 **Attempt**:
 One execution of a node within a run: the index into that run's journal that replay, per-attempt

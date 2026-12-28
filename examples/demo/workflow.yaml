@@ -1,0 +1,47 @@
+# The demo: an agent implements the task of tasks.yaml, a gate runs the tests and sends a failure
+# back to it, and the commit lands on the branch you stand on. Run it in a scratch repository made
+# from this folder (see the README of dopflow): it needs git and python3, no policy file.
+version: 1
+name: demo
+entry: build
+
+tasks:
+  provider: yaml
+  transitions:
+    landed:
+      to: done
+
+scheduler:
+  land: land
+
+modules:
+  implement:
+    type: agent
+    requires: "llm(task:{{task.tier}})"
+    access: worktree-write
+    prompt: prompts/implement.md
+
+  gate:
+    type: exec
+    cmd: "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -q"
+
+  # the board is dopflow's to write: an agent's edit of it is dropped, or it would block the landing
+  commit:
+    type: exec
+    cmd: "git checkout -q HEAD -- tasks.yaml && git add -A && git commit -q -m {{task.title}}"
+
+  merge:
+    type: exec
+    access: base-write
+    lock: base
+    cmd: "git -C {{base.dir}} merge -q --ff-only {{lane.branch}}"
+
+flows:
+  build:
+    - use: implement
+    - use: gate
+      on_fail: { goto: implement, session: resume, max: 2 }
+    - use: commit
+
+  land:
+    - use: merge

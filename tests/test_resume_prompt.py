@@ -1,4 +1,4 @@
-"""A module's `resume_prompt` goes to a node whose session continues after a `goto` with
+"""A module's `resume_prompt` goes to a node that runs again and continues its session with
 `session: resume`; every other start sends the full `prompt`."""
 
 from __future__ import annotations
@@ -296,9 +296,9 @@ def test_a_changed_resume_prompt_file_is_a_configuration_change_on_resume(tmp_pa
             node_id="build/impl", flow="build", step_id="impl", module="impl", node_type="agent", fingerprint=fp
         ),
     ]
-    assert diff_run_config(events, wf, workflow_dir=tmp_path) == []  # type: ignore[arg-type]
+    assert diff_run_config(events, wf, workflow_dir=tmp_path, runs_dir=tmp_path) == []  # type: ignore[arg-type]
     (tmp_path / "follow.md").write_text("v2", encoding="utf-8")
-    changes = diff_run_config(events, wf, workflow_dir=tmp_path)  # type: ignore[arg-type]
+    changes = diff_run_config(events, wf, workflow_dir=tmp_path, runs_dir=tmp_path)  # type: ignore[arg-type]
     assert [c.item for c in changes] == ["node:build/impl"]
 
 

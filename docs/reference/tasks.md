@@ -19,7 +19,7 @@ It writes the whole document anew, so comments, blank lines and the file's own q
 A symlinked `tasks.yaml` stays a link, and the write goes to its target, which keeps its permissions.
 Each write reads, changes and replaces the file under a `flock` on the file's directory, through a temporary file of its own, so `dop` processes writing at once lose no change.
 The lock holds between `dopflow` processes only: an editor that saves during a run can still overwrite a write, or be overwritten.
-`backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file.
+`backlog-md` reads the Backlog.md board at `tasks.options.board`, else the repo root; a relative `tasks.options.board` resolves against the workflow file that states it, and the value may name environment variables ([workflow.md](workflow.md#extending-a-workflow)).
 Its task files and IDs carry the board's `task_prefix` (default `task`), so `FLOW-7`, `flow-7` and `7` name the same task on a board with the prefix `flow`.
 The prefix comes from `backlog.config.yml` in the Backlog.md root, else from `config.yml` in the board folder; a config that cannot be read is an error.
 
@@ -103,6 +103,47 @@ Writing `blocked` sets the mapped status, else adds the label, else fails naming
 `dop plan` selects the first admitted task and lists why each other one is skipped.
 A fresh `dop run --only` of a task the intake refuses stops before acquiring a lane; a resumed run is not checked.
 
+### Narrowing the intake with `--intake`
+
+`dop plan` and `dop run` take `--intake <field>=<value>` and `--intake <field>!=<value>`, which narrow the workflow's `intake:` for that command.
+
+```bash
+dop plan --intake milestone=m-0 --intake label!=host
+dop run --intake milestone=m-0,label!=host
+```
+
+A task is taken up only when the workflow's `intake:` admits it and it meets every clause, so a filter never admits more: `--intake status=todo` takes nothing where `intake.status` is `[ready]`.
+
+```mermaid
+flowchart LR
+    B[board tasks] --> W{"intake: admits?"}
+    W -->|no| S[skipped]
+    W -->|yes| F{"meets every --intake clause?"}
+    F -->|no| S
+    F -->|yes| C[candidate]
+    C --> U[units, start rules]
+```
+
+- `status`, `kind`, `tier`, `parent`: the task's canonical status, kind, tier and parent task ID.
+- `label`, `labels`: the task's labels.
+- any other key: the entry of that name in the task's metadata, as the provider fills it, such as `milestone` or `priority` of `backlog-md`.
+- `=` on a single value is equality, on a list it is membership; `!=` is the negation of both.
+- Matching is exact and case-sensitive; a number or boolean in the metadata reads as `1`, `true` or `false`.
+- A task without the field, or with an empty one, never meets `=` and always meets `!=`.
+
+`--intake` repeats, and a comma separates clauses, so a value cannot hold a comma in either form.
+The first `=` or `!=` of a clause splits it, so a value may hold `=`.
+Blanks around a key and a value are dropped.
+A clause without an operator, with an empty key or with an empty value stops the command before any node runs.
+`--intake` and `--only` exclude each other.
+A key that is no task field and that no task on the board carries is no error, as provider fields differ from task to task; `dop plan` and `dop run` warn and name it.
+
+The filter decides which tasks are candidates and nothing else: dependencies, paths and units work as without it.
+It holds wherever the run asks the intake, so a wave's pools, also one over a declared output such as filed fix tasks, take only tasks that meet it, as do `dop wave add` and `dop wave refresh`.
+`dop plan` names the first unmet clause of a skipped task.
+An interrupted run that `dop run` continues goes on whatever the filter says.
+The filters a run started with are journaled and kept when it is continued ([runs.md](runs.md#intake-filters)).
+
 ## Start rules
 
 An admitted task starts only when its start rules pass:
@@ -122,13 +163,16 @@ A task without paths never waits for paths, and conflicts beyond declared paths 
 `conflict_rule: none` ignores paths.
 Any other value fails `dop validate`, and so does `conflict_rule` on a step.
 
-`dop plan` simulates the scheduler's start order with the effective lane count ([scheduler.md](scheduler.md)):
+`dop plan` simulates the scheduler's start order with the effective lane count ([scheduler.md](scheduler.md)).
+Its output says at its head that it is a preview and that the command runs nothing.
+In the simulation:
 
 - it treats the board's `in_progress` tasks as running;
 - it picks admitted tasks as the scheduler does until the lanes are full, counting each picked task as running;
-- it lists the tasks that start first;
-- it lists each other admitted task with what it will wait on: a dependency, a path overlapping a named task's path, or a full set of lanes;
-- it selects the first task that starts.
+- it lists the tasks that would start first;
+- it lists each other admitted task with what it would wait on: a dependency, a path overlapping a named task's path, or a slot (`waits: no free slot`);
+- a path clash names a task that would start first as `task <ID>, which would start first`, and any other holder as `in-progress task <ID>`;
+- it selects the first task that would start.
 
 ## Units
 
@@ -296,7 +340,8 @@ Both paths hand a `TaskSpec` to the provider's `create_task`:
 A draft with any other key fails validation.
 The provider picks the new task's ID and returns it with the labels its board could not take, which the journal records under `labels_dropped`.
 `yaml` names a created task `TASK-<n>`, one above the highest such number in its file, and keeps every label.
-`backlog-md` runs `backlog task create` with the status `tasks.options.status_map` maps `status` to, adds `tier:<tier>` as a label, passes `kind` other than `task` as the Backlog.md type, and keeps every label.
+`backlog-md` runs `backlog task create` with the status `tasks.options.status_map` maps `status` to, adds `tier:<tier>` as a label, passes `kind` as the Backlog.md type, and keeps every label.
+The kind `task` is passed only where the `types` of the board's config list `task`, compared without case; without the key, or with a list that does not name it, the task is created without a type.
 A provider without the `can_create` capability creates nothing, and the step fails.
 
 A created task passes the [intake](#intake) like any other before a run takes it up: a draft in `todo` waits for a person, and the step's `labels:` must carry every label `intake.labels` requires, or the intake admits no created task.
@@ -304,7 +349,7 @@ A created task passes the [intake](#intake) like any other before a run takes it
 ## Agent board channel
 
 During an agent session, the engine runs a local board broker on a private Unix domain socket and passes its path in `$DOP_SOCKET`.
-The agent writes to the board through `"$DOP_BIN" board …`, so sessions stay independent of any board CLI or provider environment variable ([ADR-0001](../adr/0001-architecture.md) P5).
+The agent reads and writes the board through `"$DOP_BIN" board …`, so sessions stay independent of any board CLI or provider environment variable ([ADR-0001](../adr/0001-architecture.md) P5).
 
 ```mermaid
 sequenceDiagram
@@ -330,6 +375,23 @@ Available subcommands (each accepts `--json` to print the full JSON response):
 - `dop board comment <text|-> [--task <id>]`: posts a comment through `TaskProvider.add_comment` on the session's task or `--task`.
 - `dop board note <text|-> [--task <id>]`: appends a note through `TaskProvider.append_note` without changing the task's status or labels; fails on a provider without `append_note`.
 - `dop board label [--add <label>] [--remove <label>] [--task <id>]`: edits labels through `TaskProvider.edit_labels`; at least one `--add` or `--remove` is required.
+
+Two subcommands read the board, from any access level:
+
+- `dop board search <words…>`: prints ID, status and title of the tasks whose ID, title and description together hold every word, case aside; the words are plain text, not a pattern.
+  Open tasks come first, at most 50 are printed, and a last line says how many matches were left out.
+  No match prints no task and exits 0.
+- `dop board show <id>`: prints the task with its description, acceptance criteria and [rulings](workflow.md#what-each-side-of-a-wave-reads); of the notes it prints nothing else.
+  The board's text is indented under the headings `Description:`, `Criteria:` and `Rulings:`, so it cannot pass for a section of its own.
+  An unknown ID exits 1 with one line.
+  An ID holding `/`, `\`, a space or a control character is looked up among the tasks search covers and is never passed to `get_task`.
+
+Both answer from `TaskProvider`, print without control characters, journal nothing, take no board lock and do not sync the board.
+Search covers the tasks of `list_tasks` and, through the optional `TaskProvider.list_done_tasks`, the done tasks a board keeps elsewhere, which never join the tasks of a run.
+`backlog-md` answers it with `completed/` and the done tasks of `archive/tasks/`; `yaml` holds every task in `list_tasks`.
+A last line says how many done tasks could not be read, such as a file that does not parse.
+With a provider without `list_done_tasks`, search says that done tasks were not searched.
+`show` reads through `get_task`.
 
 A wave step has no task of its own, so `comment`, `note` and `label` require `--task` there while `create` works as usual.
 The engine serialises all board writes across parallel lanes through one engine-wide lock so concurrent lanes produce no lost or interleaved writes.

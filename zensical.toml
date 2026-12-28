@@ -21,6 +21,7 @@ nav = [
     "reference/policy.md",
     "reference/format.md",
     "reference/cli.md",
+    "reference/shell-completion.md",
     "reference/runs.md",
     "reference/api.md",
   ] },

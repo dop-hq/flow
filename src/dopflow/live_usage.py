@@ -7,6 +7,7 @@ unchanged log on every tick.
 
 from __future__ import annotations
 
+import stat
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -55,7 +56,7 @@ def load_journaled_policy(run_dir: Path, events: list[JournalEvent]) -> PolicySp
     source = started[-1].policy_file
     assert source is not None
     path = (run_dir / source.copy_path).resolve()
-    if not path.is_relative_to(run_dir.resolve()) or not path.is_file():
+    if not path.is_relative_to(run_dir.resolve()):
         return None
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -82,11 +83,11 @@ def read_live_session_stats(
     if not log_path or not harness:
         return None
     path = session_log_path(run_dir, log_path)
-    if path is None or not path.is_file():
-        return None
     try:
         st = path.stat()
     except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
         return None
     resolved = path.resolve()
     cached = _CACHE.get(resolved)

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from waits import BOUND_S, until
 
 from dopflow.engine import default_exec_runner
 from dopflow.harnesses.base import ProcessResult, default_process_spawner
@@ -22,7 +23,8 @@ from dopflow_claude.harness import ClaudeHarness, summarize_claude_stream
 
 
 def _ended(pid: int) -> bool:
-    for _ in range(100):
+    end = time.monotonic() + BOUND_S
+    while time.monotonic() < end:
         try:
             if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
                 return True
@@ -74,6 +76,40 @@ def test_an_overlong_line_ends_the_process_group(tmp_path: Path, pids: Path) -> 
     )
     with pytest.raises(ValueError, match="limit"):
         asyncio.run(default_process_spawner([sys.executable, "-c", fake], cwd=tmp_path, env={}))
+    assert all(_ended(p) for p in _pids(pids))
+
+
+@pytest.mark.parametrize("cancels", [1, 2], ids=["cancelled", "cancelled-twice"])
+@pytest.mark.parametrize("kind", ["exec", "runner"])
+def test_a_cancel_while_the_process_starts_ends_the_process_group(
+    tmp_path: Path, pids: Path, kind: str, cancels: int
+) -> None:
+    script = f"sleep 60 & echo $$ $! > {pids}.tmp; mv {pids}.tmp {pids}; wait"
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        connect, connected = loop.connect_read_pipe, asyncio.Event()
+
+        async def held(*args: Any) -> Any:
+            # the process runs, and its start has not returned before its pipes are connected
+            await connected.wait()
+            return await connect(*args)
+
+        loop.connect_read_pipe = held  # type: ignore[method-assign]
+        job = asyncio.ensure_future(
+            default_exec_runner(script, tmp_path, {})
+            if kind == "exec"
+            else default_process_spawner(["sh", "-c", script], cwd=tmp_path, env={})
+        )
+        await until(pids.exists, "the processes of the node")
+        for _ in range(cancels):
+            job.cancel()
+            await asyncio.sleep(0)
+        connected.set()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+
+    asyncio.run(run())
     assert all(_ended(p) for p in _pids(pids))
 
 

@@ -10,6 +10,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
+from waits import queued, until
 
 from dopflow.cli import app
 from dopflow.engine import ExecResult, StepEngine, build_plan
@@ -84,7 +85,11 @@ def test_counted_lock_bounds_concurrent_nodes_across_lanes(
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         state["active"] += 1
         state["peak"] = max(state["peak"], state["active"])
-        await asyncio.sleep(0.05)
+        # every lane stands at the lock before one leaves it, so a lock that admits more shows
+        await until(
+            lambda: state["active"] + len(state["ran"]) + sum(map(queued, engine._locks.values())) >= 4,
+            "all four lanes at the lock",
+        )
         state["active"] -= 1
         state["ran"].append(env["DOP_LANE"])
         return ExecResult(0)
@@ -124,7 +129,7 @@ def test_different_modules_sharing_a_lock_share_its_semaphore(tmp_path: Path) ->
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         state["active"] += 1
         state["peak"] = max(state["peak"], state["active"])
-        await asyncio.sleep(0.05)
+        await until(lambda: state["peak"] >= 2, "two commands holding the lock")
         state["active"] -= 1
         state["calls"] += 1
         return ExecResult(0)

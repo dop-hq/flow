@@ -57,6 +57,7 @@ class SpawnCall:
     cwd: Path
     env: dict[str, str]
     withhold_credentials: list[str] | None
+    stdin: str | None = None
 
 
 @dataclass
@@ -78,6 +79,7 @@ class RecordingSpawner:
         env: dict[str, str],
         on_line: LineCallback | None = None,
         withhold_credentials: Sequence[str] | None = None,
+        stdin: str | None = None,
     ) -> ProcessResult:
         self.calls.append(
             SpawnCall(
@@ -85,6 +87,7 @@ class RecordingSpawner:
                 cwd=cwd,
                 env=dict(env),
                 withhold_credentials=None if withhold_credentials is None else list(withhold_credentials),
+                stdin=stdin,
             )
         )
         for n, line in enumerate(self.recording.lines):

@@ -160,9 +160,9 @@ def test_a_task_id_names_its_latest_run_and_a_wave_run_its_unit_run(tmp_path: Pa
 
 
 def test_the_actor_is_recorded_only_when_the_run_journaled_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import dopflow.cli
+    import dopflow.actor
 
-    monkeypatch.setattr(dopflow.cli, "git_actor", lambda repo: Actor(name="p", email="p@example.com"))
+    monkeypatch.setattr(dopflow.actor, "git_actor", lambda repo: Actor(name="p", email="p@example.com"))
     _run(tmp_path / "runs", "r1", "T-1")
     _run(tmp_path / "runs", "r2", "T-2", actor=True)
     assert _feedback(tmp_path, "r1", "--outcome", "ok").exit_code == 0

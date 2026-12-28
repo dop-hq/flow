@@ -6,7 +6,55 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ## [Unreleased]
 
+### Added
+
+- `dop board search <words>` and `dop board show <id>` let a running node, read-only ones included, read the board through the task provider.
+  `TaskProvider` gains the optional `list_done_tasks()`, which returns the new `DoneTasks` and which `backlog-md` and `yaml` implement, and `CONTRACT_VERSION` is `4.9` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.8` keep loading.
+  Migration: none.
+- A note paragraph that starts with `Author ruling` is a ruling, like one that starts with `Ruling` or `Operator`.
+  Migration: none.
+- `dop status` shows the node of a unit that waits for the quota of an account, the reason and when the wait ends, and `dop status --json` gains the optional `quota_wait` of such a unit.
+  Migration: none; the key is added to the rows.
+- The unit rows of `dop status --json` hold the `account`, `harness`, `model` and `effort` of the current attempt.
+  Migration: none; the keys are added to the rows.
+- `dop plan` and `dop run` take `--intake <field>=<value>` and `<field>!=<value>`, repeatable and comma-separated, which narrow the workflow's `intake:` by task fields and task metadata, with shell completion.
+  `run_started` journals them as `intake_filters`, and a continued run keeps them.
+  `RunStartedEvent` gains `intake_filters` and `CONTRACT_VERSION` is `4.8` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.7` keep loading.
+  Migration: none.
+- `dop session outline <run_id>` prints every attempt of a run, agent and exec steps alike, as one JSON outline of Input, Session and Output.
+  The `dop init` manifest and `examples/yard-tui.toml` open it on the key `L` of the Scheduler and Runs views.
+  Migration: add the action to an existing manifest.
+- Shell completion suggests task ids, waiting pool units, run ids, harnesses, `--prefer` values and `--route` parts, and `dop --install-completion` detects bash, zsh, fish and PowerShell.
+  `dopflow` requires `typer>=0.26`.
+  Migration: run `dop --install-completion` again to replace an installed bash or zsh script; until then an installed zsh script completes file names only.
+- `dop diff <run_id>` shows what a run has changed: its lane against the base of the run, or its landed commit.
+  The `dop init` manifest and `examples/yard-tui.toml` open it on the key `D` of the Scheduler view.
+  Migration: add the action to an existing manifest.
+- `WorkspaceProvider` gains the optional methods `lane_diff(lane, base_commit, base_name)` and `commit_diff(commit)`, and `dopflow.plugin` exports `LaneDiff` and `FileChange`.
+  `CONTRACT_VERSION` is `4.7` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.6` keep loading.
+- A workflow file may name a base with `extends` and state only what differs: mappings merge key by key, every other value replaces the base's.
+  A run journals the merged workflow (`workflow_file.extends` names the bases) and resumes on it.
+  `dop resume` finds such a run by the workflow file it started from, takes its name and pool from the journaled workflow, continues a wave run and then the runs outside a wave, and names each run of the file it left unfinished.
+  No command continues a run whose task a later run of the file completed, and `dop resume` holds a run outside a wave while an unfinished wave run of the file has a unit run that holds its task.
+  Migration: none; a workflow without `extends` loads as before, apart from the variable expansion below.
+- `max_concurrent` of an account and the counts under `locks` hold across every `dop` process of a machine, through one locked file per slot under `$XDG_STATE_HOME/dopflow/slots`, and `dop status` lists the slots in use by all runs.
+  `lock_waiting` and `lock_acquired` take the `kind` `account`, `dop status --json` gains `slots` and `accounts[].shared`, and the steps of a run get `DOP_RUN_ID`.
+  Migration: none; runs started side by side wait for each other where their counts were kept apart.
+
 ### Breaking
+
+- `tasks.options.board` and prompt paths expand `$NAME` and `${NAME}` from the environment, and an unset variable is an error.
+  A prompt value with whitespace outside its placeholders is text and is not expanded.
+  Migration: rename a board or prompt file whose path holds a literal `$` followed by a letter, `_` or `{`.
+
+- `dop reset` reads the workflow's task board to resolve the id, so it needs the workflow file.
+  Migration: run it where `workflow.yaml` is, or pass `--workflow`.
+
+- The journal gains the event `step_silent`, written while an agent or `exec` step has logged nothing for longer than `policy.silent_step_after_min` (default 20 minutes, 0 turns it off); an older dopflow cannot read a journal that holds it.
+  Migration: none for workflows and policies; a reader of `events.jsonl` that refuses unknown events must accept it.
+
+- The journal gains the events `lock_waiting` and `lock_acquired`, written around a wait for a `lock:`, for the turn to land on a target branch and for an account at `max_concurrent`, and `dop status --json` gains the optional `lock_wait` of a unit whose run waits; an older dopflow cannot read a journal that holds either event.
+  Migration: none for workflows and policies; a reader of `events.jsonl` that refuses unknown events must accept them.
 
 - The processes a runner or an `exec` command starts end with its node, also those that redirect their output.
   Migration: a command that leaves a service running for a later node starts it in a session of its own with its output redirected, such as `setsid my-server >server.log 2>&1 &`.
@@ -29,6 +77,66 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A scheduler and `dop run --only` leave an interrupted unit run of a wave to its wave run, where they took it up outside the wave.
+  Migration: none for workflows and journals.
+
+- `dop resume` of a run parked by `on_fail` `park: true` takes up every attempt the park left behind as it passes the failed step, so later `after` routes see the accounts of the called flow's agents, and a `goto` edge's `session` wins also for its target's first attempt since the resume.
+  Migration: none for workflows and journals.
+
+- After `dop resume` of a parked step or of a failed wave, a `switch` step that runs again chooses its flow from the new output, and its `when:` is evaluated, where the earlier attempt's `switch_taken` decided both.
+  Migration: none for workflows and journals.
+
+- An attempt that starts a new session, such as under `session: fresh` or after `resume_failed`, ends the use of the node's earlier session, so no later attempt or `dop resume` asks for it when the new session fails before the runner names it.
+  `node_started` of the fresh session after `resume_failed` has no `switch_mode`.
+  Migration: none for workflows and journals.
+
+- The agents of the example workflows and of the `dop init` starter read the failed step and its output (`{{failure.node}}`, `{{failure.error}}`).
+  In the pull request recipe a `pr view` that cannot be started, fails or answers without readable JSON, or a failed `git fetch`, parks the unit instead of starting an agent, and a merge conflict names its files.
+  Migration: a project made with `dop init` adds the "Failure to fix" section of the starter's `prompts/implement.md` to its own prompt.
+
+- The `pr_land.py` recipe's `collect` queues one pull request per board task and reports any further one as `not queued`.
+  It matches a task ID only in the pull request title or in a trailer line of the body, such as `Task: TASK-1` or `Dopflow: TASK-1 | <run id> | …`, and a mention never sets a task that is done or in review to `ready`.
+  Of several named tasks an unfinished one without a `pr:` label comes first, then `Task:` trailers, then the title in text order; a pull request is `not queued` when no task it names can take it.
+  Migration: name the task in the title or in a trailer; remove the old `pr:<nr>` label from a task to queue a replacement pull request.
+
+- `dop run --detach` and `dop resume --detach` start a wave workflow with `units.by: parent` or `label`, as they do without `--detach`.
+  A workflow without a pool is still refused for those, and the message names scheduler mode.
+  Migration: none for workflows and journals.
+
+- A `prompt` or `resume_prompt` value with a placeholder reads a file only inside the module's prompt directories or the folder its literal text before the first placeholder names; any other rendered value is sent as text, so task text cannot name a file elsewhere or stop a run with a path without access.
+  Migration: a workflow whose placeholder chooses a file elsewhere, such as `prompt: "{{task.prompt_path}}"` with an absolute path, moves the file into the workflow directory or writes the folder before the placeholder.
+
+- `pr-live` skips an event while the land branch has no pull request, where each such event was journaled as `notifier_failed`; every other forge failure is journaled as before.
+  Migration: a custom `DOP_FORGE_CMD` reports a branch without a pull request with exit code 1 and `no pull requests found for branch "<branch>"` on stderr, as `gh` does.
+
+- `dop run --only` and `dop reset` take any spelling of a task id the board knows, such as `task-7` for `TASK-7`, and name the task as the board spells it, so `dop resume`, `dop run --only` and a pending reset find the run.
+  `dop reset` refuses an id the board does not know.
+  Migration: close an interrupted run journaled under another spelling with `dop close <run-id>`, and run `dop reset` again for a reset recorded under one.
+
+- `session: resume` on a module continues the node's previous session when the node runs again, such as after a `goto` edge without `session`; a `session` on the edge wins over the module.
+  A node that moves to another harness or account no longer resumes a session of the one it left.
+  Migration: a module that sets `session: resume` now resumes on every later attempt and stays on its account; set `session: fresh` on the module or the edge for a new session.
+
+- `dop findings list` and `dop findings view --dump` print every cell and the `[filter=...]` footer literally, where a finding holding `[/login]` stopped the command with `MarkupError` and other bracketed text was dropped.
+  `dop` prints emoji codes as written, so `tests/test_a.py:100:` keeps its line number in `dop run`, `dop status` and every other command.
+  Migration: none for workflows and journals.
+
+- A prompt of 128 KiB or more starts its session: the `claude` and `agy` adapters pass it on stdin.
+  A session or `exec` command that fails on an operating system error, such as `Argument list too long`, ends its node with `node_failed`, so `on_fail` and the failure transition apply, where it stopped the run and left the task in progress.
+  Migration: none for workflows and journals; a resume of a run stopped this way runs the node again.
+- `CONTRACT_VERSION` is `4.6`: `ProcessSpawner` and `default_process_spawner` take an optional `stdin`, and `dopflow.plugin` exports `MAX_ARGUMENT_BYTES` and `fits_one_argument`.
+  Every bundled adapter in `packages/` declares `4.6`.
+  Migration: a custom `ProcessSpawner` handed to the `claude` or `agy` adapter accepts `stdin`; adapters built against `4.x` load unchanged.
+- An inline `prompt` or `resume_prompt` that renders too long for a file name, such as one holding a long task description, is sent as text under Python 3.12 and 3.13 too, where it stopped the run with `File name too long`.
+  Migration: none for workflows and journals.
+
+- A resumed or closed run is reported by its latest segment: the time between an interruption and `dop close` counts neither as duration nor as wall clock, a resumed run has no end or park of an earlier segment while it runs or after it was interrupted again, and `dop tail` follows it past the earlier `run_completed`.
+  Migration: none; existing journals report the corrected figures.
+
+- `dop findings collect` updates the records it already holds: a verdict given after the first collect is stored, and a finding no run leaves open any more is `resolved` and no longer offered as new.
+  `triage` stays as you set it.
+  Migration: none; the next collect updates the records of the runs it scans.
+
 - Only a continued session keeps the outputs it delivered.
   After a takeover, a restart or a fresh session in place of an unknown session id, the node counts the new session's outputs alone and fails when a required one is missing.
   Migration: none for workflows and journals.
@@ -36,6 +144,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - An error while a session's output is read, such as a full disk, ends the runner and its processes instead of leaving them editing the lane.
   An unexpected or malformed event line of the `claude` runner is skipped.
   An `exec` node ends with its command, also when a background process holds its output open.
+  Migration: none for workflows and journals.
+- A node cancelled while its runner or command starts ends the whole process group, not the first process alone.
   Migration: none for workflows and journals.
 - In a wave, a unit run that parks through `park_on_exit` or a spent `retry_on_exit` is set aside: the pool's other units start and land, a resume continues it after them, and the wave run parks once nothing else can run. An account limit beyond the wait still holds the pool.
   A kept unit lane brings the unit's own commits only: commits an earlier wave lane brought onto it are left out before the unit run starts (journaled `lane_commits_left_out`, the lane as it stood kept on `refs/dop/kept`), and a unit whose own work cannot be replayed without them fails, naming them.
@@ -67,7 +177,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - `dop status --json` gains `rows`, one per unit with its step, round, times, cost, note and detail lines, and `summary`; `detail` lists every step the run started with its cost, model and result, and a unit that waits for another one to land says so; `--watch` keeps it open and prints the object again as one line after each change. For a running wave `units` carry their titles, `waiting` lists the units its pools have not started, and `wave.status` is `running`.
 - `dop session said <run-id or session>` prints only what the agents wrote to be read, without tool calls and output, for every session of a run or for one, under its duration, cost, model, result and summary; `--newest-first` begins with what was said last.
   `run_started` journals `worktree`, the name of the run's folder, and `pool_started` and `pool_unit_added` journal the tasks' `titles`. Journals without them stay readable: `worktree` is `null` there and a waiting unit has no title.
-  `CONTRACT_VERSION` is `4.6` (backwards-compatible minor bump), and the bundled adapters declare it; adapters built against `4.0` to `4.5` keep loading.
+  `RunStartedEvent` gains `worktree` and `CONTRACT_VERSION` is `4.10` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.9` keep loading.
   The first view of the `yard-tui.toml` that `dop init` writes reads the stream. Migration: none; copy the view from `examples/yard-tui.toml` into an existing manifest to get it.
 
 - `RunRead` and `AttemptRead` gain an optional `last_event_at`: the time of the last event in the run's journal, and of the last event that belongs to the attempt. It tells a companion when a run whose process is gone stopped.

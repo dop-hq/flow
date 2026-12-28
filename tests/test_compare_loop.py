@@ -384,3 +384,26 @@ def test_the_collector_reads_feedback_and_compare(
     reviewed = out["compare"]["experiments"]["plan"]["arms"]["reviewed"]
     assert reviewed["feedback"]["causes"] == {"wiring": 1}
     assert "pdca" not in out
+
+
+def test_fixed_and_rejected_findings_are_counted_apart_per_arm(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    for n, (task, arm, verdicts) in enumerate(
+        [
+            ("T-1", "solo", ["fixed", "fixed", "rejected"]),
+            ("T-2", "solo", ["fixed"]),
+            ("T-3", "pair", ["rejected", "rejected"]),
+        ]
+    ):
+        j = EventJournal(runs / f"20260101-000{n}-aaaa")
+        j.append(RunStartedEvent(run_id=f"20260101-000{n}-aaaa", workflow="wf", entry="build", only_task=task))
+        findings = [{"id": f"F{i}", "body": "b", "severity": "low"} for i in range(len(verdicts))]
+        answers = [{"id": f"F{i}", "verdict": v} for i, v in enumerate(verdicts)]
+        for step, outputs in [("review", {"review.findings": findings}), ("implement", {"implement.verdicts": answers})]:
+            j.append(NodeStartedEvent(node_id=f"build/{step}", flow="build", step_id=step, node_type="agent",
+                                      task_id=task, harness="claude", account="seat-a", experiment="seats", arm=arm))
+            j.append(NodeCompletedEvent(node_id=f"build/{step}", task_id=task, outputs=outputs))
+        j.append(RunCompletedEvent(run_id=f"20260101-000{n}-aaaa", ok=True))
+    arms = compare(_journals(runs))["experiments"]["seats"]["arms"]
+    assert arms["solo"]["findings"] == {"fixed": 3, "rejected": 1}
+    assert arms["pair"]["findings"] == {"fixed": 0, "rejected": 2}

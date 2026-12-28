@@ -464,6 +464,49 @@ def test_collector_counts_only_unit_tasks_of_a_wave(tmp_path: Path, completed: b
     assert agg["cost_total_usd"] == (0.5 if completed else 0)
 
 
+@pytest.mark.parametrize(
+    ("unit_spans", "expected"),
+    [
+        ([(1, 2), (3, 4), (5, 6)], 1),
+        ([(1, 5), (2, 6), (3, 7)], 3),
+    ],
+    ids=["sequential", "overlapping"],
+)
+@pytest.mark.parametrize("wave_has_steps", [True, False])
+def test_max_parallel_runs_leaves_out_the_wave_run(
+    tmp_path: Path, unit_spans: list[tuple[int, int]], expected: int, wave_has_steps: bool
+) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+
+    def at(minute: int) -> str:
+        return f"2026-12-11T09:{minute:02d}:00+00:00"
+
+    wave_id = "20261211-0900-aaaa"
+    units = [f"TASK-{n}" for n in range(1, len(unit_spans) + 1)]
+    wave = EventJournal(runs_dir / wave_id)
+    wave.append(RunStartedEvent(run_id=wave_id, workflow="w", entry="wave", wave_units=units, ts=at(0)))
+    if wave_has_steps:
+        wave.append(NodeStartedEvent(node_id="wave/gate", step_id="gate", flow="wave", task_id=wave_id, node_type="exec"))
+        wave.append(NodeCompletedEvent(node_id="wave/gate", task_id=wave_id, node_type="exec"))
+    wave.append(RunCompletedEvent(run_id=wave_id, workflow="w", ok=True, ts=at(10)))
+    ids = [wave_id]
+    for n, (start, end) in enumerate(unit_spans):
+        run_id = f"20261211-090{n + 1}-bbbb"
+        unit = EventJournal(runs_dir / run_id)
+        unit.append(
+            RunStartedEvent(
+                run_id=run_id, workflow="w", entry="build", only_task=units[n], wave_run=wave_id, ts=at(start)
+            )
+        )
+        unit.append(RunCompletedEvent(run_id=run_id, workflow="w", ok=True, ts=at(end)))
+        ids.append(run_id)
+
+    runs = [collect.collect_run(runs_dir / i, REPO_ROOT, {}) for i in ids]
+
+    assert collect.summary(runs, REPO_ROOT)["max_parallel_runs"] == expected
+
+
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
     full_env = {**os.environ, **(env or {})}
     return subprocess.run(

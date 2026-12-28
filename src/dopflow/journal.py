@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import re
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Container, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field, TypeAdapter
 
 from dopflow.actor import Actor, git_actor
 from dopflow.jsonl import append_line, read_records
 from dopflow.ownership import OwnedElsewhere, run_lock
+from dopflow.plain_console import printable
 from dopflow.processes import process_identity
 from dopflow.protocols import TaskPark, TokenUsage
 from dopflow.schema import RouteOverride
@@ -28,6 +30,11 @@ from dopflow.unit_plan import LeftOut, Package, describe
 def utc_now_iso() -> str:
     """Current UTC timestamp in ISO-8601 (`...Z`)."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def epoch_utc(epoch: float) -> str:
+    """An epoch time as `utc_now_iso` writes one, to the microsecond."""
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def epoch_iso(epoch_s: int) -> str:
@@ -187,6 +194,9 @@ class SourceFile(BaseModel):
     path: str
     sha256: str
     copy_path: str
+    extends: list[str] | None = None
+    """The base files of a workflow with `extends`, nearest first; the copy then holds the merged
+    workflow, which a resume of the run runs."""
 
 
 class RunBase(BaseModel):
@@ -236,6 +246,8 @@ class RunStartedEvent(_BaseEvent):
     run_base: RunBase | None = None
     wave_units: list[str] | None = None
     wave_unit_tasks: dict[str, list[str]] | None = None
+    # the `--intake` clauses the run started with; a continued run keeps them. Absent without any
+    intake_filters: list[str] | None = None
     # the task `dop run --only` started this wave for; its pools take in no other unit
     wave_only: str | None = None
     wave_run: str | None = None
@@ -363,8 +375,10 @@ class MetCriteria(BaseModel):
 class UnitRunEndedEvent(_BaseEvent):
     """A pool's unit ended: `landed` tells whether it landed on the wave lane; `status` is `ok`,
     `failed`, `parked` (its task parked), `closed` (a person closed its unit run) or `not_started`
-    (it never started; `error` says why). A
-    unit run parked on an account limit has not ended: it journals `UnitRunParkedEvent` instead."""
+    (the pool does not run it; `error` says why). A continued wave ends a unit `not_started` when
+    later runs completed it (`unit_finish`); `run_id` then names its interrupted or closed unit
+    run, and an interrupted one stays open until `dop close`. A unit run parked on an account limit has not ended: it journals
+    `UnitRunParkedEvent` instead."""
 
     event: Literal["unit_run_ended"] = "unit_run_ended"
     node_id: str
@@ -484,6 +498,7 @@ class NodeStartedEvent(_BaseEvent):
     # `resume`: the follow-up `resume_prompt` went to the continued session; None: the full `prompt`
     # (a journal from before the follow-up reads as full)
     prompt_kind: Literal["resume"] | None = None
+    # `continue` and `park` keep the node's session, as does a start without a `harness`, see `starts_new_session`
     switch_mode: Literal["continue", "park", "takeover", "restart"] | None = None
     takeover_from: str | None = None
     # the enforcement the node runs under, from the same `confining()` and `withheld_credentials()`
@@ -502,6 +517,35 @@ class NodeStartedEvent(_BaseEvent):
     # the snapshot of the workspace a writing agent node's attempt started on, which a restart of the
     # attempt goes back to; None for any other node and a provider that restores no snapshot
     start_state: str | None = None
+
+
+class StepSilentEvent(_BaseEvent):
+    """A running agent or exec step has written nothing to its log for longer than
+    `policy.silent_step_after_min`; journaled once per silence. The step goes on."""
+
+    event: Literal["step_silent"] = "step_silent"
+    node_id: str
+    step_id: str
+    task_id: str | None = None
+    attempt: int
+    last_write: str
+    """When the log was last written, or when the step started running if it has written nothing."""
+    log_path: str
+    after_min: int
+
+    @property
+    def warning(self) -> str:
+        ref = attempt_ref(None, self.task_id, self.step_id, self.attempt)
+        return (
+            f"{ref} has written nothing since {self.last_write} (limit {self.after_min}m) "
+            f"· log {self.log_path}"
+        )
+
+
+def starts_new_session(harness: str | None, switch_mode: str | None) -> bool:
+    """Whether a `node_started` with `harness` and `switch_mode` ends the use of the node's earlier
+    session. One without a `harness` started no session."""
+    return harness is not None and switch_mode not in ("continue", "park")
 
 
 class SessionBoundEvent(_BaseEvent):
@@ -542,6 +586,46 @@ class NodeWaitingEvent(_BaseEvent):
     duration_ms: int = 0
     cmd: str | None = None  # rendered command of an exec attempt
     exit_code: int | None = None  # exit code of an exec attempt
+
+
+LockKind = Literal["lock", "land", "account"]
+"""`lock`: a named `lock:`; `land`: the turn of a unit run to land on its target branch."""
+
+
+class LockHolder(BaseModel):
+    """A run that holds a lock or a slot of an account, with its task and the node it is at; `node_id`
+    is None for a unit run that took its turn to land and runs no node yet. The run can be another
+    process's, of another runs directory."""
+
+    run_id: str
+    task_id: str | None = None
+    node_id: str | None = None
+
+
+class LockWaitingEvent(_BaseEvent):
+    """A node, or a landing (`node_id` is then the land flow), waits for the lock `lock`, held by
+    `holders`; journaled again when the holders change. With `kind` `account`, the node waits for a
+    slot of the account `lock` (several are joined by commas). `holders` is empty when another
+    process holds it and names no run. The wait comes before `node_started`."""
+
+    event: Literal["lock_waiting"] = "lock_waiting"
+    node_id: str
+    task_id: str | None = None
+    kind: LockKind
+    lock: str
+    """The lock's name, or for `land` the target branch."""
+    holders: list[LockHolder]
+
+
+class LockAcquiredEvent(_BaseEvent):
+    """The wait of the last `lock_waiting` ended: the node or landing holds the lock, or the node a
+    slot of the account `lock`."""
+
+    event: Literal["lock_acquired"] = "lock_acquired"
+    node_id: str
+    task_id: str | None = None
+    kind: LockKind
+    lock: str
 
 
 class NodeCompletedEvent(_BaseEvent):
@@ -762,7 +846,7 @@ class LoopEndedEvent(_BaseEvent):
     """An `on_findings` loop ended without taking its edge, with the findings it leaves open.
 
     `reason`: `no_blocking` (no finding at or above `min_severity`), `stagnation` (as many blocking
-    findings as the attempt before) or `max` (the edge was taken `max` times). `outcome` is `pass`
+    findings as the attempt before, whose findings the edge had sent back) or `max` (the edge was taken `max` times). `outcome` is `pass`
     when the flow goes on and `fail` when the loop fails it.
     """
 
@@ -1095,9 +1179,12 @@ WarningEvent = (
 JournalEvent = Annotated[
     RunStartedEvent
     | NodeStartedEvent
+    | StepSilentEvent
     | SessionBoundEvent
     | ToolDeniedEvent
     | NodeWaitingEvent
+    | LockWaitingEvent
+    | LockAcquiredEvent
     | NodeCompletedEvent
     | NodeSkippedEvent
     | RouteFallbackEvent
@@ -1287,6 +1374,8 @@ def format_event(
                 what += " (resumed)"
             if ev.route_override is not None:
                 what += f" · {ev.route_override.describe()}"
+            if ev.intake_filters:
+                what += f" · intake {','.join(ev.intake_filters)}"
             if runs_dir is not None:
                 what += f" · dir {runs_dir / ev.run_id}"
         case NodeStartedEvent():
@@ -1297,6 +1386,8 @@ def format_event(
                 what += f" · {state}"
             if ev.log_path:
                 what += f" · log {_run_relative(ev.log_path, runs_dir)}"
+        case StepSilentEvent():
+            what = f"{ev.node_id} {ev.warning}"
         case SessionBoundEvent():
             what = f"{ev.node_id} session {ev.session_id}"
         case ToolDeniedEvent():
@@ -1311,6 +1402,15 @@ def format_event(
                 what += f" ({ev.wait_seconds}s)"
             if ev.resets_at is not None:
                 what += f" · resets {epoch_iso(ev.resets_at)}"
+        case LockWaitingEvent():
+            what = f"{ev.node_id} {lock_wait_text(ev.kind, ev.lock, ev.holders)}"
+        case LockAcquiredEvent():
+            holds = {
+                "land": f"lands on '{ev.lock}'",
+                "lock": f"holds lock '{ev.lock}'",
+                "account": f"holds a slot of account '{ev.lock}'",
+            }
+            what = f"{ev.node_id} {holds[ev.kind]}"
         case NodeCompletedEvent():
             what = f"{ev.node_id} · {_usage(ev.tokens, ev.cost_usd, ev.duration_ms, ev.denials, ev.cost_usd_estimated)}"
             if ev.exit_code is not None:
@@ -1480,7 +1580,7 @@ def format_event(
 
 
 class StickyRoute(BaseModel):
-    """Harness/model binding of a node, kept across resumes (ADR-0001: never switch mid-session)."""
+    """Harness/model binding of a node's latest attempt, kept across resumes (ADR-0001: never switch mid-session)."""
 
     account: str | None = None
     harness: str
@@ -1531,6 +1631,8 @@ class NodeRecord(BaseModel):
     error: str | None = None
     end_kind: str | None = None
     edge_taken: bool = False
+    # the latest silence reported for this execution, until the node waits or ends
+    silent: StepSilentEvent | None = None
 
 
 def waiting_text(rec: NodeRecord) -> str:
@@ -1550,6 +1652,65 @@ def waiting_reason(state: RunState) -> str | None:
     return None
 
 
+def holders_text(holders: Sequence[LockHolder]) -> str:
+    """Each holding run with its task and node; `another process` when none is named."""
+    named = []
+    for holder in holders:
+        task = holder.task_id if holder.task_id != holder.run_id else None
+        detail = ", ".join(part for part in (task, holder.node_id) if part)
+        named.append(f"run {holder.run_id} ({detail})" if detail else f"run {holder.run_id}")
+    return "; ".join(named) or "another process"
+
+
+def lock_wait_text(kind: LockKind, lock: str, holders: Sequence[LockHolder]) -> str:
+    """What a wait for a lock or a slot shows: what it waits for and each run that holds it."""
+    waits = {
+        "land": f"waiting to land on '{lock}'",
+        "lock": f"waiting for lock '{lock}'",
+        "account": f"waiting for a slot of account '{lock}'",
+    }
+    return f"{waits[kind]} held by {holders_text(holders)}"
+
+
+class LockWait(BaseModel):
+    """The lock or account slot a run waits for now; `since` is when this wait began, whoever held it
+    then."""
+
+    kind: LockKind
+    lock: str
+    node_id: str
+    since: str
+    holders: list[LockHolder]
+
+    @property
+    def text(self) -> str:
+        return lock_wait_text(self.kind, self.lock, self.holders)
+
+
+class QuotaWait(BaseModel):
+    """The wait of a run for the quota of an account; `since` and `until`, the expected end, are epoch
+    seconds."""
+
+    node_id: str
+    reason: str
+    since: int
+    until: int
+
+
+def _quota_wait(ev: NodeWaitingEvent) -> QuotaWait | None:
+    """The quota wait `ev` opens, or None: a park of a failed step and a wait with neither a reset
+    time nor a duration (a full account, a parking exit code) wait for no quota."""
+    if ev.parks_step or (ev.resets_at is None and ev.wait_seconds is None):
+        return None
+    since = int(datetime.fromisoformat(ev.ts).timestamp())
+    return QuotaWait(
+        node_id=ev.node_id,
+        reason=printable(" ".join(ev.reason.split())),
+        since=since,
+        until=ev.resets_at if ev.resets_at is not None else since + (ev.wait_seconds or 0),
+    )
+
+
 class PendingThen(BaseModel):
     """A `goto … then:` jump that must happen once the goto target finishes."""
 
@@ -1565,6 +1726,8 @@ class RunState(BaseModel):
     workflow: str = ""
     entry: str = "build"
     only_task: str | None = None
+    # the `--intake` clauses of the run, from its `run_started`
+    intake_filters: list[str] = Field(default_factory=list)
     # a wave run's units as it started; None for any other run
     wave_units: list[str] | None = None
     # the tasks of each wave unit that holds several; a unit of one task is absent
@@ -1591,6 +1754,10 @@ class RunState(BaseModel):
     park: TaskPark | None = None
     resumes: int = 0
     nodes: dict[str, NodeRecord] = Field(default_factory=dict)
+    # the lock the run waits for, as its journal ends; a process that died leaves it standing
+    lock_wait: LockWait | None = None
+    # the quota the run waits for, as its journal ends; a process that died leaves it standing
+    quota_wait: QuotaWait | None = None
     node_order: list[str] = Field(default_factory=list)
     start_counts: dict[str, int] = Field(default_factory=dict)
     sticky_by_node: dict[str, StickyRoute] = Field(default_factory=dict)
@@ -1737,18 +1904,40 @@ def _add_record_cost(rec: NodeRecord, cost: float | None, estimated: float | Non
         rec.cost_usd_estimated = (rec.cost_usd_estimated or 0.0) + estimated
 
 
+def without_stale_loop_ends(events: list[JournalEvent]) -> list[JournalEvent]:
+    """`events` without each `loop_ended` of an attempt older than the last finished attempt of its
+    node: the later attempt's findings stand, so such an event says nothing about what is open."""
+    started: dict[str, int] = {}
+    finished: dict[str, int] = {}
+    kept: list[JournalEvent] = []
+    for ev in events:
+        if isinstance(ev, NodeStartedEvent):
+            started[node_key(ev.node_id, ev.task_id)] = ev.attempt
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
+            key = node_key(ev.node_id, ev.task_id)
+            finished[key] = started.get(key, 0)
+        elif isinstance(ev, LoopEndedEvent) and ev.attempt < finished.get(node_key(ev.node_id, ev.task_id), 0):
+            continue
+        kept.append(ev)
+    return kept
+
+
 def reconstruct_state(events: list[JournalEvent]) -> RunState:
     """Fold an append-only event stream into a `RunState`."""
     state = RunState()
     flow_sequences: dict[str, list[str]] = {}
     finished = False
+    # the attempt each node started last, and the nodes whose attempt has not ended
+    attempts: dict[str, int] = {}
+    unended: set[str] = set()
 
-    for ev in events:
+    for ev in without_stale_loop_ends(events):
         if isinstance(ev, RunStartedEvent):
             state.run_id = ev.run_id
             state.workflow = ev.workflow
             state.entry = ev.entry
             state.only_task = ev.only_task
+            state.intake_filters = ev.intake_filters or []
             state.wave_units = ev.wave_units
             state.wave_unit_tasks = ev.wave_unit_tasks
             state.unit_tasks = ev.unit_tasks
@@ -1760,8 +1949,13 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.resumes += 1
             finished = False
             state.status = "running"
+            state.lock_wait = None
+            state.quota_wait = None
             state.error = None
             state.closed_reason = None
+            # an end an earlier segment reached is not this segment's end
+            state.park = None
+            state.finished_at = None
             # each start warns about the engine it ran with; what a run did stays across starts
             state.warning_events = [
                 w
@@ -1805,6 +1999,14 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.node_order.append(key)
             state.start_counts[key] = state.start_counts.get(key, 0) + 1
 
+            # a start continues an attempt that has not ended, as in `build_replay_log`
+            continued = key in unended
+            if not continued and attempts.get(key) != ev.attempt:
+                state.sticky_by_node.pop(key, None)  # a new attempt has a route of its own
+            unended.add(key)
+            attempts[key] = ev.attempt
+            if state.quota_wait is not None and state.quota_wait.node_id == ev.node_id:
+                state.quota_wait = None
             if ev.harness and ev.model:
                 new_sticky = StickyRoute(
                     account=ev.account,
@@ -1816,11 +2018,12 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                     route=ev.route,
                     prefer=ev.prefer,
                 )
-                if ev.switch_mode in {"takeover", "restart"}:
+                if not continued or ev.switch_mode in {"takeover", "restart"}:
                     state.sticky_by_node[key] = new_sticky
-                    state.sessions_by_node.pop(key, None)
                 else:
                     state.sticky_by_node.setdefault(key, new_sticky)
+            if starts_new_session(ev.harness, ev.switch_mode):
+                state.sessions_by_node.pop(key, None)
             sticky = state.sticky_by_node.get(key)
             prev_rec = state.nodes.get(key)
             state.nodes[key] = NodeRecord(
@@ -1848,6 +2051,10 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             if pend is not None and pend.then == ev.step_id:
                 del state.pending_then[scope]
 
+        elif isinstance(ev, StepSilentEvent):
+            if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
+                rec.silent = ev
+
         elif isinstance(ev, SessionBoundEvent):
             key = node_key(ev.node_id, ev.task_id)
             state.sessions_by_node[key] = ev.session_id
@@ -1860,9 +2067,12 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 rec.denials += 1
 
         elif isinstance(ev, NodeWaitingEvent):
+            state.lock_wait = None  # it waits for something else now; a wait for a slot is journaled after
+            state.quota_wait = _quota_wait(ev)
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
                 rec.status = "waiting"
+                rec.silent = None
                 rec.waiting_reason = ev.reason
                 rec.resets_at = ev.resets_at
                 rec.tokens += ev.tokens
@@ -1870,8 +2080,26 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 _add_record_cost(rec, ev.cost_usd, ev.cost_usd_estimated)
                 rec.duration_ms += ev.duration_ms
 
+        elif isinstance(ev, LockWaitingEvent):
+            state.quota_wait = None
+            prev = state.lock_wait
+            same = prev is not None and (prev.kind, prev.lock, prev.node_id) == (ev.kind, ev.lock, ev.node_id)
+            state.lock_wait = LockWait(
+                kind=ev.kind,
+                lock=ev.lock,
+                node_id=ev.node_id,
+                since=prev.since if prev is not None and same else ev.ts,
+                holders=ev.holders,
+            )
+
+        elif isinstance(ev, LockAcquiredEvent):
+            state.lock_wait = None
+
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
+            unended.discard(node_key(ev.node_id, ev.task_id))
+            if state.quota_wait is not None and state.quota_wait.node_id == ev.node_id:
+                state.quota_wait = None
             rec = state.nodes.get(node_key(ev.node_id, ev.task_id))
             if rec is not None:
                 rec.tokens += ev.tokens
@@ -1886,6 +2114,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                     state.total_denials += ev.denials - rec.denials
                     rec.denials = ev.denials
                 rec.outputs = dict(ev.outputs)
+                rec.silent = None
                 if isinstance(ev, NodeCompletedEvent):
                     rec.status = "completed"
                     rec.error = None
@@ -1936,6 +2165,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, RunCompletedEvent):
             finished = True
+            state.lock_wait = None
+            state.quota_wait = None
             # each `run_completed` carries the run's whole duration, earlier segments included
             state.duration_ms = ev.duration_ms
             state.status = "completed" if ev.ok else "parked" if ev.park is not None else "failed"
@@ -1956,6 +2187,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, RunClosedEvent):
             finished = True
+            state.lock_wait = None
+            state.quota_wait = None
             state.status = "closed"
             state.closed_reason = ev.reason
             state.finished_at = ev.ts
@@ -1975,6 +2208,8 @@ class ExecutionRecord(BaseModel):
     task_id: str | None = None
     route: StickyRoute | None = None
     session_id: str | None = None
+    new_session: bool = False
+    """A start of this execution left the node's earlier session behind."""
     log_path: str | None = None
     prompt_kind: Literal["resume"] | None = None
     """`resume` when the execution's latest start sent the follow-up `resume_prompt`."""
@@ -1998,6 +2233,10 @@ class ExecutionRecord(BaseModel):
     resume passes it by and runs the node again."""
     spent_rounds: dict[str, int] = Field(default_factory=dict)
     """A superseded execution only: the edge rounds taken up to the park, which stay spent."""
+    park: int | None = None
+    """A superseded execution only: the index in `ReplayLog.parks` of the park that superseded it."""
+    module: str | None = None
+    """The module the execution runs; None for a step without one."""
     retried: bool = False
     """This execution's failure ended a wave run that was resumed: the next one runs it again."""
 
@@ -2028,13 +2267,17 @@ class ReplayLog(BaseModel):
     """
 
     executions: dict[str, list[ExecutionRecord]] = Field(default_factory=dict)
+    parks: list[list[tuple[str, int]]] = Field(default_factory=list)
+    """Per park on a step, the `(node key, attempt)` of every execution it superseded, in start order."""
     edge_counts: dict[str, int] = Field(default_factory=dict)
     initial_edge_counts: dict[str, int] = Field(default_factory=dict)
     switches: dict[str, list[SwitchTakenEvent]] = Field(default_factory=dict)
+    """The `switch_taken` events per node key, in the order the walk decided them."""
     whens: dict[str, list[WhenEvaluatedEvent]] = Field(default_factory=dict)
-    """The `when_evaluated` events per `when_key`, in the order the walk decided them. Those of a
-    superseded or retried execution that were decided after it started are left out: its next attempt
-    decides anew."""
+    """The `when_evaluated` events per `when_key`, in the order the walk decided them.
+
+    `switches` and `whens` leave out the decisions of a task taken after a superseded or retried
+    execution of it started: its next attempt decides anew."""
 
     def rerun_attempts(self, key: str, attempt: int) -> list[int]:
         """The failed attempts directly before attempt `attempt` of `key` that it runs again, in
@@ -2044,18 +2287,6 @@ class ReplayLog(BaseModel):
         while 1 < first <= len(history) + 1 and history[first - 2].retried:
             first -= 1
         return list(range(first, attempt))
-
-    def last_session(self, key: str) -> str | None:
-        for rec in reversed(self.executions.get(key, [])):
-            if rec.session_id:
-                return rec.session_id
-        return None
-
-    def first_route(self, key: str) -> StickyRoute | None:
-        for rec in self.executions.get(key, []):
-            if rec.route is not None:
-                return rec.route
-        return None
 
 
 def when_key(node_id: str, task_id: str | None, edge: str | None) -> str:
@@ -2147,7 +2378,8 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     last_ended: ExecutionRecord | None = None  # the execution that terminated last
     failing: ExecutionRecord | None = None  # the failed execution that ended the run
     started: list[ExecutionRecord] = []  # every execution, in start order
-    decided: list[tuple[int, WhenEvaluatedEvent]] = []  # every decision, with how many executions had started
+    # every `when:` and switch decision, with how many executions had started
+    decided: list[tuple[int, WhenEvaluatedEvent | SwitchTakenEvent]] = []
 
     def forget_decisions_after(execution: ExecutionRecord) -> None:
         first = next(i for i, rec in enumerate(started) if rec is execution)
@@ -2158,10 +2390,16 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
             parked = log.executions.get(node_key(ev.node_id, ev.task_id))
             if parked:
                 first = next(i for i, rec in enumerate(started) if rec is parked[-1])
+                members: list[tuple[str, int]] = []
                 for rec in started[first:]:
                     if rec.task_id == ev.task_id:
                         rec.superseded = True
                         rec.spent_rounds = dict(log.edge_counts)
+                        rec.park = len(log.parks)
+                        key = node_key(rec.node_id, rec.task_id)
+                        attempt = next(n for n, other in enumerate(log.executions[key], 1) if other is rec)
+                        members.append((key, attempt))
+                log.parks.append(members)
                 forget_decisions_after(parked[-1])
         elif isinstance(ev, RunCompletedEvent):
             failing = last_ended if not ev.ok and last_ended is not None and last_ended.terminal == "failed" else None
@@ -2196,20 +2434,23 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                     execs[-1].reopen()
             if execs and execs[-1].terminal is None:
                 # a restart of an interrupted execution continues it (or takes it over)
-                if ev.switch_mode in {"takeover", "restart"} and route is not None:
-                    execs[-1].route = route
+                if starts_new_session(ev.harness, ev.switch_mode):
+                    execs[-1].new_session = True
                     execs[-1].session_id = None
-                elif execs[-1].route is None:
+                if execs[-1].route is None or (ev.switch_mode in {"takeover", "restart"} and route is not None):
                     execs[-1].route = route
                 if ev.log_path:
                     execs[-1].log_path = ev.log_path
-                execs[-1].prompt_kind = ev.prompt_kind
+                if ev.harness:
+                    execs[-1].prompt_kind = ev.prompt_kind
                 continue
             execs.append(
                 ExecutionRecord(
                     node_id=ev.node_id,
                     task_id=ev.task_id,
+                    module=ev.module,
                     route=route,
+                    new_session=starts_new_session(ev.harness, ev.switch_mode),
                     log_path=ev.log_path,
                     prompt_kind=ev.prompt_kind,
                 )
@@ -2246,12 +2487,13 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
         elif isinstance(ev, EdgeTakenEvent):
             ck = f"{node_key(ev.node_id, ev.task_id)}:{ev.edge}"
             log.edge_counts[ck] = max(log.edge_counts.get(ck, 0), ev.count)
-        elif isinstance(ev, SwitchTakenEvent):
-            log.switches.setdefault(node_key(ev.node_id, ev.task_id), []).append(ev)
-        elif isinstance(ev, WhenEvaluatedEvent):
+        elif isinstance(ev, SwitchTakenEvent | WhenEvaluatedEvent):
             decided.append((len(started), ev))
     for _, ev in decided:
-        log.whens.setdefault(when_key(ev.node_id, ev.task_id, ev.edge), []).append(ev)
+        if isinstance(ev, SwitchTakenEvent):
+            log.switches.setdefault(node_key(ev.node_id, ev.task_id), []).append(ev)
+        else:
+            log.whens.setdefault(when_key(ev.node_id, ev.task_id, ev.edge), []).append(ev)
     for execs in log.executions.values():
         if execs and execs[-1].retried:  # the rerun has not started yet
             execs.append(execs[-1].retry())
@@ -2527,16 +2769,20 @@ class EventJournal:
 
 def kept_lane_tasks(runs_dir: Path, *, exclude_run: str | None = None) -> dict[str, list[str]]:
     """Per unit, the tasks whose pass an earlier unit run ended ok and that have not landed since:
-    their change sits on the unit's kept lane. Closed unit runs and `exclude_run` do not count."""
+    their change sits on the unit's kept lane. A closed unit run keeps none, but what it landed
+    counts (`unended_landed_tasks`). `exclude_run` does not count."""
     passed: dict[str, list[str]] = {}
     landed: set[str] = set()
     for journal in list_run_journals(runs_dir):
         if journal.run_id == exclude_run:
             continue
         state = journal.reconstruct()
-        if state.wave_run is None or state.only_task is None or state.status == "closed":
+        if state.wave_run is None or state.only_task is None:
             continue
         landed.update(state.landed_tasks)
+        landed.update(unended_landed_tasks(runs_dir, journal, state))
+        if state.status == "closed":
+            continue
         for task_id in state.passed_tasks:
             if task_id not in passed.setdefault(state.only_task, []):
                 passed[state.only_task].append(task_id)
@@ -2556,14 +2802,33 @@ def kept_lane_met_criteria(
         if journal.run_id == exclude_run:
             continue
         state = journal.reconstruct()
-        if state.wave_run is None or state.only_task != unit_id or state.status == "closed":
+        if state.wave_run is None or state.only_task != unit_id:
             continue
-        for tid in state.landed_tasks:
+        landed = {*state.landed_tasks, *unended_landed_tasks(runs_dir, journal, state)}
+        for tid in landed:
             verdicts.pop(tid, None)
+        if state.status == "closed":
+            continue
         for tid in state.passed_tasks:
-            if tid in wanted and tid not in state.landed_tasks:
+            if tid in wanted and tid not in landed:
                 verdicts[tid] = state.met_criteria.get(tid, MetCriteria())
     return {tid: v for tid, v in verdicts.items() if v.ac or v.dod}
+
+
+def unended_landed_tasks(runs_dir: Path, journal: EventJournal, state: RunState) -> list[str]:
+    """The tasks that the unit run of `journal`, in state `state`, landed without naming them in a
+    `run_completed`: a person closed it, or its wave left it open (`unit_finish`). Its passes that
+    landed count once its wave run completed, unless that skipped its land flow (`land_skipped`),
+    so that they never reached the base. Empty for every other run."""
+    if state.wave_run is None or state.status not in ("closed", "interrupted"):
+        return []
+    landed = landed_passes(journal)
+    if not landed:
+        return []
+    wave = EventJournal(runs_dir / state.wave_run)
+    if wave.reconstruct().status != "completed" or any(isinstance(ev, LandSkippedEvent) for ev in wave.read_events()):
+        return []
+    return landed
 
 
 def wave_lane_heads(runs_dir: Path, unit_id: str, *, exclude_run: str | None = None) -> tuple[list[str], list[str]]:
@@ -2611,31 +2876,42 @@ def _ts_ms(ts: str) -> int:
 def run_segments_ms(events: list[JournalEvent]) -> list[int]:
     """Duration of each segment of a run: a segment runs from a `run_started` (the first or a
     resume) to the segment's `run_completed`, or else to the last event journaled before the next
-    `run_started` or the journal's end (an interruption leaves no event of its own)."""
+    `run_started`, a `run_closed` or the journal's end (an interruption leaves no event of its own,
+    and closing a run is no work of it)."""
     segments: list[int] = []
     start: str | None = None
     end: str | None = None
-    closed = False
+    ended = False
     for ev in events:
         if isinstance(ev, RunStartedEvent):
             if start is not None and end is not None:
                 segments.append(max(0, _ts_ms(end) - _ts_ms(start)))
-            start, end, closed = ev.ts, ev.ts, False
-        elif start is not None and not closed:
-            end = ev.ts
-            closed = isinstance(ev, RunCompletedEvent)
+            start, end, ended = ev.ts, ev.ts, False
+        elif start is not None and not ended:
+            if isinstance(ev, RunClosedEvent):
+                ended = True
+            else:
+                end = ev.ts
+                ended = isinstance(ev, RunCompletedEvent)
     if start is not None and end is not None:
         segments.append(max(0, _ts_ms(end) - _ts_ms(start)))
     return segments
 
 
 def run_wall_clock_ms(events: list[JournalEvent]) -> int:
-    """Wall-clock from the run's first `run_started` to its last `run_completed` (or last event)."""
+    """Wall-clock from the run's first `run_started` to the `run_completed` of its latest segment,
+    or else, while that segment runs or after it was interrupted, to the last event before its
+    `run_closed`, if it has one."""
     starts = [ev.ts for ev in events if isinstance(ev, RunStartedEvent)]
     if not starts:
         return 0
-    ends = [ev.ts for ev in events if isinstance(ev, RunCompletedEvent)] or [events[-1].ts]
-    return max(0, _ts_ms(ends[-1]) - _ts_ms(starts[0]))
+    latest = next(ev for ev in reversed(events) if isinstance(ev, RunStartedEvent | RunCompletedEvent))
+    if isinstance(latest, RunCompletedEvent):
+        end = latest.ts
+    else:
+        close = next((i for i, ev in enumerate(events) if isinstance(ev, RunClosedEvent)), len(events))
+        end = events[close - 1].ts
+    return max(0, _ts_ms(end) - _ts_ms(starts[0]))
 
 
 def _first_event_ts(events_path: Path) -> str:
@@ -2845,26 +3121,342 @@ def find_run_to_follow(
     return latest, []
 
 
-def current_node(state: RunState) -> str | None:
-    """The node id a run is at: the last started node not yet completed or failed, else the last
-    node started; None before any node started."""
+def current_record(state: RunState) -> NodeRecord | None:
+    """The record of the node a run is at: the last started node not yet completed or failed, else
+    the last node started; None before any node started. A node a loop back left behind has no
+    record and does not count."""
     records = [state.nodes[key] for key in state.node_order if key in state.nodes]
     for rec in reversed(records):
         if rec.status not in ("completed", "failed"):
-            return rec.node_id
-    return records[-1].node_id if records else None
+            return rec
+    return records[-1] if records else None
 
 
-def find_resumable_run(
-    runs_dir: Path, *, workflow: str, only_task: str | None
-) -> EventJournal | None:
-    """The newest interrupted run of the same `(workflow, only_task)`."""
+def current_node(state: RunState) -> str | None:
+    """The node id of `current_record`."""
+    rec = current_record(state)
+    return rec.node_id if rec else None
+
+
+def extends_run_file(events: Sequence[JournalEvent]) -> str | None:
+    """The path of the workflow file the run of `events` started from, when that file had `extends`;
+    None for a run of a single-file workflow."""
+    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    source = first.workflow_file if first is not None else None
+    return source.path if source is not None and source.extends is not None else None
+
+
+def run_of_workflow(
+    journal: EventJournal, state: RunState, *, workflow: str, path: Path | None, any_name: bool = False
+) -> bool:
+    """Whether the run of `journal` is one of the workflow named `workflow` in the file at `path`.
+
+    A run started with `extends` belongs to the file it started from, any other to its workflow
+    name. With `any_name`, as for `dop resume`, a run of the file counts whatever name it started
+    under; else it must have that name too. Without a `path`, the name alone decides."""
+    started_from = extends_run_file(journal.read_events()) if path is not None else None
+    if path is None or started_from is None:
+        return state.workflow == workflow
+    return started_from == str(path.resolve()) and (any_name or state.workflow == workflow)
+
+
+def awaits_resume(state: RunState) -> bool:
+    """Whether `dop resume` has something left to do on the run: it is interrupted, or a failed wave run."""
+    return state.status == "interrupted" or (state.status == "failed" and state.wave_units is not None)
+
+
+def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
+    """The id of a run that started from the same workflow file after the run of `journal` and
+    completed its task (`finished_by_later_runs`), so that `dop resume` does not continue that one;
+    None when there is none."""
+    task = journal.reconstruct().only_task
+    if task is None:
+        return None
+    return finished_by_later_runs(runs_dir, journal, [task]).get(task)
+
+
+def finished_by_later_runs(
+    runs_dir: Path, journal: EventJournal, tasks: Collection[str], *, since: str | None = None
+) -> dict[str, str]:
+    """For each of `tasks` that a run completed which started from the same workflow file after the
+    run of `journal`, and after the time `since` when given, the id of the first such run.
+
+    A run outside a wave that completed has completed its own task. A unit run completes tasks,
+    whatever the id of its unit: those it landed, also from a kept lane and also when it failed or
+    parked afterwards, and once it completed those whose pass ended ok, so never a task its `split` left
+    out. It counts once its wave run completed. A unit run its wave ended without, one a person
+    closed or one left open, completes what `unended_landed_tasks` names. Runs of a
+    single-file workflow finish nothing."""
+    path = extends_run_file(journal.read_events())
+    if path is None:
+        return {}
+    found: dict[str, str] = {}
+    wanted = set(tasks)
+    journals = list_run_journals(runs_dir)
+    index = next((i for i, j in enumerate(journals) if j.run_id == journal.run_id), len(journals))
+    for later in journals[index + 1 :]:
+        if not wanted - found.keys():
+            break
+        state = later.reconstruct()
+        if state.wave_run is None:
+            completed = [state.only_task] if state.status == "completed" else []
+        else:
+            passed = state.passed_tasks if state.status == "completed" else []
+            completed = [*state.landed_tasks, *passed, *unended_landed_tasks(runs_dir, later, state)]
+        done = [t for t in completed if t is not None and t in wanted and t not in found]
+        if not done:
+            continue
+        events = later.read_events()
+        if extends_run_file(events) != path or (since is not None and _ts_ms(events[0].ts) <= _ts_ms(since)):
+            continue
+        if state.wave_run is not None and EventJournal(runs_dir / state.wave_run).reconstruct().status != "completed":
+            continue
+        found.update({task: later.run_id for task in done})
+    return found
+
+
+def finished_note(finished: dict[str, str]) -> str:
+    """Which run completed which task, from `finished_by_later_runs`, as a sentence part."""
+    by_run: dict[str, list[str]] = {}
+    for task, run_id in finished.items():
+        by_run.setdefault(run_id, []).append(task)
+    return " and ".join(f"run {run_id} completed {', '.join(tasks)}" for run_id, tasks in by_run.items())
+
+
+class UnitFinish(NamedTuple):
+    """What later runs completed of a wave unit: `by` names per task the run that did, and `left`
+    lists the tasks nothing completed, neither those runs nor the unit itself by landing them."""
+
+    by: dict[str, str]
+    left: list[str]
+
+    @property
+    def overtaken(self) -> bool:
+        """Whether later runs completed all the unit still had to do, so it is not run again."""
+        return bool(self.by) and not self.left
+
+
+def unit_finish(
+    runs_dir: Path,
+    journal: EventJournal,
+    tasks: Collection[str],
+    *,
+    landed: Collection[str] = (),
+    since: str | None = None,
+    unit_id: str = "",
+    kept: Collection[str] = (),
+) -> UnitFinish:
+    """What runs after the run of `journal` (and after `since`) completed of the unit of `tasks`,
+    of which `landed` reached the wave lane already (`finished_by_later_runs`).
+
+    `kept` are the tasks on the kept lane of the unit `unit_id`, the unit's to land as well. For
+    one not among `tasks`, the runs after the unit run whose pass put it on the lane count."""
+    by = finished_by_later_runs(runs_dir, journal, tasks, since=since)
+    mates = [t for t in kept if t not in tasks]
+    for mate in mates:
+        passed = _passing_unit_run(runs_dir, unit_id, mate)
+        if passed is not None:
+            by.update(finished_by_later_runs(runs_dir, passed, [mate]))
+    return UnitFinish(by, [t for t in [*tasks, *mates] if t not in by and t not in landed])
+
+
+def _passing_unit_run(runs_dir: Path, unit_id: str, task_id: str) -> EventJournal | None:
+    """The newest unit run of the unit `unit_id` whose pass of `task_id` its kept lane carries
+    (`kept_lane_tasks`): a closed one keeps none."""
+    for journal in reversed(list_run_journals(runs_dir)):
+        state = journal.reconstruct()
+        unit_run = state.wave_run is not None and state.only_task == unit_id
+        if unit_run and state.status != "closed" and task_id in state.passed_tasks:
+            return journal
+    return None
+
+
+def unit_run_finish(
+    runs_dir: Path,
+    journal: EventJournal,
+    wave_events: list[JournalEvent],
+    *,
+    kept: Callable[[], dict[str, list[str]]] | None = None,
+) -> UnitFinish:
+    """`unit_finish` for the interrupted or closed unit run of `journal` of the wave of
+    `wave_events`, an interrupted one staying open until `dop close`: of the tasks of its unit,
+    without those its `split` left out, since it started. While its wave can still continue it
+    (the wave run `awaits_resume` and has not ended the unit run), it also has to land the tasks
+    its unit's kept lane carries, which `kept` (`kept_lane_tasks`, read here by default) lists."""
+    state = journal.reconstruct()
+    out = {entry.task for entry in state.left_out}
+    tasks = [t for t in _unit_run_tasks(wave_events, journal, state) if t not in out]
+    mates: list[str] = []
+    if (
+        state.status == "interrupted"  # a closed one lands nothing more
+        and state.wave_run is not None
+        and not any(isinstance(ev, UnitRunEndedEvent) and ev.run_id == journal.run_id for ev in wave_events)
+        and awaits_resume(EventJournal(runs_dir / state.wave_run).reconstruct())
+    ):
+        lanes = kept() if kept is not None else kept_lane_tasks(runs_dir)
+        mates = [t for t in lanes.get(state.only_task or "", []) if t not in out]
+    return unit_finish(
+        runs_dir, journal, tasks, landed=landed_passes(journal), unit_id=state.only_task or "", kept=mates
+    )
+
+
+def _unit_run_tasks(wave_events: list[JournalEvent], journal: EventJournal, unit: RunState) -> list[str]:
+    """The tasks of the unit run of `journal`, in state `unit`, of the wave of `wave_events`."""
+    if unit.unit_tasks:
+        return list(unit.unit_tasks)
+    # a unit run of one task names it as its run's task, whatever its unit holds by now
+    first = next((ev for ev in journal.read_events() if isinstance(ev, RunStartedEvent)), None)
+    if first is not None and first.task is not None:
+        return [first.task.id]
+    # a journal without that: its pool names the task, when the unit has another id
+    unit_id = unit.only_task or ""
+    pools = dict.fromkeys(ev.node_id for ev in wave_events if isinstance(ev, PoolStartedEvent))
+    named = [t for nid in pools for p in pool_passes(wave_events, nid) for t in p.unit_tasks.get(unit_id, [])]
+    return list(dict.fromkeys(named)) or [unit_id]
+
+
+def landed_passes(journal: EventJournal) -> list[str]:
+    """The tasks whose pass the run of `journal` landed, also when it wrote no `run_completed`."""
+    return [ev.task_id for ev in journal.read_events() if isinstance(ev, PassEndedEvent) and ev.landed]
+
+
+class RunHold(NamedTuple):
+    """Why an unfinished run is not continued: the run `run_id` completed its task after it
+    (`overtaken`), or `run_id` is the unfinished wave run it waits for. `note` says which run
+    completed which task, for an overtaken run."""
+
+    run_id: str
+    overtaken: bool
+    note: str = ""
+
+
+def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold | None:
+    """Which unfinished run may be continued: why the run of `journal` may not, None when it may.
+
+    A run that a later one overtook (`overtaking_run`) is never continued. With `resume`, as for
+    `dop resume`, which continues wave runs and runs outside a wave in one go, a run outside a wave
+    also waits while an unfinished wave run of the same workflow file has a unit run that holds its
+    task (`_held_by_unit_run`): that unit run may yet complete it. A unit run is overtaken once
+    later runs completed all its unit had left to do (`unit_run_finish`), and never waits. Wave runs
+    and runs of a single-file workflow are never held."""
+    state = journal.reconstruct()
+    task = state.only_task
+    path = extends_run_file(journal.read_events())
+    if task is None or path is None:
+        return None
+    if state.wave_run is not None:
+        finish = unit_run_finish(runs_dir, journal, EventJournal(runs_dir / state.wave_run).read_events())
+        if not finish.overtaken:
+            return None
+        return RunHold(next(iter(finish.by.values())), overtaken=True, note=finished_note(finish.by))
+    later = overtaking_run(runs_dir, journal)
+    if later is not None:
+        return RunHold(later, overtaken=True, note=finished_note({task: later}))
+    if not resume:
+        return None
+    # each reads many journals, so once per call and only when asked for
+    kept = functools.cache(lambda: kept_lane_tasks(runs_dir))
+
+    @functools.cache
+    def unfinished_wave(run_id: str) -> list[JournalEvent] | None:
+        wave = EventJournal(runs_dir / run_id)
+        wave_state = wave.reconstruct()
+        if wave_state.wave_units is None or not awaits_resume(wave_state):
+            return None
+        events = wave.read_events()
+        return events if extends_run_file(events) == path else None
+
+    for other in reversed(list_run_journals(runs_dir)):
+        unit = other.reconstruct()
+        if unit.wave_run is None:
+            continue
+        wave_events = unfinished_wave(unit.wave_run)
+        if wave_events is None or not _held_by_unit_run(task, wave_events, other, unit, kept):
+            continue
+        # a unit run its wave does not continue holds only what it landed
+        if (
+            unit.status == "interrupted"
+            and task not in landed_passes(other)
+            and unit_run_finish(runs_dir, other, wave_events, kept=kept).overtaken
+        ):
+            continue
+        return RunHold(unit.wave_run, overtaken=False)
+    return None
+
+
+def _held_by_unit_run(
+    task: str,
+    wave_events: list[JournalEvent],
+    journal: EventJournal,
+    unit: RunState,
+    kept: Callable[[], dict[str, list[str]]],
+) -> bool:
+    """Whether the unit run of `journal`, in state `unit`, of the wave of `wave_events` holds `task`.
+
+    Open or completed, it holds the tasks of its unit without those its `split` left out, and the
+    ones its unit's kept lane carries, which `kept` (`kept_lane_tasks`) lists. Failed or parked
+    (`task.park`), it holds what it landed; closed, the tasks whose pass landed."""
+    unit_id = unit.only_task
+    if unit_id is None:
+        return False
+    if unit.status == "closed":
+        return task in landed_passes(journal)
+    if unit.status in ("failed", "parked"):
+        return task in unit.landed_tasks
+    if unit.status not in ("interrupted", "completed"):
+        return False
+    if task in unit.passed_tasks or task in unit.landed_tasks:
+        return True
+    if task in _unit_run_tasks(wave_events, journal, unit) and task not in {entry.task for entry in unit.left_out}:
+        return True
+    return task in kept().get(unit_id, [])
+
+
+def resumable_runs(
+    runs_dir: Path,
+    *,
+    workflow: str,
+    workflow_path: Path | None = None,
+    resume: bool = False,
+    in_wave: bool = False,
+    tasks: Container[str | None] | None = None,
+    waiting: bool = False,
+) -> Iterator[tuple[EventJournal, RunState]]:
+    """The interrupted runs of the workflow (`run_of_workflow`) that may be continued (`run_hold`),
+    newest first, each with its state; with `tasks`, those of these tasks alone. With `resume`, as
+    for `dop resume`, a run may have started under another name of its file. They are runs outside
+    a wave, or with `in_wave`, for the preview of a workflow with a pool, wave runs and unit runs,
+    which only their wave run continues. With `waiting`, a run that waits for a wave run counts
+    too."""
     for journal in reversed(list_run_journals(runs_dir)):
         state = journal.reconstruct()
         if (
             state.status == "interrupted"
-            and state.workflow == workflow
-            and state.only_task == only_task
+            and (state.wave_run is not None or state.wave_units is not None) == in_wave
+            and (tasks is None or state.only_task in tasks)
+            and run_of_workflow(journal, state, workflow=workflow, path=workflow_path, any_name=resume)
+            and ((hold := run_hold(runs_dir, journal, resume=resume)) is None or (waiting and not hold.overtaken))
         ):
-            return journal
-    return None
+            yield journal, state
+
+
+def find_resumable_run(
+    runs_dir: Path,
+    *,
+    workflow: str,
+    only_task: str | None,
+    workflow_path: Path | None = None,
+    resume: bool = False,
+    in_wave: bool = False,
+) -> EventJournal | None:
+    """The newest run of `only_task` that may be continued (`resumable_runs`); with `in_wave` and no
+    task, the wave run."""
+    runs = resumable_runs(
+        runs_dir,
+        workflow=workflow,
+        workflow_path=workflow_path,
+        resume=resume,
+        in_wave=in_wave,
+        tasks=(only_task,),
+    )
+    return next((journal for journal, _ in runs), None)

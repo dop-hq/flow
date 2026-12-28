@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import yaml
 from typer.testing import CliRunner
+from waits import BOUND_S, until
 
 from dopflow.cli import app
 from dopflow.engine import ExecResult, StepEngine
@@ -99,10 +100,14 @@ async def _ok_exec(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
 
 
 class Sessions:
-    """Fake claude sessions: count calls per task and the peak of sessions running at once."""
+    """Fake claude sessions: count calls per task and the peak of sessions running at once, and
+    hold each until `together` of them ran at once."""
 
-    def __init__(self, *, delay: float = 0.02, fail: set[str] | None = None, crash: set[str] | None = None) -> None:
+    def __init__(
+        self, *, delay: float = 0.02, fail: set[str] | None = None, crash: set[str] | None = None, together: int = 1
+    ) -> None:
         self.delay = delay
+        self.together = together
         self.fail = fail or set()
         self.crash = crash or set()
         self.calls: list[SessionRequest] = []
@@ -118,6 +123,7 @@ class Sessions:
         try:
             if unit in self.hooks:
                 await self.hooks[unit](req)
+            await until(lambda: self.peak >= self.together, f"{self.together} sessions at once")
             await asyncio.sleep(self.delay)
             if unit in self.crash:
                 raise RuntimeError(f"runner crashed on {unit}")
@@ -161,7 +167,7 @@ def _engine(
 
 def test_runs_every_admitted_unit_on_its_own_lane_at_most_n_at_once(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"}, {"id": "T-4", "status": "todo"})
-    sessions = Sessions()
+    sessions = Sessions(together=2)
     engine = _engine(_workflow(concurrency=2), tmp_path, tasks, sessions)
     scheduler = Scheduler(engine, tasks=tasks)
     assert scheduler.lanes() == 2
@@ -208,7 +214,7 @@ def test_overlapping_paths_never_run_at_once(tmp_path: Path) -> None:
         {"id": "T-2", "paths": ["src/a.py"]},
         {"id": "T-3", "paths": ["src/b.py"]},
     )
-    sessions = Sessions()
+    sessions = Sessions(together=2)
     assert asyncio.run(Scheduler(_engine(_workflow(concurrency=3), tmp_path, tasks, sessions), tasks=tasks).run()).ok
     assert sessions.units()[:2] == ["T-1", "T-3"]
     assert sessions.peak == 2
@@ -359,7 +365,7 @@ def test_a_free_opt_in_account_does_not_hold_off_the_quota_stop(tmp_path: Path, 
     assert router.block_of("mt") == (False, None, None)
     scheduler = Scheduler(_engine(_workflow(), tmp_path, tasks, Sessions(), router=router), tasks=tasks)
     # counted as a free account, it would start the unit, which then waits for acct's reset
-    outcome = asyncio.run(asyncio.wait_for(scheduler.run(), timeout=10))
+    outcome = asyncio.run(asyncio.wait_for(scheduler.run(), timeout=BOUND_S))
     assert outcome.units == [] and "out of quota" in outcome.stop_reason
 
 
@@ -543,7 +549,7 @@ def test_board_in_progress_task_holds_back_overlapping_paths(tmp_path: Path) -> 
 
 def test_scheduler_concurrency_runs_that_many_units_at_once_without_a_pool_step(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"}, {"id": "T-4"})
-    sessions = Sessions(delay=0.05)
+    sessions = Sessions(together=3)
     wf = _workflow(concurrency=None, scheduler={"concurrency": 3})
     scheduler = Scheduler(_engine(wf, tmp_path, tasks, sessions), tasks=tasks)
     assert scheduler.lanes() == 3
@@ -553,7 +559,7 @@ def test_scheduler_concurrency_runs_that_many_units_at_once_without_a_pool_step(
 
 def test_scheduler_concurrency_is_capped_by_the_accounts_max_concurrent(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"})
-    sessions = Sessions()
+    sessions = Sessions(together=2)
     wf = _workflow(concurrency=None, scheduler={"concurrency": 3})
     engine = _engine(wf, tmp_path, tasks, sessions, router=PolicyRouter(_policy(max_concurrent=2)))
     scheduler = Scheduler(engine, tasks=tasks)
@@ -629,7 +635,7 @@ def test_dopflow_yaml_sets_its_lanes_through_pool_concurrency() -> None:
 
 def test_harness_override_caps_lanes_by_matching_accounts_max_concurrent(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"})
-    sessions = Sessions(delay=0.05)
+    sessions = Sessions(together=2)
     wf = _workflow(concurrency=None, scheduler={"concurrency": 3})
     policy = PolicySpec.model_validate(
         {
@@ -665,7 +671,7 @@ def test_harness_override_caps_lanes_by_matching_accounts_max_concurrent(tmp_pat
 
 def test_harness_override_without_matching_account_stays_uncapped(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"})
-    sessions = Sessions(delay=0.05)
+    sessions = Sessions(together=3)
     wf = _workflow(concurrency=None, scheduler={"concurrency": 3})
     policy = PolicySpec.model_validate(
         {
@@ -778,10 +784,16 @@ def test_state_lists_every_admitted_task_that_waits_while_every_lane_is_taken(tm
     assert status.exit_code == 0, status.output
     assert plan.exit_code == 0, plan.output
     assert "waiting 4" in status.output
+    previewed = [
+        ("T-2", "waits: no free slot"),
+        ("T-3", "path src/a.py overlaps src/a.py of in-progress task T-1"),
+        ("T-4", "dependency T-1 is in_progress, not done"),
+        ("T-5", "waits: no free slot"),
+    ]
     plan_lines = plan.output.splitlines()
-    start = plan_lines.index("Admitted, waiting to start:") + 1
-    assert [line.strip() for line in plan_lines[start : start + 4]] == [f"{t}: {r}" for t, r in expected]
-    assert "Admitted, starting first:" not in plan.output
+    start = plan_lines.index("Admitted, would wait:") + 1
+    assert [line.strip() for line in plan_lines[start : start + 4]] == [f"{t}: {r}" for t, r in previewed]
+    assert "Admitted, would start first:" not in plan.output
     for task_id, reason in expected:
         assert any(task_id in line and reason in line for line in status.output.splitlines())
 
@@ -821,10 +833,10 @@ def test_plan_leaves_out_the_tasks_a_live_scheduler_already_ran(tmp_path: Path) 
     plan = seen["plan"]
     assert plan.exit_code == 0, plan.output
     lines = plan.output.splitlines()
-    start = lines.index("Admitted, waiting to start:") + 1
-    assert [line.strip() for line in lines[start:] if line.startswith("  T-")][:1] == ["T-3: every lane is taken (1 of 1)"]
-    assert "T-1" not in plan.output.split("Admitted, waiting to start:")[1].split("\n\n")[0]
-    assert "Admitted, starting first:" not in plan.output
+    start = lines.index("Admitted, would wait:") + 1
+    assert [line.strip() for line in lines[start:] if line.startswith("  T-")][:1] == ["T-3: waits: no free slot"]
+    assert "T-1" not in plan.output.split("Admitted, would wait:")[1].split("\n\n")[0]
+    assert "Admitted, would start first:" not in plan.output
 
 
 # ------------------------------------------------------------------ dop move
@@ -865,7 +877,7 @@ def test_a_running_scheduler_picks_up_a_move_on_its_free_lane(tmp_path: Path) ->
             ["move", "T-2", "--workflow", str(wf), "--tasks", str(tasks.path), "--runs-dir", str(runs)],
         )
         assert res.exit_code == 0, res.output
-        await asyncio.wait_for(t2_started.wait(), 5)
+        await asyncio.wait_for(t2_started.wait(), BOUND_S)
 
     async def t2_runs(req: SessionRequest) -> None:
         t2_started.set()
@@ -960,7 +972,7 @@ def test_cli_run_concurrency_overrides_scheduler_concurrency_and_respects_accoun
     _tasks(tasks_cap, {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3"})
     pol_two = tmp_path / "policy-two.yaml"
     pol_two.write_text(yaml.safe_dump(_policy(max_concurrent=2).model_dump(mode="json")), encoding="utf-8")
-    sessions_cap = Sessions(delay=0.05)
+    sessions_cap = Sessions(together=2)
     register_harness("claude", lambda: FakeHarness("claude", sessions_cap))
     try:
         res = CliRunner().invoke(

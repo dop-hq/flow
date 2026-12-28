@@ -4,6 +4,7 @@ gate and review run again, and the base checkout fast-forwards onto the lane bra
 import asyncio
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
+from waits import queued, until
 
 from dopflow.cli import app
 from dopflow.engine import ExecResult, StepEngine, build_plan, default_exec_runner
@@ -115,11 +117,12 @@ def _dopflow_yaml(
     landed lanes (`release_landed: false`) so a test can read the lane after its run. The commit
     modules run this repo's scripts/commit.sh, which the test repo does not hold. `base-clean` waits
     `base_clean_wait` seconds at most and looks again every 0.1 seconds. It lands on the base checkout:
-    the integration branch, its pull request and the pull requests it closes belong to a wave."""
+    the integration branch, its pull request and the pull requests it closes belong to a wave, and so
+    does `base-tree`: without it and without `base-gate`'s `when:`, every landing gates the base."""
     data = yaml.safe_load((REPO / "dopflow.yaml").read_text(encoding="utf-8"))
     data["entry"] = "build"
     data["scheduler"].pop("land_branch", None)
-    data["flows"]["land"] = [s for s in data["flows"]["land"] if s.get("use") not in ("wave-pr", "close-prs")]
+    data["flows"]["land"] = [s for s in data["flows"]["land"] if s.get("use") not in ("base-tree", "wave-pr", "close-prs")]
     data["tasks"] = {**data["tasks"], "provider": "yaml"}
     data["tasks"].pop("options", None)
     data["intake"].pop("labels")  # the test boards hold one project's tasks
@@ -586,7 +589,11 @@ def test_a_locked_step_never_runs_in_two_lanes_at_once(
         if cmd.startswith("merge"):
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
-            await asyncio.sleep(0.05)
+            # every lane stands at the lock before one leaves it, so a lock that admits more shows
+            await until(
+                lambda: state["active"] + len(state["merged"]) + sum(map(queued, engine._locks.values())) >= 3,
+                "all three lanes at the merge",
+            )
             state["active"] -= 1
             state["merged"].append(env["DOP_LANE"])
         return ExecResult(0)
@@ -631,6 +638,17 @@ async def _lane_edits_readme_and_adds_new(req: SessionRequest) -> str:
     return "done"
 
 
+def _watched_sleep(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """A `sleep` command that leaves a file behind, and the `PATH` that finds it: a command that
+    waits in a loop shows the file once it found what it waits for still missing."""
+    sleeping, bin_dir = tmp_path / "sleeping", tmp_path / "sleep-bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "sleep"
+    stub.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(sleeping))}\nexec /bin/sleep 0.1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return sleeping, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+
 @pytest.mark.parametrize(
     "clean",
     [
@@ -645,16 +663,17 @@ def test_base_clean_waits_for_an_uncommitted_edit_to_a_lane_file_then_merges(
     tasks = _tasks(tmp_path / "tasks.yaml", "T-1")
     (repo / "README").write_text("operator's edit\n", encoding="utf-8")  # uncommitted, in the base checkout
     waited: dict[str, Any] = {}
+    sleeping, stubs = _watched_sleep(tmp_path)
 
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         if "base-clean" in cmd:
             async def clean_later() -> None:
-                await asyncio.sleep(0.5)
+                await until(sleeping.exists, "base-clean to wait for the base")
                 waited["dirty"] = _git(repo, "status", "--porcelain")
                 clean(repo)
 
             later = asyncio.create_task(clean_later())
-            result = await default_exec_runner(cmd, cwd, env)
+            result = await default_exec_runner(cmd, cwd, {**env, **stubs})
             await later
             return result
         return await default_exec_runner(cmd, cwd, env)
@@ -692,17 +711,18 @@ def test_base_clean_passes_once_the_edit_is_committed_and_the_moved_base_goes_ba
     # the operator's edit matches the lane's, so the rebase onto the commit has no conflict
     (repo / "README").write_text("lane\n", encoding="utf-8")
     cleaned = {"done": False}
+    sleeping, stubs = _watched_sleep(tmp_path)
 
     async def exec_runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         if "base-clean" in cmd and not cleaned["done"]:
             cleaned["done"] = True
 
             async def commit_later() -> None:
-                await asyncio.sleep(0.5)
+                await until(sleeping.exists, "base-clean to wait for the base")
                 _git(repo, "commit", "-q", "-am", "operator")
 
             later = asyncio.create_task(commit_later())
-            result = await default_exec_runner(cmd, cwd, env)
+            result = await default_exec_runner(cmd, cwd, {**env, **stubs})
             await later
             return result
         return await default_exec_runner(cmd, cwd, env)
@@ -803,7 +823,7 @@ def test_dopflow_yaml_gates_the_base_checkout_after_the_merge_without_writing_a_
     cmd = base_gate.cmd or ""
     assert cmd.startswith("cd {{base.dir}} && ")
     assert "PYTHONDONTWRITEBYTECODE=1" in cmd
-    assert "uv run --frozen" in cmd and "-p no:cacheprovider" in cmd and "ruff check --no-cache src tests" in cmd
+    assert "uv run --frozen" in cmd and "-p no:cacheprovider" in cmd and "ruff check --no-cache conftest.py src tests" in cmd
     step = next(s for s in wf.flows["land"] if s.use == "base-gate")
     assert step.on_fail is not None
     assert (step.on_fail.call, step.on_fail.then, step.on_fail.max) == ("repair-base", "base-clean", 2)
@@ -1323,8 +1343,8 @@ def test_base_and_lane_values_render_in_exec_commands(tmp_path: Path) -> None:
 def test_dopflow_yaml_lands_through_the_rebase_and_resolve_flows() -> None:
     wf = load_workflow(REPO / "dopflow.yaml")
     assert wf.scheduler.land == "land"
-    assert [s.use for s in wf.flows["land"]] == ["rebase", "gate", "base-clean", "merge", "base-gate", "wave-pr", "close-prs"]
-    assert [s.when for s in wf.flows["land"][-2:]] == ["run.id == wave.id", "run.id == wave.id"]
+    assert [s.use for s in wf.flows["land"]] == ["rebase", "gate", "base-clean", "merge", "base-tree", "base-gate", "wave-pr", "close-prs"]
+    assert [s.when for s in wf.flows["land"][-4:]] == [None, "gate.base_due", "run.id == wave.id", "run.id == wave.id"]
     assert [s.use for s in wf.flows["resolve"]] == [
         "resolve-conflicts",
         "rebase-check",

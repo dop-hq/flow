@@ -13,8 +13,9 @@ Schema: `https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json`
 
 Root schema of workflow.yaml.
 
+- `extends` (string): The workflow file this one is merged over, relative to this file; mappings merge key by key and every other value replaces the base's. Environment variables are expanded.
 - `version` (integer)
-- `name` (string, required)
+- `name` (string, required without `extends`)
 - `description` (string | null)
 - `entry` (string)
 - `tasks` (TaskConfig)
@@ -25,8 +26,8 @@ Root schema of workflow.yaml.
 - `journal` (JournalConfig)
 - `resume` (ResumeConfig)
 - `rounds` (RoundsConfig)
-- `modules` (map[ModuleSpec], required)
-- `flows` (map[list[StepSpec] | object], required)
+- `modules` (map[ModuleSpec], required without `extends`)
+- `flows` (map[list[StepSpec] | object], required without `extends`)
 - `flow_descriptions` (map[string])
 
 ### AttemptComment
@@ -44,7 +45,7 @@ Root schema of workflow.yaml.
 
 ### EdgeSpec
 
-Bounded edge triggered by failure or review findings. `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings` loop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the loop ends once an attempt has at least as many blocking findings as the attempt before; a loop that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on (`exhausted: pass`), except that with `fail_severity` an actionable finding at or above `fail_severity` still fails the flow as exhausted. `park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max` times, the run parks on the failing step instead of failing, and a resume runs that step again.
+Bounded edge triggered by failure or review findings. `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` shape an `on_findings` loop: only actionable findings at or above `min_severity` block; with `stop_on_stagnation` the loop ends once the edge was taken on an attempt and the next one has at least as many blocking findings; a loop that ends (stagnation or `max`) fails the flow (`exhausted: fail`) or lets it go on (`exhausted: pass`), except that with `fail_severity` an actionable finding at or above `fail_severity` still fails the flow as exhausted. `park` shapes an `on_fail` edge with `call`: when the call fails, or the edge was taken `max` times, the run parks on the failing step instead of failing, and a resume runs that step again.
 
 - `goto` (string | null)
 - `call` (string | null)
@@ -311,6 +312,7 @@ A model's price in US dollars per million tokens. Thinking tokens are part of th
 - `spread_across_subscriptions` (boolean | null)
 - `wait_for_reset_up_to_min` (integer)
 - `limit_retries` (integer)
+- `silent_step_after_min` (integer)
 
 ### RouteBranch
 

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from dopflow.engine.context import _task_context, render_template
+from dopflow.engine.context import _task_context, read_prompt, render_template
 from dopflow.journal import (
     ConfigChange,
+    EventJournal,
     JournalEvent,
     NodeStartedEvent,
     ResumeChangesAcceptedEvent,
     RunStartedEvent,
+    UnitRunStartedEvent,
     node_key,
     reconstruct_state,
 )
@@ -22,24 +25,19 @@ from dopflow.schema import ModuleSpec, WorkflowSpec
 
 
 def _prompt_bytes(
-    mod: ModuleSpec, workflow_dir: Path, *, cwd: Path | None, prompt_ref: str | None, resume: bool = False
+    mod: ModuleSpec, dirs: Sequence[Path], *, cwd: Path | None, prompt_ref: str | None, resume: bool = False
 ) -> bytes | None:
     """Raw content of `mod`'s prompt file (its `resume_prompt` file with `resume`), read from the
     same base directories `_resolve_prompt` searches; None when the module has no such file on disk."""
-    ref = prompt_ref if prompt_ref is not None else (mod.resume_prompt if resume else mod.prompt)
+    template = (mod.resume_prompt if resume else mod.prompt) or ""
+    ref = prompt_ref if prompt_ref is not None else template
     if not ref:
         return None
-    bases: tuple[Path, ...] = (
-        (cwd, workflow_dir) if (mod.prompt_source == "lane" and cwd is not None) else (workflow_dir,)
-    )
-    for base in bases:
-        try:
-            cand = base / ref
-            if cand.is_file():
-                return cand.read_bytes()
-        except OSError:
-            continue
-    return None
+    try:
+        found = read_prompt(mod, dirs, cwd, ref, template=template)
+        return None if found is None else found[0].read_bytes()
+    except OSError:
+        return None
 
 
 def _unset_fields(mod: ModuleSpec) -> set[str]:
@@ -52,13 +50,15 @@ def module_fingerprint(
     mod: ModuleSpec,
     workflow_dir: Path,
     *,
+    base_dirs: Sequence[Path] = (),
     cwd: Path | None = None,
     prompt_ref: str | None = None,
     resume_prompt_ref: str | None = None,
 ) -> str:
     """Deterministic sha256 hex digest of a module's definition and its prompt files' content
     (the `resume_prompt` file too, for a module that names one)."""
-    raw_prompt = _prompt_bytes(mod, workflow_dir, cwd=cwd, prompt_ref=prompt_ref)
+    dirs = (workflow_dir, *base_dirs)
+    raw_prompt = _prompt_bytes(mod, dirs, cwd=cwd, prompt_ref=prompt_ref)
     payload: dict[str, Any] = {
         # fields left at their default are left out, so a module written before they existed keeps its digest
         "module": mod.model_dump(mode="json", exclude=_unset_fields(mod)),
@@ -66,15 +66,36 @@ def module_fingerprint(
         "prompt_sha256": hashlib.sha256(raw_prompt).hexdigest() if raw_prompt is not None else None,
     }
     if mod.resume_prompt:
-        raw_resume = _prompt_bytes(mod, workflow_dir, cwd=cwd, prompt_ref=resume_prompt_ref, resume=True)
+        raw_resume = _prompt_bytes(mod, dirs, cwd=cwd, prompt_ref=resume_prompt_ref, resume=True)
         payload["resume_prompt_sha256"] = hashlib.sha256(raw_resume).hexdigest() if raw_resume is not None else None
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
-def workflow_nodes(workflow: WorkflowSpec) -> dict[str, ModuleSpec | None]:
+def _pool_split(events: list[JournalEvent], workflow: WorkflowSpec, runs_dir: Path) -> str | None:
+    """The `split:` module of the pool that started the unit run of `events`, as the wave run's
+    journal names that pool; None for any other run and for a pool without `split:`."""
+    start = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    if start is None or start.wave_run is None:
+        return None
+    wave = EventJournal(runs_dir / start.wave_run)
+    if not wave.events_path.is_file():
+        return None
+    pool_nid = next(
+        (e.node_id for e in wave.read_events() if isinstance(e, UnitRunStartedEvent) and e.run_id == start.run_id), None
+    )
+    return next(
+        (s.split for flow, steps in workflow.flows.items() for s in steps if f"{flow}/{s.step_id}" == pool_nid), None
+    )
+
+
+def workflow_nodes(workflow: WorkflowSpec, *, split: str | None = None) -> dict[str, ModuleSpec | None]:
     """Every node id (`<flow>/<step_id>`, `<flow>/<step_id>__<call>`, `<flow>/<then>`) defined by
-    `workflow`, mapped to its `ModuleSpec` (or None for control steps such as `file-tasks` and `pool`)."""
+    `workflow`, mapped to its `ModuleSpec` (or None for control steps such as `file-tasks` and `pool`).
+
+    With `split`, the module of a pool's unit plan, also `<flow>/split` of every flow: the unit run
+    journals that node under its lead task's flow, which is the pool's flow or the flow of an
+    experiment arm, and the policy may name any flow for an arm."""
     nodes: dict[str, ModuleSpec | None] = {}
     for flow_name, steps in workflow.flows.items():
         step_ids = {s.step_id for s in steps}
@@ -91,6 +112,8 @@ def workflow_nodes(workflow: WorkflowSpec) -> dict[str, ModuleSpec | None]:
                     nodes[f"{flow_name}/{step.step_id}__{edge.call}"] = workflow.modules[edge.call]
                 if edge.then and edge.then in workflow.modules and edge.then not in step_ids:
                     nodes[f"{flow_name}/{edge.then}"] = workflow.modules[edge.then]
+    if split is not None:
+        nodes.update({f"{flow_name}/split": workflow.modules[split] for flow_name in workflow.flows})
     return nodes
 
 
@@ -99,6 +122,7 @@ def diff_run_config(
     workflow: WorkflowSpec,
     *,
     workflow_dir: Path,
+    runs_dir: Path,
     workflow_sha256: str | None = None,
     policy_sha256: str | None = None,
     dopflow_version: str | None = None,
@@ -139,7 +163,7 @@ def diff_run_config(
             if key not in journaled_nodes or journaled_nodes[key][2] is None and ev.fingerprint is not None:
                 journaled_nodes[key] = (ev.node_id, ev.node_type, ev.fingerprint)
 
-    current_nodes = workflow_nodes(workflow)
+    current_nodes = workflow_nodes(workflow, split=_pool_split(events, workflow, runs_dir))
     ctx: dict[str, Any] | None = None
     for key, (nid, node_type, old_fp) in journaled_nodes.items():
         if nid not in current_nodes:
@@ -162,7 +186,14 @@ def diff_run_config(
             if ctx is None:
                 ctx = _task_context(task, fresh=False, outputs=reconstruct_state(events).outputs)
             resume_ref = render_template(resume_ref, ctx)
-        new_fp = module_fingerprint(mod, workflow_dir, cwd=cwd, prompt_ref=prompt_ref, resume_prompt_ref=resume_ref)
+        new_fp = module_fingerprint(
+            mod,
+            workflow_dir,
+            base_dirs=workflow.prompt_dirs(workflow_dir)[1:],
+            cwd=cwd,
+            prompt_ref=prompt_ref,
+            resume_prompt_ref=resume_ref,
+        )
         if new_fp != old_fp:
             changes.append(ConfigChange(item=f"node:{key}", old=old_fp, new=new_fp))
 

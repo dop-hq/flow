@@ -240,11 +240,11 @@ def test_plan_lists_admitted_tasks_that_wait_and_why(tmp_path: Path) -> None:
         env={"COLUMNS": "200"},
     )
     assert res.exit_code == 0, res.output
-    assert "Admitted, waiting to start:" in res.output
+    assert "Admitted, would wait:" in res.output
     assert "T-2: dependency T-9 not found on the board" in res.output
-    assert "T-3: path src/pkg/mod.py overlaps src/pkg of running task T-1" in res.output
+    assert "T-3: path src/pkg/mod.py overlaps src/pkg of in-progress task T-1" in res.output
     assert "T-4: dependency T-1 is in_progress, not done" in res.output
-    assert "Task: T-5" in res.output
+    assert "Planned task: T-5" in res.output
 
 
 def _plan_wave(tmp_path: Path, tasks: list[dict[str, object]], concurrency: int) -> str:
@@ -289,10 +289,10 @@ def test_plan_simulates_the_start_order_of_a_wave_before_anything_runs(tmp_path:
         ],
         concurrency=3,
     )
-    assert _section(out, "Admitted, starting first:") == ["T-1", "T-3"]
-    assert _section(out, "Admitted, waiting to start:") == [
-        "T-2: path ./dopflow.yaml overlaps dopflow.yaml of running task T-1",
-        "T-4: dependency T-3 is in_progress, not done",
+    assert _section(out, "Admitted, would start first:") == ["T-1", "T-3"]
+    assert _section(out, "Admitted, would wait:") == [
+        "T-2: path ./dopflow.yaml overlaps dopflow.yaml of task T-1, which would start first",
+        "T-4: dependency T-3 would start first, not done",
     ]
 
 
@@ -301,9 +301,28 @@ def test_plan_starts_every_admitted_task_without_overlap_up_to_the_lane_count(tm
         {"id": f"T-{i}", "title": str(i), "status": "ready", "paths": [f"src/m{i}.py"]} for i in range(1, 4)
     ]
     out = _plan_wave(tmp_path, tasks, concurrency=3)
-    assert _section(out, "Admitted, starting first:") == ["T-1", "T-2", "T-3"]
-    assert "Admitted, waiting to start:" not in out
+    assert _section(out, "Admitted, would start first:") == ["T-1", "T-2", "T-3"]
+    assert "Admitted, would wait:" not in out
 
     out = _plan_wave(tmp_path, tasks, concurrency=2)
-    assert _section(out, "Admitted, starting first:") == ["T-1", "T-2"]
-    assert _section(out, "Admitted, waiting to start:") == ["T-3: every lane is taken (2 of 2)"]
+    assert _section(out, "Admitted, would start first:") == ["T-1", "T-2"]
+    assert _section(out, "Admitted, would wait:") == ["T-3: waits: no free slot"]
+
+
+def test_plan_with_no_run_in_progress_words_a_simulated_start(tmp_path: Path) -> None:
+    out = _plan_wave(
+        tmp_path,
+        [
+            {"id": "T-1", "title": "a", "status": "ready", "paths": ["src/a.py"]},
+            {"id": "T-2", "title": "b", "status": "ready", "paths": ["src/a.py"]},
+            {"id": "T-3", "title": "c", "status": "ready", "paths": ["src/c.py"]},
+        ],
+        concurrency=1,
+    )
+    assert out.splitlines()[0] == "Preview: a simulated start, nothing runs from this command."
+    assert _section(out, "Admitted, would wait:") == [
+        "T-2: path src/a.py overlaps src/a.py of task T-1, which would start first",
+        "T-3: waits: no free slot",
+    ]
+    assert "running task" not in out
+    assert "every lane is taken" not in out

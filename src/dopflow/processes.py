@@ -12,7 +12,7 @@ import contextlib
 import os
 import signal
 import subprocess
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,34 @@ async def end_process_group(proc: asyncio.subprocess.Process, *, grace_s: float 
         _signal_group(proc, signal.SIGKILL)
 
 
+async def start_group(
+    start: Coroutine[Any, Any, asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process:
+    """Await `start`, which starts a process with `start_new_session=True`.
+
+    The process runs before `start` returns, while its pipes are still being connected, so a cancel
+    that arrives then waits for the handle, ends the whole process group and is raised after it."""
+    starting = asyncio.ensure_future(start)
+    try:
+        return await asyncio.shield(starting)
+    except asyncio.CancelledError:
+        while not starting.done():  # a further cancel must not lose the handle either
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([starting])
+        if not starting.cancelled() and starting.exception() is None:
+            proc = starting.result()
+            try:
+                await end_process_group(proc)
+            finally:
+                _close_pipes(proc)
+        raise
+
+
+def _close_pipes(proc: asyncio.subprocess.Process) -> None:
+    # asyncio offers no public way to close the pipes of a process
+    proc._transport.close()  # type: ignore[attr-defined]
+
+
 async def read_until_exit(proc: asyncio.subprocess.Process, *readers: Coroutine[Any, Any, None]) -> None:
     """Run `readers` of the pipes of `proc`, started with `start_new_session=True`, until it exits,
     then end what is left of its process group and read what the pipes still hold.
@@ -72,14 +100,17 @@ async def read_until_exit(proc: asyncio.subprocess.Process, *readers: Coroutine[
         for future in (exited, *tasks):
             future.cancel()
         await asyncio.gather(exited, *tasks, return_exceptions=True)
-        # asyncio offers no public way to close the pipes of a process
-        proc._transport.close()  # type: ignore[attr-defined]
+        _close_pipes(proc)
 
 
-async def read_into(stream: asyncio.StreamReader, buffer: bytearray) -> None:
-    """Append everything `stream` delivers to `buffer`."""
+async def read_into(
+    stream: asyncio.StreamReader, buffer: bytearray, *, heard: Callable[[], None] | None = None
+) -> None:
+    """Append everything `stream` delivers to `buffer`; `heard` is called for each chunk."""
     while chunk := await stream.read(65536):
         buffer += chunk
+        if heard is not None:
+            heard()
 
 
 def process_identity(pid: int) -> str | None:
