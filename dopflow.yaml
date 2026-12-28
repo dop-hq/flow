@@ -107,25 +107,32 @@ modules:
 
   gate:
     type: exec
-    cmd: sh scripts/gate.sh
+    # `exec` leaves `dop-burst` leading the node's process group, so a cancel gives it the grace
+    # period to end the checks, which run in a session of their own
+    cmd: exec sh scripts/gate.sh
 
   # the gate of the wave run, over the integrated wave lane: the checks and exit code of `gate`, and
   # the tree they checked. `gate.tree` is the tree hash of the lane when it is the same and clean (no
   # uncommitted or untracked file; the files `gate` marks as new count) at the start and at the end
   # of the checks, else empty; a red gate delivers none. `base-tree` compares the tree that landed
-  # with it
+  # with it. On a cancel its shell stays until the checks have ended, so `dop-burst` gets the grace
+  # period too, then fails without `gate.tree`
   wave-gate:
     type: exec
     cmd: |
+      stop=
+      trap 'stop=1' TERM INT
       clean_tree() {
         changes=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain) || exit 1
         if [ -z "$changes" ]; then git rev-parse 'HEAD^{tree}'; fi
       }
       start=$(clean_tree) || exit 1
+      [ -z "$stop" ] || exit 1
       sh scripts/gate.sh || exit $?
       end=$(clean_tree) || exit 1
       tree=
       if [ "$start" = "$end" ]; then tree=$end; fi
+      [ -z "$stop" ] || exit 1
       printf '\n```json\n{"gate.tree": "%s"}\n```\n' "$tree"
     outputs: [gate.tree]
 
