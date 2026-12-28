@@ -52,6 +52,7 @@ from dopflow.journal import (
     RunStartedEvent,
     RunState,
     current_node,
+    current_record,
     find_latest_run,
     find_resumable_run,
     read_state,
@@ -564,10 +565,12 @@ unfinished_runs_table = _status_view.unfinished_runs_table
 def _unit_json(runs_dir: Path, unit_id: str, info: dict[str, Any]) -> dict[str, Any]:
     run_id = info.get("run_id")
     node = None
+    route = _route_json(None)
     waits: dict[str, Any] = {}
     if run_id and (runs_dir / str(run_id) / "events.jsonl").is_file():
         state = EventJournal(runs_dir / str(run_id)).reconstruct()
         node = current_node(state)
+        route = _route_json(state)
         waits = _lock_wait_json(runs_dir, str(run_id), state)
     return {
         "id": unit_id,
@@ -576,8 +579,21 @@ def _unit_json(runs_dir: Path, unit_id: str, info: dict[str, Any]) -> dict[str, 
         "lane": info.get("lane") or lane_of(unit_id),
         "run_id": run_id,
         "current_node": node,
+        **route,
         "error": info.get("error"),
         **waits,
+    }
+
+
+def _route_json(state: RunState | None) -> dict[str, Any]:
+    """The `account`, `harness`, `model` and `effort` keys of a unit: those of the attempt at its
+    current node, `model` as the runner reported it (else the requested one)."""
+    rec = current_record(state) if state is not None else None
+    return {
+        "account": rec.account if rec else None,
+        "harness": rec.harness if rec else None,
+        "model": (rec.actual_model or rec.model) if rec else None,
+        "effort": rec.effort if rec else None,
     }
 
 
@@ -593,7 +609,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
     directory (`dopflow.slots`); writes nothing.
 
     Keys: workflow, live, started_at, updated_at, stopped_at, stop_reason, units (id, title,
-    status, lane, run_id, current_node, error, and `lock_wait` while its run waits for a lock), waiting (id, title, reason) and accounts (`active`
+    status, lane, run_id, current_node, account, harness, model, effort, error, and `lock_wait` while its run waits for a lock), waiting (id, title, reason) and accounts (`active`
     of a `shared` one counts every dop process of the machine); `slots` while any run on the machine holds
     one (kind, name, in_use, holders); for a
     running or the latest wave also `wave`: run_id, workflow, status, live, step and pools (node_id,
@@ -669,6 +685,7 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
                 "lane": lane_of(state.only_task),
                 "run_id": state.run_id or journal.run_id,
                 "current_node": current_node(state),
+                **_route_json(state),
                 "error": state.error,
                 **_lock_wait_json(runs_dir, journal.run_id, state),
             }

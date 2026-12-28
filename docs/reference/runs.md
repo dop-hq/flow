@@ -191,6 +191,8 @@ Every `node_started` also carries the workspace `head` the attempt starts on (ab
 A writing agent node's `node_started` also carries `start_state`, the snapshot of the workspace its attempt started on, which `--on-harness-switch restart` goes back to; it is absent with a workspace provider that restores no snapshot ([scheduler.md](scheduler.md#restarting-a-node)).
 Every module `node_started` also carries `fingerprint`, a sha256 digest of the module's definition and its prompt file's content.
 A `node_started` of an agent node that the router chose an account for also records the key of the route that chose it as `route` (or `<key> (after <account>)` when an `after` branch matched; absent when no route matched and every account was a candidate) and the route's preference as `prefer` (`order`, `least-busy`, `least-headroom` or `most-headroom`), as `--route` and `--prefer` replaced them; a node that resumes its account repeats the route and preference that first chose it, and an experiment arm records none.
+`dop status`, `dop plan` and a step comment name the account, harness, model, effort, experiment and arm of an attempt as its own `node_started` journaled them, and read its session log as that harness writes it.
+A start that continues an attempt that has not ended keeps the attempt's route, unless its `switch_mode` is `takeover` or `restart`.
 An interactive `exec` node's `node_started` also records its `stdin`: `terminal` when it ran on `dop run`'s terminal, `closed` when it ran without one.
 The event that ends an `exec` attempt (`node_completed`, `node_failed`, or `node_waiting` for `park_on_exit`) records the rendered command as `cmd` and its exit code as `exit_code`.
 A `node_completed` of a node that moved the workspace's HEAD records the new HEAD as `head`.
@@ -323,7 +325,7 @@ Its keys:
 - `live`: `true` while a scheduler runs, `false` otherwise;
 - `started_at`, `updated_at`, `stopped_at`: UTC times, `null` when unknown;
 - `stop_reason`: why it stopped, `null` while it runs;
-- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began;
+- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started), `account`, `harness`, `model` and `effort` (those of the current attempt at that node, `model` as the runner reported it, else the requested one; each `null` when unknown, as for a step without an agent) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began;
 - `waiting`: the tasks that wait to start, each with `id`, `title` and `reason`;
 - `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, `shared`, utilization and reset time of each window, `blocked`, `reason`, …); with `shared: true`, `active` counts the sessions of every `dop` process on the machine; `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown;
 - `slots`: only while a run on the machine holds one, each account and listed lock with a held slot: `kind` (`account` or `lock`), `name`, `in_use` and `holders`, each with `run_id`, `task_id` and `node_id`.

@@ -1563,7 +1563,7 @@ def format_event(
 
 
 class StickyRoute(BaseModel):
-    """Harness/model binding of a node, kept across resumes (ADR-0001: never switch mid-session)."""
+    """Harness/model binding of a node's latest attempt, kept across resumes (ADR-0001: never switch mid-session)."""
 
     account: str | None = None
     harness: str
@@ -1861,6 +1861,9 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
     state = RunState()
     flow_sequences: dict[str, list[str]] = {}
     finished = False
+    # the attempt each node started last, and the nodes whose attempt has not ended
+    attempts: dict[str, int] = {}
+    unended: set[str] = set()
 
     for ev in events:
         if isinstance(ev, RunStartedEvent):
@@ -1926,6 +1929,12 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.node_order.append(key)
             state.start_counts[key] = state.start_counts.get(key, 0) + 1
 
+            # a start continues an attempt that has not ended, as in `build_replay_log`
+            continued = key in unended
+            if not continued and attempts.get(key) != ev.attempt:
+                state.sticky_by_node.pop(key, None)  # a new attempt has a route of its own
+            unended.add(key)
+            attempts[key] = ev.attempt
             if ev.harness and ev.model:
                 new_sticky = StickyRoute(
                     account=ev.account,
@@ -1937,7 +1946,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                     route=ev.route,
                     prefer=ev.prefer,
                 )
-                if ev.switch_mode in {"takeover", "restart"}:
+                if not continued or ev.switch_mode in {"takeover", "restart"}:
                     state.sticky_by_node[key] = new_sticky
                 else:
                     state.sticky_by_node.setdefault(key, new_sticky)
@@ -2014,6 +2023,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
+            unended.discard(node_key(ev.node_id, ev.task_id))
             rec = state.nodes.get(node_key(ev.node_id, ev.task_id))
             if rec is not None:
                 rec.tokens += ev.tokens
@@ -3033,14 +3043,21 @@ def find_run_to_follow(
     return latest, []
 
 
-def current_node(state: RunState) -> str | None:
-    """The node id a run is at: the last started node not yet completed or failed, else the last
-    node started; None before any node started."""
+def current_record(state: RunState) -> NodeRecord | None:
+    """The record of the node a run is at: the last started node not yet completed or failed, else
+    the last node started; None before any node started. A node a loop back left behind has no
+    record and does not count."""
     records = [state.nodes[key] for key in state.node_order if key in state.nodes]
     for rec in reversed(records):
         if rec.status not in ("completed", "failed"):
-            return rec.node_id
-    return records[-1].node_id if records else None
+            return rec
+    return records[-1] if records else None
+
+
+def current_node(state: RunState) -> str | None:
+    """The node id of `current_record`."""
+    rec = current_record(state)
+    return rec.node_id if rec else None
 
 
 def extends_run_file(events: Sequence[JournalEvent]) -> str | None:

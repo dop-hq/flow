@@ -37,6 +37,7 @@ from dopflow.journal import (
     RunState,
     _compact_tokens,
     current_node,
+    current_record,
     estimate_text,
     find_unfinished_runs,
     format_duration,
@@ -298,16 +299,6 @@ def _wave_chain(steps: list[dict[str, Any]], *, max_steps: int = 5) -> Text:
         else:
             out.append(f"{label}●", style="bold cyan")
     return out
-
-
-def _current_record(run_state: RunState) -> NodeRecord | None:
-    for key in reversed(run_state.node_order):
-        rec = run_state.nodes.get(key)
-        if rec is not None and rec.status in {"running", "waiting"}:
-            return rec
-    if run_state.node_order:
-        return run_state.nodes.get(run_state.node_order[-1])
-    return None
 
 
 def _session_log_age_seconds(run_dir: Path, current: NodeRecord | None, now: float) -> int | None:
@@ -818,7 +809,7 @@ def render_status(
         )
 
     # 3. Active lanes (compact full-width 2-3 line rows: readable at 80 cols and 200 cols alike)
-    wave_current = _current_record(wave_state) if wave_state is not None else None
+    wave_current = current_record(wave_state) if wave_state is not None else None
     if wave_current is not None and wave_current.status not in {"running", "waiting"}:
         wave_current = None
     if running or wave_current is not None:
@@ -831,7 +822,7 @@ def render_status(
             run_id = info.get("run_id")
             lane_name = str(info.get("lane") or _lane_of(unit_id))
             run_state = run_states.get(run_id) if isinstance(run_id, str) else None
-            current = _current_record(run_state) if run_state is not None else None
+            current = current_record(run_state) if run_state is not None else None
             wait = (
                 live_lock_wait(runs_dir, run_id, run_state)
                 if run_state is not None and isinstance(run_id, str)

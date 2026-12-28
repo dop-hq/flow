@@ -8,6 +8,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- The unit rows of `dop status --json` hold the `account`, `harness`, `model` and `effort` of the current attempt.
+  Migration: none; the keys are added to the rows.
 - `dop session outline <run_id>` prints every attempt of a run, agent and exec steps alike, as one JSON outline of Input, Session and Output.
   The `dop init` manifest and `examples/yard-tui.toml` open it on the key `L` of the Scheduler and Runs views.
   Migration: add the action to an existing manifest.
