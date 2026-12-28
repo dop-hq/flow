@@ -515,7 +515,9 @@ It runs them with `PYTHONDONTWRITEBYTECODE=1`, `uv run --frozen`, `-p no:cachepr
 
 `base-gate` is skipped when `{{base.dir}}` holds the tree `wave/gate` passed on, which is the case after a rebase that moved nothing; the journal holds the decision as `when_evaluated` with `holds: false`.
 
-- In the wave flow, `gate-tree` runs right before `wave/gate` and delivers `gate.tree`: the tree hash of `HEAD` of the wave lane, empty when the lane holds uncommitted or untracked files.
+- In the wave flow, `gate-tree` runs after `wave/gate` passed and delivers `gate.tree`: the tree hash of `HEAD` of the wave lane, empty when the lane holds uncommitted or untracked files.
+  The files `gate` marked with `git add --intent-to-add` count as uncommitted, so a tree is recorded only when the gate checked exactly it.
+  After a `wave/gate` that failed, a resume runs the gate again and records the tree it passes on, a repair committed on the wave lane included.
 - After the merge, `base-tree` delivers `gate.base_due`: false in a unit run, and false in the wave run only when the tree hash of `HEAD` in `{{base.dir}}` equals `gate.tree` and `git status --porcelain` there is empty.
 - `base-gate` therefore runs when `wave/gate` was skipped, when no tree was recorded, and when the landed tree differs: the rebase brought in base commits, a resolution or a repair changed the lane, or a rebase that a resume repeats brought the lane onto a tree the gate has not seen.
 - A `wave/gate` that fails ends the run before anything lands.

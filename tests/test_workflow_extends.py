@@ -2034,3 +2034,37 @@ def test_a_run_waits_for_no_kept_lane_that_carries_only_other_tasks(tmp_path: Pa
     assert kept_lane_tasks(tmp_path / "runs")["P"] == ["T-2"]
 
     assert run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / single), resume=True) is None
+
+
+def test_a_detached_resume_is_not_refused_for_an_older_run_of_a_task_it_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, _child, args = _layout(tmp_path, _asking_doc(tmp_path), "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    doc = _single_doc(tmp_path)
+    doc["name"] = "w2"  # another name, so `dop run` starts a second run of the task
+    _write(base, doc)
+    _ready(tmp_path)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    assert len(_run_of(tmp_path, "T-1")) == 2
+
+    result, started = _resume_detached(monkeypatch, args)
+
+    assert (result.exit_code, len(started)) == (0, 1), result.output
+
+
+@pytest.mark.parametrize("parked", [("T-1", "T-2"), ("T-2", "T-1")], ids=["asking older", "asking newer"])
+def test_a_detached_resume_is_not_refused_for_a_run_another_process_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parked: tuple[str, str]
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1", "T-2")
+    for task in parked:
+        _write(base, _asking_doc(tmp_path) if task == "T-1" else _single_doc(tmp_path))
+        runner.invoke(app, ["run", *args, "--only", task])
+    (asking,) = _run_of(tmp_path, "T-1")
+
+    with run_lock(tmp_path / "runs", asking):
+        result, started = _resume_detached(monkeypatch, args)
+
+    assert (result.exit_code, len(started)) == (0, 1), result.output
+    assert _unwrapped("build/ask") not in _unwrapped(result.output), result.output

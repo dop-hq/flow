@@ -282,6 +282,9 @@ The detached scheduler runs in the current directory and loads no Python module 
 `--detach` refuses `--only`, which runs one task without the scheduler.
 A detached wave run forms its units by every `units.by`, as an attached one does.
 It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task` in a workflow without a pool, a `--harness` that is not installed, or another scheduler alive on the runs directory exits 1 without starting one.
+It also refuses a workflow with an interactive step that has `on_detached: fail`, and warns for one with `run` or `skip`.
+For `dop resume --detach`, the runs outside a wave count only if the resume continues them, now or once the wave run they wait for ends: the newest such run of each task that no other process runs, each with the workflow it goes on with.
+An older run of the same task, a run another process has in progress and a run that a later one overtook refuse nothing.
 Without `--detach`, the scheduler runs in the calling process.
 
 ## Intake filters
@@ -740,6 +743,7 @@ Once its step runs again, that attempt reads as `failed`, and its Output entry n
 The `file` of an entry is the prompt file or the log, which `e` opens whole.
 `live` is true while a process runs the run, so yard-tui reads it again and holds what was logged since.
 A prompt that was not kept, a missing log and a harness without a `read_log` are named in the entry; the harness's log shows as raw lines.
+A log or prompt file that cannot be read is named in its entry, with the error and where it lies, and the rest of the outline shows.
 A wave run shows the attempts of its own steps and, in a section `unit runs`, each unit run with its status and the command that outlines it.
 Prompts, logs and findings are printed without terminal escapes and control characters.
 An unknown run id or an unreadable journal exits with code 1.

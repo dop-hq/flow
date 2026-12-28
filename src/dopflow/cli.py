@@ -2375,7 +2375,7 @@ def _start_detached(
     `<runs-dir>/scheduler-<time>.log`. It runs in the current directory with the same options;
     `<runs-dir>/scheduler.json` names its pid, so dop status and dop tail follow it.
     """
-    from dopflow.engine import resumable_workflows
+    from dopflow.engine import resumed_workflows
     from dopflow.journal import read_state, scheduler_alive
     from dopflow.scheduler import units_refusal
     # a setup the scheduler refuses fails here, not only in the log; a resume checks each of `kinds`
@@ -2390,12 +2390,12 @@ def _start_detached(
         if refusal is not None:
             err_console.print(f"[red]run refused:[/red] {escape(refusal)}", highlight=False, soft_wrap=True)
             raise typer.Exit(code=1)
-        interactive_steps += [step for step in wf.interactive_steps() if step not in interactive_steps]
+        # a resume reads the settings of one run per kind, yet each run outside a wave goes on with its own workflow
+        specs = resumed_workflows(runs_dir, workflow, wf) if command == "resume" and not wave else [wf]
+        for spec in specs:
+            interactive_steps += [step for step in spec.interactive_steps() if step not in interactive_steps]
     if intake_filters:  # `dop run` only, which sets up one kind
         _warn_unknown_intake_keys(intake_filters, task_provider)
-    # the setup reads one run's settings per kind, yet each run outside a wave goes on with its own workflow
-    for wf in resumable_workflows(runs_dir, workflow) if command == "resume" else ():
-        interactive_steps += [step for step in wf.interactive_steps() if step not in interactive_steps]
     if interactive_steps:
         blocking = [node_id for node_id, _, mode in interactive_steps if mode == "fail"]
         if blocking:

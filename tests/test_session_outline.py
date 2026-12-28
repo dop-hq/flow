@@ -1,6 +1,7 @@
 """`dop session outline`: every attempt of a run as one JSON document a yard-tui outline window reads."""
 
 import json
+import os
 import shutil
 import subprocess
 import tomllib
@@ -390,3 +391,42 @@ def test_a_parked_command_a_resume_runs_again_is_not_red(tmp_path: Path) -> None
         assert (attempt.status, attempt.cmd, attempt.exit_code) == ("running", None, None)
         output = _entry(_outline(tmp_path)["sections"][0], "output")
     assert not output.get("red") and "exit 75" not in _text(output)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+@pytest.mark.parametrize("unreadable", ["exec log", "running exec log", "prompt", "earlier prompt"])
+def test_a_file_that_cannot_be_read_is_named_in_its_entry_and_the_rest_shows(
+    unit: Journal, harness: Any, unreadable: str
+) -> None:
+    if unreadable == "running exec log":  # no journaled command: the log alone names it
+        _exec(unit, "lint", log="$ make lint\n")
+    prompts = [unit.dir / "artifacts" / f"prompt-{n}.md" for n in (1, 3)]  # implement #1 and #2
+    path = {
+        "exec log": unit.dir / "logs" / "gate-1.log",
+        "running exec log": unit.dir / "logs" / "lint-1.log",
+        "prompt": prompts[-1],
+        "earlier prompt": prompts[0],
+    }[unreadable]
+    path.chmod(0)
+    try:
+        sections = {s["title"]: s for s in _outline(unit.dir.parent)["sections"]}
+    finally:
+        path.chmod(0o644)
+
+    assert len(sections) == (5 if unreadable == "running exec log" else 4)
+    gate, second = sections["gate #1"], sections["implement #2"]
+    if unreadable == "exec log":
+        assert _text(_entry(gate, "input")) == "make gate"
+        named = _entry(gate, "session")
+    elif unreadable == "running exec log":
+        lint = sections["lint #1"]
+        assert "cannot be read" in _text(_entry(lint, "input"))
+        named = _entry(lint, "session")
+    elif unreadable == "prompt":
+        assert "cannot be read" in _text(_entry(second, "input"))
+        named = _entry(second, "prompt")
+        assert "file" not in named
+    else:
+        assert "the prompt of #1 cannot be read" in _text(_entry(second, "input"))
+        named = _entry(sections["implement #1"], "input")
+    assert "cannot be read" in _text(named) and str(path) in _text(named)

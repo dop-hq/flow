@@ -3403,12 +3403,14 @@ def resumable_runs(
     resume: bool = False,
     in_wave: bool = False,
     tasks: Container[str | None] | None = None,
+    waiting: bool = False,
 ) -> Iterator[tuple[EventJournal, RunState]]:
     """The interrupted runs of the workflow (`run_of_workflow`) that may be continued (`run_hold`),
     newest first, each with its state; with `tasks`, those of these tasks alone. With `resume`, as
     for `dop resume`, a run may have started under another name of its file. They are runs outside
     a wave, or with `in_wave`, for the preview of a workflow with a pool, wave runs and unit runs,
-    which only their wave run continues."""
+    which only their wave run continues. With `waiting`, a run that waits for a wave run counts
+    too."""
     for journal in reversed(list_run_journals(runs_dir)):
         state = journal.reconstruct()
         if (
@@ -3416,7 +3418,7 @@ def resumable_runs(
             and (state.wave_run is not None or state.wave_units is not None) == in_wave
             and (tasks is None or state.only_task in tasks)
             and run_of_workflow(journal, state, workflow=workflow, path=workflow_path, any_name=resume)
-            and run_hold(runs_dir, journal, resume=resume) is None
+            and ((hold := run_hold(runs_dir, journal, resume=resume)) is None or (waiting and not hold.overtaken))
         ):
             yield journal, state
 

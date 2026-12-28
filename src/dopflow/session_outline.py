@@ -101,9 +101,24 @@ def _command(att: AttemptRead, log: list[str], *, running: bool) -> str | None:
     return "\n".join(command)
 
 
-def _prompts(run_dir: Path, starts: list[NodeStartedEvent]) -> list[tuple[NodeStartedEvent, str | None]]:
-    """Each prompt the attempt's starts sent, with None for one whose file is gone."""
-    return [(s, read_prompt_file(run_dir, s.prompt_path)) for s in starts if s.prompt_path]
+def _prompts(
+    run_dir: Path, starts: list[NodeStartedEvent]
+) -> list[tuple[NodeStartedEvent, str | None, OSError | None]]:
+    """Each prompt the attempt's starts sent: its text, None for one whose file is gone or cannot be
+    read, and the error of the latter."""
+    found: list[tuple[NodeStartedEvent, str | None, OSError | None]] = []
+    for start in starts:
+        if not start.prompt_path:
+            continue
+        try:
+            found.append((start, read_prompt_file(run_dir, start.prompt_path), None))
+        except OSError as exc:
+            found.append((start, None, exc))
+    return found
+
+
+def _unreadable(what: str, path: Path, exc: OSError) -> list[Line]:
+    return [f"the {what} cannot be read: {type(exc).__name__}: {exc}", f"it lies at {path}"]
 
 
 def _agent_input(
@@ -113,27 +128,30 @@ def _agent_input(
 ) -> list[dict[str, Any]]:
     sent = _prompts(run_dir, starts)
     lines: list[Line] = []
-    for number, (start, text) in enumerate(sent, 1):
+    for number, (start, text, error) in enumerate(sent, 1):
         if len(sent) > 1:
             kind = ", a follow-up into the continued session" if start.prompt_kind == "resume" else ""
             lines.append({"text": f"— prompt of start {number}{kind} —", "tone": "dim"})
-        if text is None:
+        if error is not None:
+            lines += _unreadable("prompt", run_dir / str(start.prompt_path), error)
+        elif text is None:
             lines.append(f"the prompt is not kept: {run_dir / str(start.prompt_path)} does not exist")
         else:
             lines += _split(text) or ["the prompt is empty"]
-    path = next((str(run_dir / str(s.prompt_path)) for s, t in reversed(sent) if t is not None), None)
+    path = next((str(run_dir / str(s.prompt_path)) for s, t, _ in reversed(sent) if t is not None), None)
     if not sent:
         lines = ["no prompt was kept for this attempt: the journal names none"]
     if before is None:
         return [_entry("input", "Input", lines, file=path)]
     earlier, earlier_starts = before
     previous = _prompts(run_dir, earlier_starts)
-    old = previous[-1][1] if previous else None
-    new = sent[0][1] if sent else None
+    _, old, old_error = previous[-1] if previous else (None, None, None)
+    _, new, new_error = sent[0] if sent else (None, None, None)
     if old is None:
-        changes: list[Line] = [f"no difference to show: the prompt of #{earlier.attempt} is not kept"]
+        why = "cannot be read" if old_error else "is not kept"
+        changes: list[Line] = [f"no difference to show: the prompt of #{earlier.attempt} {why}"]
     elif new is None:
-        changes = ["no difference to show: this prompt is not kept"]
+        changes = [f"no difference to show: this prompt {'cannot be read' if new_error else 'is not kept'}"]
     else:
         changes = list(prompt_changes(old, new)) or [f"the prompt is the same as that of #{earlier.attempt}"]
     return [
@@ -277,9 +295,21 @@ def _section(
     elif att.node_type != "exec":
         entries = [_entry("input", "Input", [f"a {att.node_type} step runs no command"])]
     else:
-        log = log_path.read_text(encoding="utf-8", errors="replace").split("\n") if file and log_path else []
+        log: list[str] = []
+        unread: OSError | None = None
+        if file and log_path:
+            try:
+                log = log_path.read_text(encoding="utf-8", errors="replace").split("\n")
+            except OSError as exc:
+                unread = exc
         command = _command(att, log, running=running)
-        entries = [_entry("input", "Input", _split(command) if command else ["the command is not known: no log names it"])]
+        if command:
+            lines = _split(command)
+        elif unread is not None and log_path is not None:
+            lines = ["the command is not known", *_unreadable("log", log_path, unread)]
+        else:
+            lines = ["the command is not known: no log names it"]
+        entries = [_entry("input", "Input", lines)]
     if att.node_type not in ("agent", "exec"):
         session: list[Line] = [f"a {att.node_type} step writes no log"]
     else:

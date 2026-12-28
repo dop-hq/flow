@@ -23,6 +23,7 @@ from dopflow.journal import (
     LockWaitingEvent,
     NodeCompletedEvent,
     NodeStartedEvent,
+    NodeWaitingEvent,
     RunClosedEvent,
     RunCompletedEvent,
     RunStartedEvent,
@@ -422,3 +423,28 @@ def test_status_json_carries_the_wait_of_a_unit(tmp_path: Path) -> None:
         "since": "2026-01-01T00:00:00Z",
         "holders": [{"run_id": "20261227-1000-bbbb", "task_id": "TASK-2", "node_id": "land/gated-merge"}],
     }
+
+
+def test_a_wait_for_a_holder_that_names_no_run_is_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(slots, "POLL_S", 0.01)
+    other = slots.MachineSlots(tmp_path).take("lock", "base", 1, None)
+    assert other is not None
+    told: list[list[LockHolder]] = []
+
+    async def scenario() -> None:
+        done = asyncio.Event()
+        lock = TrackedLock(1, shared=(slots.MachineSlots(tmp_path), "base"))
+        waiter = asyncio.ensure_future(_take(lock, _named("a"), told.append, done))
+        await until(lambda: told, "the wait to be told")
+        other.release()
+        done.set()
+        await waiter
+
+    asyncio.run(scenario())
+    assert told == [[]]
+
+
+def test_a_node_waiting_ends_the_wait_for_a_lock(tmp_path: Path) -> None:
+    journal = _waiting_run(tmp_path)
+    journal.append(NodeWaitingEvent(node_id="land/gated-merge", task_id="TASK-1", reason="quota"))
+    assert journal.reconstruct().lock_wait is None

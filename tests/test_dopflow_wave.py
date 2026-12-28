@@ -779,3 +779,49 @@ def test_an_empty_gate_tree_makes_base_gate_due(tmp_path: Path) -> None:
     assert tree and _output(same, repo) == {"gate.base_due": False}
     (repo / "untracked").write_text("x", encoding="utf-8")
     assert _output(_module_cmd("gate-tree"), repo) == {"gate.tree": ""}
+
+
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("committed", "base_moves", "due"),
+    [(True, False, False), (True, True, True), (False, False, True)],
+    ids=["committed", "committed-and-rebased", "uncommitted"],
+)
+def test_dopflow_yaml_gates_the_base_by_the_tree_a_repaired_wave_gate_passed_on(
+    tmp_path: Path, wave_stub: _WaveStub, committed: bool, base_moves: bool, due: bool
+) -> None:
+    repo = _repo(tmp_path)
+    wf, pol, tasks, runs = (tmp_path / n for n in ("dopflow.yaml", "policy.yaml", "tasks.yaml", "runs"))
+    _wave_workflow(wf, land_branch=True)
+    doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
+    move = ""
+    if base_moves:
+        base = shlex.quote(str(repo))
+        commit = f"echo moved > {base}/moved.txt && git -C {base} add moved.txt && git -C {base} commit -qm moved"
+        move = f" && {{ git -C {base} log -1 --format=%s | grep -qx moved || {{ {commit}; }}; }}"
+    doc["modules"]["gate"]["cmd"] = f'if [ "{{{{run.id}}}}" = "{{{{wave.id}}}}" ]; then test -e fix.txt{move}; fi'
+    wf.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    _policy(pol)
+    tasks.write_text(
+        yaml.safe_dump({"tasks": [{"id": "TASK-1", "title": "First task", "status": "ready", "tier": "standard"}]}),
+        encoding="utf-8",
+    )
+    args = [str(wf), "--policy", str(pol), "--tasks", str(tasks), "--repo", str(repo), "--runs-dir", str(runs)]
+    first = CliRunner().invoke(app, ["run", *args])
+    assert first.exit_code != 0, first.output
+    journal = next(j for j in list_run_journals(runs) if j.reconstruct().wave_units is not None)
+    listed = _git(repo, "worktree", "list", "--porcelain").splitlines()
+    lane = next(Path(ln.split()[1]) for ln in listed if ln.startswith("worktree ") and "wave-" in ln)
+    (lane / "fix.txt").write_text("x\n", encoding="utf-8")
+    if committed:
+        _git(lane, "add", "fix.txt")
+        _git(lane, "commit", "-qm", "fix")
+
+    result = CliRunner().invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    events = journal.read_events()
+    decisions = [e for e in events if isinstance(e, WhenEvaluatedEvent) and e.node_id == "land/base-gate"]
+    assert [d.holds for d in decisions] == [due]
+    assert ("land/base-gate" in [e.node_id for e in events if isinstance(e, NodeCompletedEvent)]) is due

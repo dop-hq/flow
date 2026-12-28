@@ -119,9 +119,9 @@ modules:
         exec sh -c "$gate";
       fi
 
-  # the wave run only, before `wave/gate`: the tree hash of the clean wave lane that gate is about to
-  # check, empty when the lane holds uncommitted or untracked files. `base-tree` compares the tree
-  # that landed with it; a failed `wave/gate` ends the run before anything lands
+  # the wave run only, after `wave/gate` passed: the tree hash of the clean wave lane it checked,
+  # empty when the lane holds uncommitted or untracked files (`gate` marks new files, which counts).
+  # `base-tree` compares the tree that landed with it; a failed `wave/gate` ends the run before this
   gate-tree:
     type: exec
     access: read-only
@@ -396,9 +396,9 @@ flows:
       intake: live
       concurrency: 1
       run: unit
-    - use: gate-tree
-      when: "lanes.landed"
     - use: gate
+      when: "lanes.landed"
+    - use: gate-tree
       when: "lanes.landed"
 
   unit:

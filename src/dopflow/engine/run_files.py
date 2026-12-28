@@ -26,6 +26,7 @@ from dopflow.journal import (
     awaits_resume,
     extends_run_file,
     list_run_journals,
+    resumable_runs,
     run_hold,
 )
 from dopflow.ownership import run_owned
@@ -189,16 +190,23 @@ def unfinished_merged_workflow(
     return None
 
 
-def resumable_workflows(runs_dir: Path, workflow_path: Path) -> list[WorkflowSpec]:
-    """The merged workflow of every run outside a wave that `dop resume` of `workflow_path` may
-    come to continue, those that wait for a wave run included (`_runs_with_settings`): each such
-    run goes on with its own. A copy that does not load is left to the engine to report."""
+def resumed_workflows(runs_dir: Path, workflow_path: Path, spec: WorkflowSpec) -> list[WorkflowSpec]:
+    """The workflow of every run outside a wave that `dop resume` of `workflow_path` continues, now
+    or once the wave run it waits for ends: its merged workflow, else `spec`, the one the resume
+    loaded. The resume continues the newest run of each task that may be continued
+    (`resumable_runs`), unless another process runs it. A copy that does not load is left to the
+    engine to report."""
+    newest: dict[str, EventJournal] = {}
+    for journal, state in resumable_runs(
+        runs_dir, workflow=spec.name, workflow_path=workflow_path, resume=True, waiting=True
+    ):
+        if state.only_task:
+            newest.setdefault(state.only_task, journal)
     found: list[WorkflowSpec] = []
-    for journal in _runs_with_settings(runs_dir, workflow_path, wave=False, waiting=True):
-        with contextlib.suppress(RuntimeError):
-            spec = journaled_spec(journal.run_dir, journal.read_events())
-            if spec is not None:
-                found.append(spec)
+    for journal in newest.values():
+        if not run_owned(runs_dir, journal.run_id):
+            with contextlib.suppress(RuntimeError):
+                found.append(journaled_spec(journal.run_dir, journal.read_events()) or spec)
     return found
 
 

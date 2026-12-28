@@ -21,6 +21,7 @@ from test_scheduler import Sessions, _engine, _policy, _tasks, _workflow
 from typer.testing import CliRunner
 from waits import journaled, until
 
+from dopflow import slots
 from dopflow.cli import app
 from dopflow.engine import ExecResult
 from dopflow.engine.locks import TrackedLock
@@ -501,3 +502,36 @@ def test_a_slots_directory_with_a_wider_mode_is_made_private() -> None:
     assert slot is not None
     slot.release()
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
+
+
+# ------------------------------------------------------------------ release
+
+
+@pytest.mark.parametrize("ended", ["one", "two", "three"])
+def test_a_release_frees_the_slot_of_the_holder_that_ended(ended: str) -> None:
+    router = PolicyRouter(_policy(max_concurrent=3))
+    for run_id in ("one", "two", "three"):
+        assert router.try_reserve("acct", holder=_holder(run_id))
+
+    router.release("acct", holder=_holder(ended))
+
+    machine = machine_slots()
+    assert machine is not None
+    assert {h.run_id for h in machine.holders("account", "acct")} == {"one", "two", "three"} - {ended}
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["machine", "nested in a step"])
+def test_a_release_wakes_a_waiter_of_the_same_process_at_once(monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+    monkeypatch.setattr(slots, "POLL_S", 3600)  # only the release can wake the waiter
+    if nested:
+        monkeypatch.setenv("DOP_RUN_ID", "20261227-0000-aaaa")
+    router = PolicyRouter(_policy(max_concurrent=1))
+    assert router.try_reserve("acct", holder=_holder("one"))
+
+    async def scenario() -> None:
+        waiter = asyncio.ensure_future(router.wait_for_release())
+        await asyncio.sleep(0)
+        router.release("acct", holder=_holder("one"))
+        await asyncio.wait_for(waiter, timeout=10)
+
+    asyncio.run(scenario())
