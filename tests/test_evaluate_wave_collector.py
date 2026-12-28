@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -935,6 +936,145 @@ def test_collector_reports_a_wholly_unknown_cost_as_null(tmp_path: Path) -> None
 
     assert (agg["cost_total_usd"], agg["cost_total_usd_estimated"], agg["cost_mean_usd"]) == (None, None, None)
     assert (agg["cost_range_usd"], agg["cost_estimated_share"], agg["cost_unknown_nodes"]) == ([], None, 1)
+
+
+def _gated_run(runs_dir: Path, run_id: str, *, hour: int, gate_usd: float | None = 0.5, task: str = "TASK-1") -> Path:
+    """A run with an agent node from minute 0 to 10 of `hour` and an exec gate from minute 10 to 20."""
+    journal = EventJournal(runs_dir / run_id)
+    journal.append(RunStartedEvent(run_id=run_id, workflow="w", entry="build", only_task=task))
+    journal.append(NodeStartedEvent(node_id="build/fix", flow="build", step_id="fix", node_type="agent", task_id=task))
+    journal.append(SessionBoundEvent(node_id="build/fix", task_id=task, session_id=f"s-{run_id}"))
+    journal.append(NodeCompletedEvent(node_id="build/fix", task_id=task, cost_usd=2.0))
+    journal.append(NodeStartedEvent(node_id="build/gate", flow="build", step_id="gate", node_type="exec", task_id=task))
+    journal.append(NodeCompletedEvent(node_id="build/gate", task_id=task, cost_usd=gate_usd))
+    journal.append(RunCompletedEvent(run_id=run_id, workflow="w", ok=True))
+    path = journal.run_dir / "events.jsonl"
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for line, minute in zip(lines, (0, 0, 0, 10, 10, 20, 20), strict=True):
+        line["ts"] = f"2026-12-23T{hour:02d}:{minute:02d}:00.000000Z"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    return journal.run_dir
+
+
+def _remote(run_id: str, start: str, target: str | None = "spot", **fields: object) -> dict[str, object]:
+    began = datetime.fromisoformat(f"2026-12-23T{start}:00+00:00").timestamp()
+    return {
+        "run_id": run_id, "task_id": "TASK-1", "target": target, "backend": target and f"{target}-backend",
+        "started_at": began, "ended_at": began + 120, "duration_seconds": 120.0, "command_seconds": 90.0,
+        "cost_usd": 0.25, **fields,
+    }
+
+
+def _history(tmp_path: Path, *rows: dict[str, object]) -> Path:
+    path = tmp_path / "runs-history.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def test_collector_lists_runner_cost_and_minutes_per_target_apart_from_the_agents(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run = collect.collect_run(_gated_run(runs_dir, "20261223-0900-aaaa", hour=9), REPO_ROOT, {})
+    history = _history(
+        tmp_path,
+        _remote("a", "09:11"),
+        _remote("b", "09:14", "reserve", duration_seconds=60.0, command_seconds=None),
+        _remote("in-the-agent-session", "09:05", cost_usd=0.1),
+        _remote("local", "09:12", None),
+        _remote("other-task", "09:12", task_id="TASK-2"),
+        _remote("no-task", "09:12", task_id=None),
+        _remote("later", "09:40"),
+    )
+
+    collect.attach_runners([run], runs_dir, collect.read_remote_runs(history))
+    agg = collect.summary([run], REPO_ROOT)
+
+    assert agg["runners"] == {
+        "runs": 3,
+        "cost_usd": 0.6,
+        "minutes": 5.0,
+        "command_minutes": None,
+        "runs_without_cost": 0,
+        "started_by_agents": {"runs": 1, "cost_usd": 0.1},
+        "by_target": {
+            "reserve": {"backend": "reserve-backend", "runs": 1, "cost_usd": 0.25, "minutes": 1.0, "command_minutes": None, "runs_without_cost": 0},
+            "spot": {"backend": "spot-backend", "runs": 2, "cost_usd": 0.35, "minutes": 4.0, "command_minutes": 3.0, "runs_without_cost": 0},
+        },
+    }
+    assert run["tasks"][0]["runners"] == run["runners"] == agg["runners"]
+    # the journal's total holds the gate's cost, the agents' figure does not
+    assert (agg["cost_total_usd"], agg["cost_exec_journaled_usd"], agg["cost_agents_usd"]) == (2.5, 0.5, 2.0)
+    assert agg["cost_with_runners_usd"] == 2.6
+
+
+def test_collector_counts_a_remote_run_once_for_the_attempt_that_started_last(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    first = _gated_run(runs_dir, "20261223-0900-aaaa", hour=9)
+    second = _gated_run(runs_dir, "20261223-0905-bbbb", hour=9)
+    # the second run's gate starts while the first one's is still open
+    path = second / "events.jsonl"
+    path.write_text(path.read_text(encoding="utf-8").replace("T09:10:", "T09:15:"), encoding="utf-8")
+    runs = [collect.collect_run(d, REPO_ROOT, {}) for d in (first, second)]
+
+    collect.attach_runners(runs, runs_dir, collect.read_remote_runs(_history(tmp_path, _remote("a", "09:16"))))
+
+    assert [r["runners"]["runs"] for r in runs] == [0, 1]
+    assert collect.summary(runs, REPO_ROOT)["runners"]["runs"] == 1
+
+
+def test_collector_counts_the_remote_run_of_an_attempt_a_resume_cut_off(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run_dir = _gated_run(runs_dir, "20261223-0900-aaaa", hour=9)
+    path = run_dir / "events.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    resumed = [lines[0], lines[4], lines[5], lines[6]]
+    resumed = [line.replace("T09:", "T10:") for line in resumed]
+    path.write_text("\n".join([*lines[:5], *resumed]) + "\n", encoding="utf-8")
+    run = collect.collect_run(run_dir, REPO_ROOT, {})
+
+    collect.attach_runners([run], runs_dir, collect.read_remote_runs(_history(tmp_path, _remote("a", "09:11"))))
+
+    assert run["runners"]["runs"] == 1
+
+
+def test_collector_names_remote_runs_with_no_cost_and_skips_unreadable_lines(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run = collect.collect_run(_gated_run(runs_dir, "20261223-0900-aaaa", hour=9), REPO_ROOT, {})
+    history = _history(tmp_path, _remote("cancelled", "09:11", cost_usd=0.0))
+    with history.open("a", encoding="utf-8") as fh:
+        fh.write('cut off {"run_id"\n[]\n{"target": "spot"}\n')
+
+    collect.attach_runners([run], runs_dir, collect.read_remote_runs(history))
+
+    assert (run["runners"]["runs"], run["runners"]["runs_without_cost"], run["runners"]["cost_usd"]) == (1, 1, 0)
+
+
+def test_collector_reports_runners_as_null_without_a_burst_history(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run = collect.collect_run(_gated_run(runs_dir, "20261223-0900-aaaa", hour=9), REPO_ROOT, {})
+
+    remote = collect.read_remote_runs(tmp_path / "missing.jsonl")
+    collect.attach_runners([run], runs_dir, remote)
+    agg = collect.summary([run], REPO_ROOT)
+
+    assert remote is None
+    assert (run["runners"], agg["runners"], agg["cost_with_runners_usd"]) == (None, None, None)
+    assert agg["cost_agents_usd"] == 2.0
+
+
+def test_burst_history_lies_in_the_cache_directory_dop_burst_uses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    collect = _load_collector()
+    monkeypatch.setenv("DOP_BURST_CACHE_DIR", str(tmp_path))
+    assert collect.burst_history() == tmp_path / "runs-history.jsonl"
+    monkeypatch.delenv("DOP_BURST_CACHE_DIR")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert collect.burst_history() == tmp_path / "home/.cache/dop/burst/runs-history.jsonl"
 
 
 def test_collector_fails_when_dop_report_fails(tmp_path: Path) -> None:

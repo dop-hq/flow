@@ -6,10 +6,12 @@ Usage (from the repo root):
 Options: --workflow dopflow.yaml (module access levels), --repo ., --runs-dir DIR (default paths.runs of the
 policy), --out FILE,
 --feedback FILE (human verdicts, default $DOP_FEEDBACK, else paths.feedback of the policy),
---policy FILE (experiments).
-A missing feedback file is no feedback.
+--policy FILE (experiments),
+--burst-history FILE (finished runs of dop-burst, default runs-history.jsonl in $DOP_BURST_CACHE_DIR,
+else in ~/.cache/dop/burst).
+A missing feedback file is no feedback; without a burst history the runner figures are null.
 
-Every value here is measured: from the journal, the session logs, `dop report --json` or git.
+Every value here is measured: from the journal, the session logs, `dop report --json`, the history of dop-burst or git.
 Claims (board notes, commit-message prose) are the evaluator's job, not this script's.
 Writes nothing but --out.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -496,6 +499,95 @@ def _sum_by_module(tasks: list[dict]) -> dict[str, int]:
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
+def burst_history() -> Path:
+    """Where dop-burst appends its finished runs."""
+    cache = os.environ.get("DOP_BURST_CACHE_DIR")
+    return (Path(cache).expanduser() if cache else Path.home() / ".cache" / "dop" / "burst") / "runs-history.jsonl"
+
+
+def read_remote_runs(path: Path) -> list[dict[str, Any]] | None:
+    """The finished runs of dop-burst that ran on a remote target for a task; None without a history file."""
+    if not path.is_file():
+        return None
+    rows = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("target") and row.get("task_id") and row.get("started_at"):
+            rows.append(row)
+    return rows
+
+
+def attempt_spans(evs: list[dict]) -> list[dict[str, Any]]:
+    """Start and end of every node attempt. One without an end lasts until the resume that cut it off,
+    or else until the journal's last event."""
+    spans: list[dict[str, Any]] = []
+    open_spans: dict[tuple[str, str | None], dict[str, Any]] = {}
+    for e in evs:
+        at = ts(e["ts"]).timestamp()
+        for span in open_spans.values():
+            span["end"] = at
+        if e["event"] == "run_started":
+            open_spans.clear()
+        if e["event"] == "node_started":
+            span = {"task": e.get("task_id"), "node": e["node_id"], "type": e.get("node_type"), "start": at, "end": at}
+            open_spans[(e["node_id"], e.get("task_id"))] = span
+            spans.append(span)
+        elif e["event"] in ("node_completed", "node_failed", "node_waiting"):
+            open_spans.pop((e["node_id"], e.get("task_id")), None)
+    return spans
+
+
+def _runner_totals(rows: list[dict]) -> dict[str, Any]:
+    # older records of dop-burst lack the command's own time; a sum without them would be too small
+    command = [r.get("command_seconds") for r in rows]
+    return {
+        "runs": len(rows),
+        "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rows), 4),
+        "minutes": round(sum(r.get("duration_seconds") or 0 for r in rows) / 60, 1),
+        "command_minutes": None if None in command else round(sum(command) / 60, 1),
+        "runs_without_cost": sum(1 for r in rows if not r.get("cost_usd")),
+    }
+
+
+def runner_figures(rows: list[dict]) -> dict[str, Any]:
+    """Runs, cost and minutes on remote runners, in total and per target."""
+    by_agents = _runner_totals([r for r in rows if r["node_type"] == "agent"])
+    return {
+        **_runner_totals(rows),
+        # no journal holds these: only an exec node reads the cost its command reports
+        "started_by_agents": {k: by_agents[k] for k in ("runs", "cost_usd")},
+        "by_target": {
+            target: {"backend": next(r.get("backend") for r in rows if r["target"] == target),
+                     **_runner_totals([r for r in rows if r["target"] == target])}
+            for target in sorted({r["target"] for r in rows})
+        },
+    }
+
+
+def attach_runners(runs: list[dict], runs_dir: Path, remote: list[dict] | None) -> None:
+    """Give each run and task the remote runs that started during one of its attempts.
+
+    A remote run names its task but no dopflow run, so task and start time decide. Where attempts
+    overlap, it counts once, for the one that started last.
+    """
+    spans = [(r["run_id"], s) for r in runs for s in attempt_spans(events(runs_dir / r["run_id"]))]
+    owned: dict[str, list[dict]] = {r["run_id"]: [] for r in runs}
+    for row in remote or []:
+        hits = [(i, s) for i, s in spans if s["task"] == row["task_id"] and s["start"] <= row["started_at"] <= s["end"]]
+        if hits:
+            run_id, span = max(hits, key=lambda hit: hit[1]["start"])
+            owned[run_id].append({**row, "node_type": span["type"]})
+    for r in runs:
+        rows = owned[r["run_id"]]
+        r["runner_rows"] = None if remote is None else rows
+        r["runners"] = None if remote is None else runner_figures(rows)
+        for t in [*r["tasks"], *r["wave_steps"]]:
+            t["runners"] = None if remote is None else runner_figures([x for x in rows if x["task_id"] == t["task"]])
+
+
 def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Path | None = None) -> dict[str, Any]:
     evs = events(run_dir)
     # a feedback file that does not exist makes the report hold no `feedback` at all
@@ -505,6 +597,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
     completed = next((e for e in reversed(evs) if e["event"] == "run_completed"), None)
     start_ts = started.get("ts") if started else None
     end_ts = (completed or (evs[-1] if evs else {})).get("ts")
+    exec_nodes = {e["node_id"] for e in evs if e["event"] == "node_started" and e.get("node_type") == "exec"}
     node_modules = {e["node_id"]: e.get("module", "") for e in evs if e["event"] == "node_started"}
     counts: dict[str, int] = {}
     for e in evs:
@@ -548,6 +641,8 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
             "cost_usd": measured_cost(*parts),
             "cost_usd_estimated": estimated_cost(*parts),
             "cost_unknown": cost["unknown"],
+            # the part of cost_usd that commands reported, such as the remote runs of a gate
+            "cost_exec_usd": round(sum(v for k, v in cost["nodes"].items() if k in exec_nodes), 4),
             "cost_by_node": {k: round(v, 4) for k, v in cost["nodes"].items()},
             "cost_by_node_estimated": {k: round(v, 4) for k, v in cost["estimated"].items()},
             "tokens": _tokens(evs, unit),
@@ -628,6 +723,11 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
     for t in work:
         for n, c in [*t["cost_by_node"].items(), *t["cost_by_node_estimated"].items()]:
             node_cost[n.split("/", 1)[-1]] = node_cost.get(n.split("/", 1)[-1], 0) + c
+    exec_usd = round(sum(t.get("cost_exec_usd") or 0 for t in work), 4)
+    # the journal's exec costs give way to the runs dop-burst recorded, so no remote run counts twice
+    agents = (round(measured - exec_usd, 4), estimated, unknown)
+    known_rows = [r["runner_rows"] for r in runs if r.get("runner_rows") is not None]
+    runners = runner_figures([row for rows in known_rows for row in rows]) if known_rows else None
     first = min((r["start"] for r in runs if r["start"]), default=None)
     return {
         "runs": len(runs),
@@ -638,6 +738,10 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
         "cost_total_usd": measured_cost(*totals),
         "cost_total_usd_estimated": estimated_cost(*totals),
         "cost_unknown_nodes": unknown,
+        "cost_agents_usd": measured_cost(*agents),
+        "cost_exec_journaled_usd": exec_usd,
+        "cost_with_runners_usd": known_cost(agents[0] + runners["cost_usd"], *agents[1:]) if runners else None,
+        "runners": runners,
         "cost_estimated_share": round(estimated / total, 3) if total else None,
         "cost_mean_usd": None if known_cost(*totals) is None else round(total / len(tasks), 4) if tasks else 0,
         "cost_range_usd": [min(costs), max(costs)] if costs else [],
@@ -710,6 +814,7 @@ def main() -> None:
     p.add_argument("--out")
     p.add_argument("--feedback", help="feedback file (default: $DOP_FEEDBACK, else paths.feedback of the policy)")
     p.add_argument("--policy", help="policy.yaml with the experiments (default: as dop compare)")
+    p.add_argument("--burst-history", help="finished runs of dop-burst (default: runs-history.jsonl in its cache)")
     a = p.parse_args()
     repo = Path(a.repo).resolve()
     runs_dir = _default_runs_dir(
@@ -730,9 +835,15 @@ def main() -> None:
     access = module_access(Path(a.workflow))
     fb_path = Path(a.feedback).resolve() if a.feedback else resolved_feedback(repo, a.policy)
     runs = [collect_run(runs_dir / i, repo, access, fb_path) for i in ids]
+    history = Path(a.burst_history).resolve() if a.burst_history else burst_history()
+    remote = read_remote_runs(history)
+    attach_runners(runs, runs_dir, remote)
+    totals = summary(runs, repo)
+    for r in runs:
+        del r["runner_rows"]
     feedback = read_feedback(fb_path)
     result = {
-        "summary": summary(runs, repo),
+        "summary": totals,
         "pushes": pushes_between(repo, result_window(runs)),
         "runs": runs,
         # the JSON `dop compare --json` prints, over exactly these runs
@@ -742,6 +853,7 @@ def main() -> None:
             feedback=feedback,
         ),
         "feedback": {"path": str(fb_path), "exists": feedback is not None},
+        "burst_history": {"path": str(history), "exists": remote is not None},
     }
     text = json.dumps(result, indent=2, default=str)
     if a.out:
