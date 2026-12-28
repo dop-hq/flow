@@ -436,6 +436,23 @@ def test_bash_quote_that_opens_inside_the_word(project: Path, typed: str, expect
     assert out == expected
 
 
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        # bash breaks the word only at an unquoted and unescaped `=` or `:`
+        ('--route "llm=main",sp', "llm=main,spare"),
+        ("--route 'llm=main',sp", "llm=main,spare"),
+        ("--route llm\\=sp", "llm=spare"),
+        ('--route "llm"=sp', "spare"),
+        ('--route="llm=main",sp', "llm=main,spare"),
+    ],
+)
+def test_bash_keeps_what_a_quoted_or_escaped_break_does_not_cut(project: Path, typed: str, expected: str) -> None:
+    line = f"dop run --policy policy.yaml {typed}"
+    out = _protocol("bash", _DOPFLOW_COMP_LINE=line, _DOPFLOW_COMP_WORDBREAKS=" =:\"'")
+    assert out == expected
+
+
 def test_bash_keeps_the_word_when_colon_is_no_word_break(project: Path) -> None:
     line = "dop run --policy policy.yaml --route implement:de"
     out = _protocol("bash", _DOPFLOW_COMP_LINE=line, _DOPFLOW_COMP_WORDBREAKS=" =")

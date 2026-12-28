@@ -20,8 +20,8 @@ from dopflow.protocols import LogStep
 from dopflow.run_read import (
     AttemptRead,
     RunRead,
-    read_attempt_log,
     read_events,
+    read_log_of_starts,
     read_prompt_file,
     read_run_starts,
     run_is_live,
@@ -166,13 +166,13 @@ def _step_lines(step: LogStep) -> list[Line]:
     return lines
 
 
-def _session_lines(runs_dir: Path, att: AttemptRead, log_path: Path | None) -> list[Line]:
+def _session_lines(run_dir: Path, starts: list[NodeStartedEvent], log_path: Path | None) -> list[Line]:
     if log_path is None:
         return ["no session log: the journal names none"]
     if not log_path.is_file():
         return [f"no session log: {log_path} does not exist"]
     try:
-        log = read_attempt_log(runs_dir, att.run_id, att.node_id, att.attempt, att.task_id)
+        log = read_log_of_starts(run_dir, starts)
     except Exception as exc:  # noqa: BLE001 - a log its reader fails on is named, the outline still shows
         return [f"the session log cannot be read: {type(exc).__name__}: {exc}", f"it lies at {log_path}"]
     if log is None:
@@ -217,7 +217,7 @@ def _finding_lines(finding: Any) -> list[Line]:
     return [*_split(head, "  ", tone), *_split(str(finding.get("body") or ""), "    ", tone)]
 
 
-def _output_lines(att: AttemptRead, status: str) -> list[Line]:
+def _output_lines(att: AttemptRead, status: str, parked: str | None) -> list[Line]:
     lines: list[Line] = []
     if att.exit_code is not None:
         text = f"exit {att.exit_code}"
@@ -225,7 +225,9 @@ def _output_lines(att: AttemptRead, status: str) -> list[Line]:
     if att.error:
         kind = f" ({att.end_kind})" if att.end_kind and att.end_kind != "error" else ""
         lines += [{"text": f"failed{kind}:", "tone": "bad"}, *_split(shortened(clean(att.error)), "  ", "bad")]
-    if att.waiting:
+    if parked is not None:
+        lines += _split(f"parked: {shortened(clean(parked))}", tone="warn")
+    elif att.waiting:
         lines += _split(f"waiting: {shortened(clean(att.waiting))}", tone="warn")
     for key, value in att.outputs.items():
         if is_findings_key(key) and isinstance(value, list):
@@ -259,8 +261,11 @@ def _section(
     title: str,
     section_id: str,
     live: bool,
+    parked: str | None,
 ) -> dict[str, Any]:
     run_dir = runs_dir / att.run_id
+    if parked is not None:  # the run parked on this failed attempt and then went on
+        att = att.model_copy(update={"status": "failed"})
     status = "interrupted" if att.status == "running" and not live else att.status
     running = status == "running"
     named = next((s.log_path for s in reversed(starts) if s.log_path), None)
@@ -278,7 +283,7 @@ def _section(
     if att.node_type not in ("agent", "exec"):
         session: list[Line] = [f"a {att.node_type} step writes no log"]
     else:
-        session = _session_lines(runs_dir, att, log_path)
+        session = _session_lines(run_dir, starts, log_path)
     entries.append(_entry("session", "Session", session, open=running, file=file))
 
     high = _high(att)
@@ -289,7 +294,7 @@ def _section(
         _entry(
             "output",
             "Output",
-            _output_lines(att, status),
+            _output_lines(att, status, parked),
             open=red,
             red=red,
             tone="bad" if red else None,
@@ -304,7 +309,12 @@ def _section(
     return {**section, "entries": entries}
 
 
-def _sections(runs_dir: Path, run: RunRead, starts: list[list[NodeStartedEvent]], live: bool) -> list[dict[str, Any]]:
+def _sections(
+    runs_dir: Path, run: RunRead, starts: list[list[NodeStartedEvent]], parks: dict[int, str], live: bool
+) -> list[dict[str, Any]]:
+    # an attempt the run parked on and whose step ran again later
+    later = {(att.task_id, att.node_id): i for i, att in enumerate(run.attempts)}
+    passed = {i: why for i, why in parks.items() if later[(run.attempts[i].task_id, run.attempts[i].node_id)] > i}
     tasks = {a.task_id for a in run.attempts}
     flows: dict[str, set[str]] = {}
     for att in run.attempts:
@@ -312,7 +322,7 @@ def _sections(runs_dir: Path, run: RunRead, starts: list[list[NodeStartedEvent]]
     last: dict[tuple[str | None, str], tuple[AttemptRead, list[NodeStartedEvent]]] = {}
     seen: dict[str, int] = {}
     out: list[dict[str, Any]] = []
-    for att, own in zip(run.attempts, starts, strict=True):
+    for index, (att, own) in enumerate(zip(run.attempts, starts, strict=True)):
         name = att.node_id if len(flows[att.step_id]) > 1 else att.step_id
         if len(tasks) > 1 and att.task_id:
             name = f"{att.task_id} {name}"
@@ -323,7 +333,14 @@ def _sections(runs_dir: Path, run: RunRead, starts: list[list[NodeStartedEvent]]
         key = (att.task_id, att.node_id)
         out.append(
             _section(
-                runs_dir, att, own, last.get(key), title=f"{name} #{att.attempt}", section_id=section_id, live=live
+                runs_dir,
+                att,
+                own,
+                last.get(key),
+                title=f"{name} #{att.attempt}",
+                section_id=section_id,
+                live=live,
+                parked=passed.get(index),
             )
         )
         last[key] = (att, own)
@@ -366,8 +383,8 @@ def build_outline(runs_dir: Path, run_id: str) -> dict[str, Any]:
     try:
         # asked before the journal is read: a run that ends in between is read once more
         live = run_is_live(runs_dir, run_id)
-        run, starts = read_run_starts(runs_dir, run_id)
-        sections = _sections(runs_dir, run, starts, live)
+        run, starts, parks = read_run_starts(runs_dir, run_id)
+        sections = _sections(runs_dir, run, starts, parks, live)
         units = _unit_runs(runs_dir, run_id)
     except LookupError as exc:
         raise SessionNotFound(str(exc)) from None

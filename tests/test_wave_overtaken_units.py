@@ -23,7 +23,15 @@ from typer.testing import CliRunner
 
 from dopflow.cli import app
 from dopflow.engine import StepEngine
-from dopflow.journal import EventJournal, kept_lane_tasks, run_hold
+from dopflow.journal import (
+    EventJournal,
+    RunCompletedEvent,
+    RunStartedEvent,
+    UnitRunEndedEvent,
+    kept_lane_tasks,
+    run_hold,
+    unit_run_finish,
+)
 from dopflow.wave_commands import WaveRefreshCommand, append_wave_command
 
 runner = CliRunner()
@@ -153,6 +161,42 @@ def test_a_wave_parked_again_keeps_the_overtaken_unit_left_out(tmp_path: Path) -
     assert EventJournal(tmp_path / "runs" / other).reconstruct().status == "completed", result.output
     assert _events_of(tmp_path, unit_run) == before, result.output
     assert len(_run_of(tmp_path, "T-1")) == 2, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("pool_ended", [False, True], ids=["pool_continued", "pool_restored"])
+def test_a_wave_parked_again_no_longer_advises_to_close_a_unit_run_that_is_closed(
+    tmp_path: Path, pool_ended: bool
+) -> None:
+    doc = _doc(tmp_path, intake="live")
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-1 && exit 75; test -e {tmp_path}/inside || exit 75",
+        "park_on_exit": 75,
+    }
+    if pool_ended:  # the wave parks after its pool, which a resume then only reads again
+        doc["modules"]["inside"]["cmd"] = f"test {{{{task.id}}}} = T-1 && test ! -e {tmp_path}/inside && exit 75; true"
+        doc["modules"]["after"] = {"type": "exec", "cmd": f"test -e {tmp_path}/after || exit 75", "park_on_exit": 75}
+        doc["flows"]["build"].append({"use": "after"})
+    base, _child, args = _layout(tmp_path, doc, "T-1", "T-2")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    unit_run = _unit_run(tmp_path, "T-1")
+    _complete_outside(tmp_path, base, args, "T-1")
+    parked = runner.invoke(app, ["resume", *args])  # the wave parks again
+    assert _unwrapped(f"dop close {unit_run}") in _unwrapped(parked.output), parked.output
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+    (tmp_path / "inside").touch()
+    (tmp_path / "after").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    output = _unwrapped(result.output)
+    assert _unwrapped(f"unit run {unit_run} is not continued") in output, result.output
+    assert _unwrapped(f"dop close {unit_run}") not in output, result.output
 
 
 @pytest.mark.order_free
@@ -638,6 +682,33 @@ def test_dop_resume_runs_a_unit_whose_kept_lane_holds_an_unlanded_task(
 
 @pytest.mark.order_free
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("started", [True, False], ids=["interrupted_unit_run", "unit_not_started"])
+def test_a_left_out_unit_claims_no_time_of_the_run_that_completed_a_kept_task(tmp_path: Path, started: bool) -> None:
+    base, args = _kept_mate(tmp_path)
+    pooled = base.read_text(encoding="utf-8")
+    (tmp_path / "park").unlink()
+    (first,) = _complete_outside(tmp_path, base, args, "T-0")  # before the wave starts
+    _write(base, pooled)
+    _set_status(tmp_path, "T-0", "done")
+    (tmp_path / "park").touch()
+    if not started:
+        (tmp_path / "before").unlink()
+    runner.invoke(app, ["run", *args])
+    _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "before").touch()
+    (tmp_path / "inside").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    output = _unwrapped(result.output)
+    assert _unwrapped(f"run {first} completed T-0") in output, result.output
+    for claim in ("after the wave run started", "after it"):
+        assert _unwrapped(claim) not in output, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
 def test_a_waiting_run_of_a_kept_task_waits_for_the_wave_whose_open_task_was_completed(tmp_path: Path) -> None:
     base, args = _kept_mate(tmp_path)
     runner.invoke(app, ["run", *args])
@@ -898,6 +969,58 @@ def test_a_task_the_split_left_out_does_not_keep_its_unit_from_being_left_out(tm
     assert result.exit_code == 0, result.output
     assert _events_of(tmp_path, unit_run) == before, result.output
     assert _ends(tmp_path, wave)["P"]["status"] == "not_started", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_kept_task_the_split_left_out_does_not_keep_its_unit_from_being_left_out(tmp_path: Path) -> None:
+    base, args = _kept_mate(tmp_path)  # T-0 passed, unlanded on the kept lane of P
+    plan = {"packages": [{"tasks": ["T-1"]}], "left_out": [{"task": "T-0", "reason": "which API?"}]}
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    doc["flows"]["build"][1]["split"] = "split"
+    doc["tasks"]["transitions"]["parked"] = {"to": "blocked"}
+    doc["modules"]["split"] = {
+        "type": "exec",
+        "access": "read-only",
+        "cmd": f"echo '{json.dumps({'unit.packages': plan})}'",
+        "outputs": ["unit.packages"],
+    }
+    _write(base, doc)
+    _set_status(tmp_path, "T-0", "ready")
+    runner.invoke(app, ["run", *args])  # the split leaves T-0 out, the package of T-1 parks
+    wave = _run_of(tmp_path, "wave")[-1]
+    unit_run = _run_of(tmp_path, "P")[-1]
+    assert [e.task for e in EventJournal(tmp_path / "runs" / unit_run).reconstruct().left_out] == ["T-0"]
+    (later,) = _complete_outside(tmp_path, base, args, "T-1")
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, unit_run)
+
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True)
+    result = runner.invoke(app, ["resume", *args])
+
+    assert hold is not None and (hold.run_id, hold.overtaken) == (later, True)
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, unit_run) == before, result.output
+    assert _ends(tmp_path, wave)["P"]["status"] == "not_started", result.output
+
+
+@pytest.mark.parametrize("case", ["awaiting", "unit_run_ended", "wave_over"])
+def test_kept_lane_tasks_count_only_while_the_wave_can_continue_the_unit_run(tmp_path: Path, case: str) -> None:
+    wave_id, unit_id = "20261201-1000-aaaa", "20261201-1001-bbbb"
+    wave = EventJournal(tmp_path / wave_id)
+    wave.append(RunStartedEvent(run_id=wave_id, workflow="w", entry="build", wave_units=["P"]))
+    if case == "unit_run_ended":
+        wave.append(UnitRunEndedEvent(node_id="build/lanes", unit="P", run_id=unit_id, landed=False, status="failed"))
+    if case == "wave_over":
+        wave.append(RunCompletedEvent(run_id=wave_id, ok=True))
+    unit = EventJournal(tmp_path / unit_id)
+    unit.append(
+        RunStartedEvent(run_id=unit_id, workflow="w", entry="build", wave_run=wave_id, only_task="P", unit_tasks=["T-1"])
+    )
+
+    finish = unit_run_finish(tmp_path, unit, wave.read_events(), kept=lambda: {"P": ["T-0"]})
+
+    assert finish.left == (["T-1", "T-0"] if case == "awaiting" else ["T-1"])
 
 
 @pytest.mark.order_free

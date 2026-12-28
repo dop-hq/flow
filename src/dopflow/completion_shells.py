@@ -111,6 +111,26 @@ def _split(line: str) -> tuple[list[str], str]:
     return words, ""
 
 
+def _after_last_break(line: str, breaks: str) -> int:
+    """The end of the last word break in the last word of `line` that is neither quoted nor
+    escaped, as readline counts it; 0 without one."""
+    quote, end, escaped = "", 0, False
+    for i, c in enumerate(line):
+        if escaped:
+            escaped = False
+        elif c == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            quote = "" if c == quote else quote
+        elif c in "\"'":
+            quote = c
+        elif c in " \t\r\n":
+            end = 0
+        elif c in breaks:
+            end = i + 1
+    return end
+
+
 def _before_quote(line: str, quote: str) -> str:
     """The last word of `line` up to where its open `quote` starts, as the shell reads it."""
     start = line.rfind(quote)
@@ -140,7 +160,9 @@ class _Bash(BashComplete):
             cut = len(_before_quote(line, quote))
         else:
             breaks = os.environ.get(_WORDBREAKS_ENV, "")
-            cut = max((incomplete.rfind(c) + 1 for c in "=:" if c in breaks), default=0)
+            end = _after_last_break(line, "".join(c for c in "=:" if c in breaks))
+            # as long as the shell reads the word up to there
+            cut = len(_split(line[:end] + "\x01")[0][-1]) - 1 if end else 0
         return "\n".join(value[cut:] for value, _ in _lines(self, args, incomplete))
 
 

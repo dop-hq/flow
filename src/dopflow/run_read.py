@@ -429,9 +429,11 @@ def _attempts(
     *,
     policy: PolicySpec | None = None,
     starts: list[list[NodeStartedEvent]] | None = None,
+    parks: dict[int, str] | None = None,
 ) -> tuple[list[AttemptRead], int, float | None, float | None]:
     """The attempts `events` tell of; `starts`, when given, gets each attempt's `node_started`
-    events at the attempt's index."""
+    events at the attempt's index, and `parks` the park reason of each attempt the run parked on,
+    by its index."""
     attempts: list[AttemptRead] = []
     starts_of: dict[int, list[NodeStartedEvent]] = {}  # id(attempt) -> its starts
     latest: dict[str, AttemptRead] = {}  # node key -> its latest attempt
@@ -499,6 +501,8 @@ def _attempts(
                 rec.status = "waiting"
                 rec.waiting = ev.reason
                 rec.resets_at = ev.resets_at
+                if ev.parks_step and parks is not None:
+                    parks[next(i for i, a in enumerate(attempts) if a is rec)] = ev.reason
                 continue
             rec.status = "completed" if isinstance(ev, NodeCompletedEvent) else "failed"
             rec.ended_at = ev.ts
@@ -558,7 +562,12 @@ def _experiments(events: list[JournalEvent]) -> dict[str, dict[str, str]]:
     return arms
 
 
-def _run(journal: EventJournal, *, starts: list[list[NodeStartedEvent]] | None = None) -> RunRead:
+def _run(
+    journal: EventJournal,
+    *,
+    starts: list[list[NodeStartedEvent]] | None = None,
+    parks: dict[int, str] | None = None,
+) -> RunRead:
     events = journal.read_events()
     state = journal.reconstruct()
     policy = load_journaled_policy(journal.run_dir, events)
@@ -566,7 +575,9 @@ def _run(journal: EventJournal, *, starts: list[list[NodeStartedEvent]] | None =
     if not tasks:
         started = (board_task(ev.task_id, journal.run_id) for ev in events if isinstance(ev, NodeStartedEvent))
         tasks = list(dict.fromkeys(t for t in started if t))
-    attempts, live_tokens, live_cost, live_est = _attempts(journal.run_id, journal.run_dir, events, policy=policy, starts=starts)
+    attempts, live_tokens, live_cost, live_est = _attempts(
+        journal.run_id, journal.run_dir, events, policy=policy, starts=starts, parks=parks
+    )
     cost_usd = _add(state.total_cost_usd if state.has_known_cost else None, live_cost)
     cost_usd_estimated = _add(state.total_cost_usd_estimated if state.has_estimated_cost else None, live_est)
     tokens = state.total_tokens + live_tokens
@@ -630,14 +641,18 @@ def read_run(runs_dir: Path, run_id: str) -> RunRead:
     return _run(EventJournal(_run_dir(runs_dir, run_id)))
 
 
-def read_run_starts(runs_dir: Path, run_id: str) -> tuple[RunRead, list[list[NodeStartedEvent]]]:
-    """`read_run`, with the `node_started` events of each attempt at the attempt's index.
+def read_run_starts(
+    runs_dir: Path, run_id: str
+) -> tuple[RunRead, list[list[NodeStartedEvent]], dict[int, str]]:
+    """`read_run`, with the `node_started` events of each attempt at the attempt's index, and the
+    park reason of each attempt the run parked on (`on_fail.park`), by its index.
 
     Raises:
         LookupError: `run_id` names no run under `runs_dir`.
     """
     starts: list[list[NodeStartedEvent]] = []
-    return _run(EventJournal(_run_dir(runs_dir, run_id)), starts=starts), starts
+    parks: dict[int, str] = {}
+    return _run(EventJournal(_run_dir(runs_dir, run_id)), starts=starts, parks=parks), starts, parks
 
 
 def read_experiments(policy_path: Path | None) -> dict[str, ExperimentRead]:
@@ -779,7 +794,13 @@ def read_attempt_log(
         LookupError: no such run or attempt.
     """
     run_dir = _run_dir(runs_dir, run_id)
-    starts = [ev for ev in _started(run_dir, node_id, attempt, task_id) if ev.log_path]
+    return read_log_of_starts(run_dir, _started(run_dir, node_id, attempt, task_id))
+
+
+def read_log_of_starts(run_dir: Path, attempt_starts: list[NodeStartedEvent]) -> AttemptLog | None:
+    """`read_attempt_log` for the attempt of the run in `run_dir` whose `node_started` events are
+    `attempt_starts`, without reading the journal."""
+    starts = [ev for ev in attempt_starts if ev.log_path]
     if not starts:
         return None
     path = session_log_path(run_dir, str(starts[-1].log_path))

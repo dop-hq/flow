@@ -245,6 +245,11 @@ def failed_waves(runs_dir: Path) -> list[EventJournal]:
     ]
 
 
+def _close_advice(unit_run: str) -> str:
+    """How the error of a unit the wave left out ends while its unit run `unit_run` is open."""
+    return f"; close it with dop close {unit_run}"
+
+
 def _open_units_note(runs_dir: Path, wave_run: str) -> str:
     """The open unit runs `dop close` closes with the wave run `wave_run`, as a sentence part."""
     units = open_unit_runs(runs_dir, wave_run)
@@ -1140,13 +1145,13 @@ class WaveMixin(EngineHost):
             landed_tasks: list[str] = []
             met: dict[str, MetCriteria] = {}
             if unit_run is None:
-                why = f"not started: {note} after the wave run started"
+                why = f"not started: {note}"
             else:
                 unit_journal = EventJournal(self.runs_dir / unit_run)
                 state = unit_journal.reconstruct()
-                why = f"unit run {unit_run} is not continued: {note} after it"
+                why = f"unit run {unit_run} is not continued: {note}"
                 if state.status != "closed":
-                    why += f"; close it with dop close {unit_run}"
+                    why += _close_advice(unit_run)
                 landed_tasks = landed_passes(unit_journal)
                 reported = state.met_criteria
                 met = {t: m for t, m in reported.items() if t in landed_tasks}
@@ -1180,7 +1185,7 @@ class WaveMixin(EngineHost):
                             run_id=journaled.run_id,
                             landed=journaled.landed,
                             status=journaled.status,
-                            error=journaled.error,
+                            error=self._standing_error(journaled),
                             landed_tasks=_ended_landed_tasks(journaled, unit_tasks.get(unit_id, [unit_id])),
                             met_criteria=dict(journaled.met_criteria),
                         )
@@ -1580,7 +1585,7 @@ class WaveMixin(EngineHost):
                     run_id=ev.run_id,
                     landed=ev.landed,
                     status=ev.status,
-                    error=ev.error,
+                    error=self._standing_error(ev),
                     landed_tasks=landed_tasks,
                     met_criteria=dict(ev.met_criteria),
                 )
@@ -1593,6 +1598,15 @@ class WaveMixin(EngineHost):
         run.wave.landed.extend(prior.ended.landed)
         run.outputs[f"{step.step_id}.landed"] = list(prior.ended.landed)
         run.outputs[f"{step.step_id}.not_landed"] = list(prior.ended.not_landed)
+
+    def _standing_error(self, ended: UnitRunEndedEvent) -> str | None:
+        """The error of a journaled unit end as it holds now: without the advice to close its unit
+        run once that run is closed."""
+        if ended.run_id is None or ended.error is None or not ended.error.endswith(_close_advice(ended.run_id)):
+            return ended.error
+        if EventJournal(self.runs_dir / ended.run_id).reconstruct().status != "closed":
+            return ended.error
+        return ended.error.removesuffix(_close_advice(ended.run_id))
 
     def _pool_resume_tasks(
         self, step: StepSpec, units: list[str], prior: PoolPass

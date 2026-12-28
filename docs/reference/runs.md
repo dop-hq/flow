@@ -710,6 +710,7 @@ From the second attempt of an agent step on, Input holds the difference between 
 The section of a running attempt is open and every other one is folded.
 A failed attempt, an exit code other than 0 and a `high` finding mark the Output entry `red`, which `n` in the window jumps to.
 A failed attempt the run parks on reads as `waiting` and keeps its error, exit code and `red` mark.
+Once its step runs again, that attempt reads as `failed`, and its Output entry names the park reason as `parked`.
 The `file` of an entry is the prompt file or the log, which `e` opens whole.
 `live` is true while a process runs the run, so yard-tui reads it again and holds what was logged since.
 A prompt that was not kept, a missing log and a harness without a `read_log` are named in the entry; the harness's log shows as raw lines.

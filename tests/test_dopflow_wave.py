@@ -694,10 +694,10 @@ def test_wave_lane_resolve_review_finding_requires_committed_fix_and_lands(
 # ------------------------------------------------------------------ base-gate after a gated wave
 
 
-def _wave_land_nodes(tmp_path: Path, *, base_moves: bool) -> tuple[list[Any], list[Any]]:
+def _wave_land_nodes(tmp_path: Path, *, base_moves: bool, commit: str = "") -> tuple[list[Any], list[Any]]:
     """Run a one-task wave of dopflow.yaml onto its integration branch; with `base_moves` the base
     gets a commit while `wave/gate` runs, before the integration branch is created from it, so the
-    wave's rebase moves. Returns the wave journal's events and the `when:` decisions for
+    wave's rebase moves. `commit` replaces how the base commits: by default a new file. Returns the wave journal's events and the `when:` decisions for
     `land/base-gate`."""
     repo = _repo(tmp_path)
     wf, pol, tasks, runs = (tmp_path / n for n in ("dopflow.yaml", "policy.yaml", "tasks.yaml", "runs"))
@@ -705,9 +705,10 @@ def _wave_land_nodes(tmp_path: Path, *, base_moves: bool) -> tuple[list[Any], li
     if base_moves:
         doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
         base = shlex.quote(str(repo))
+        commit = commit or f"echo moved > {base}/moved.txt && git -C {base} add moved.txt && git -C {base} commit -qm moved"
         doc["modules"]["gate"]["cmd"] = (
             'sh check.sh && if [ "{{run.id}}" = "{{wave.id}}" ]; then '
-            f"test -e {base}/moved.txt || {{ echo moved > {base}/moved.txt && git -C {base} add moved.txt && git -C {base} commit -qm moved; }}; fi"
+            f"git -C {base} log -1 --format=%s | grep -qx moved || {{ {commit}; }}; fi"
         )
         wf.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     _policy(pol)
@@ -738,3 +739,43 @@ def test_dopflow_yaml_gates_the_base_only_for_a_tree_wave_gate_did_not_pass(
     assert "wave/gate" in completed
     assert [d.holds for d in decisions] == [base_moves]
     assert ("land/base-gate" in completed) is base_moves
+
+
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
+def test_dopflow_yaml_base_gate_follows_the_tree_and_not_whether_the_rebase_moved(
+    tmp_path: Path, wave_stub: _WaveStub
+) -> None:
+    base = shlex.quote(str(tmp_path / "repo"))
+    events, decisions = _wave_land_nodes(
+        tmp_path, base_moves=True, commit=f"git -C {base} commit -q --allow-empty -m moved"
+    )
+    outputs = {e.node_id: e.outputs for e in events if isinstance(e, NodeCompletedEvent)}
+    assert outputs["land/rebase"] == {"rebase.moved": True}
+    assert [d.holds for d in decisions] == [False]
+    assert "land/base-gate" not in outputs
+
+
+def _module_cmd(name: str, **values: str) -> str:
+    """The command of dopflow.yaml's module `name`, its placeholders filled with `values`."""
+    cmd = yaml.safe_load((REPO / "dopflow.yaml").read_text(encoding="utf-8"))["modules"][name]["cmd"]
+    for key, value in values.items():
+        cmd = cmd.replace("{{" + key.replace("_", ".") + "}}", shlex.quote(value))
+    assert "{{" not in cmd
+    return cmd
+
+
+def _output(cmd: str, cwd: Path) -> dict[str, Any]:
+    done = subprocess.run(["sh", "-c", cmd], cwd=cwd, check=True, capture_output=True, text=True, timeout=60)
+    return json.loads(done.stdout.split("```json\n")[1].split("\n```")[0])
+
+
+def test_an_empty_gate_tree_makes_base_gate_due(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    tree = _output(_module_cmd("gate-tree"), repo)["gate.tree"]
+    due = _module_cmd("base-tree", wave_id="w", run_id="w", base_dir=str(repo), gate_tree="")
+    assert _output(due, repo) == {"gate.base_due": True}
+    same = _module_cmd("base-tree", wave_id="w", run_id="w", base_dir=str(repo), gate_tree=tree)
+    assert tree and _output(same, repo) == {"gate.base_due": False}
+    (repo / "untracked").write_text("x", encoding="utf-8")
+    assert _output(_module_cmd("gate-tree"), repo) == {"gate.tree": ""}

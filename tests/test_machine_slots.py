@@ -23,6 +23,7 @@ from waits import journaled, until
 
 from dopflow.cli import app
 from dopflow.engine import ExecResult
+from dopflow.engine.locks import TrackedLock
 from dopflow.journal import (
     EventJournal,
     JournalEvent,
@@ -471,3 +472,32 @@ def test_reading_the_slots_writes_nothing(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["status", "--json", "--runs-dir", str(tmp_path / "runs")])
     assert result.exit_code == 0, result.output
     assert not slots_dir().exists()
+
+
+def test_a_lock_gives_its_slot_of_the_machine_back_when_the_node_ends() -> None:
+    slots = machine_slots()
+    assert slots is not None
+    lock = TrackedLock(1, shared=(slots, "tests"))
+
+    async def node(name: str) -> None:
+        async with lock.hold(_holder("r-1", node_id=name), waiting=lambda _: None, acquired=lambda: None) as held:
+            assert held.slot is not None and held.slot.path is not None
+            assert slots.held("lock", "tests") == 1
+
+    async def two_nodes() -> None:
+        await node("build/one")
+        assert slots.held("lock", "tests") == 0
+        await asyncio.wait_for(node("build/two"), timeout=30)
+
+    asyncio.run(two_nodes())
+    assert slots.held("lock", "tests") == 0
+
+
+def test_a_slots_directory_with_a_wider_mode_is_made_private() -> None:
+    root = slots_dir()
+    root.mkdir(parents=True)
+    root.chmod(0o755)
+    slot = MachineSlots(root).take("lock", "tests", 1, _holder("r-1"))
+    assert slot is not None
+    slot.release()
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700

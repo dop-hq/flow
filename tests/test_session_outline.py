@@ -12,6 +12,7 @@ import pytest
 from test_session_view import SOLO, UNIT, WAVE, Journal, _event, _run
 from typer.testing import CliRunner
 
+from dopflow import journal as journal_module
 from dopflow.cli import app
 from dopflow.engine.nodes import _exec_log_header
 from dopflow.harnesses import register_harness, unregister_harness
@@ -333,3 +334,59 @@ def test_a_long_waiting_reason_is_shortened(tmp_path: Path) -> None:
     output = _entry(_outline(tmp_path)["sections"][0], "output")
     assert "lines left out" in _text(output) and len(output["lines"]) < 40
     assert "waiting: l0" in _text(output)
+
+
+@pytest.mark.parametrize("attempts", [2, 8])
+def test_the_journal_of_the_run_is_read_as_often_whatever_the_attempts(
+    tmp_path: Path, harness: Any, monkeypatch: pytest.MonkeyPatch, attempts: int
+) -> None:
+    j = Journal(tmp_path, UNIT)
+    j.add(_run(UNIT))
+    for n in range(1, attempts + 1):
+        j.start("implement", "T-1", "Build it.", attempt=n)
+        _log(j, "implement", LogStep(kind="text", text=f"Round {n}."), attempt=n)
+        j.add(_end("completed", "implement"))
+    reads: list[Path] = []
+    real = journal_module.read_records
+
+    def counted(path: Path) -> Any:
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(journal_module, "read_records", counted)
+    doc = _outline(tmp_path)
+    assert [f"Round {n}." in _text(_entry(s, "session")) for n, s in enumerate(doc["sections"], 1)] == [True] * attempts
+    assert reads.count(j.dir / "events.jsonl") == 3
+
+
+def test_a_parked_step_that_ran_again_reads_as_failed_and_parked(tmp_path: Path) -> None:
+    j = Journal(tmp_path, UNIT)
+    j.add(_run(UNIT))
+    _exec(j, "gate", log="$ make\nexit 1\n")
+    j.add(_end("failed", "gate", error="boom", cmd="make", exit_code=1))
+    j.add(_end("waiting", "gate", reason="exit 1", parks_step=True))
+    parked = _outline(tmp_path)["sections"][0]
+    assert parked["note"].startswith("waiting") and "waiting: exit 1" in _text(_entry(parked, "output"))
+    j.add(_run(UNIT, resumed=True))
+    _exec(j, "gate", attempt=2, log="$ make\nexit 0\n")
+    j.add(_end("completed", "gate", cmd="make", exit_code=0))
+    j.add(_event("run_completed", run_id=UNIT, ok=True))
+    first, second = _outline(tmp_path)["sections"]
+    assert first["note"].startswith("failed") and first["tone"] == "bad"
+    output = _text(_entry(first, "output"))
+    assert "parked: exit 1" in output and "waiting:" not in output and "boom" in output
+    assert second["note"].startswith("completed") and "parked" not in _text(_entry(second, "output"))
+
+
+def test_a_parked_command_a_resume_runs_again_is_not_red(tmp_path: Path) -> None:
+    j = Journal(tmp_path, UNIT)
+    j.add(_run(UNIT))
+    _exec(j, "land", log="$ land\nexit 75\n")
+    j.add(_end("waiting", "land", reason="busy", cmd="land", exit_code=75))
+    j.add(_run(UNIT, resumed=True))
+    _exec(j, "land", log="$ land\n")
+    with run_lock(tmp_path, UNIT):
+        (attempt,) = read_run(tmp_path, UNIT).attempts
+        assert (attempt.status, attempt.cmd, attempt.exit_code) == ("running", None, None)
+        output = _entry(_outline(tmp_path)["sections"][0], "output")
+    assert not output.get("red") and "exit 75" not in _text(output)

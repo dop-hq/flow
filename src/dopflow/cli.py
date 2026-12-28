@@ -1917,7 +1917,7 @@ def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
                     continue
                 _warn_unfinished(
                     f"unit run {run_id} of {state.only_task}",
-                    f"is not run again, as {hold.note} after it; close it with dop close {run_id}",
+                    f"is not run again, as {hold.note}; close it with dop close {run_id}",
                 )
 
 
