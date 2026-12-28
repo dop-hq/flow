@@ -1115,6 +1115,7 @@ A wave run ID expands to include the unit runs it started.
 Residual detection follows the journal semantics:
 
 - Review nodes with an `on_findings` loop supply their residual set through `loop_ended.open_findings`, cleared whenever the node starts again on resume.
+- A `loop_ended` of an attempt older than the last finished attempt of its node changes no open findings, here, in `dop report` and in the run's residual findings note.
 - Non-loop review nodes and aborted runs that never reached `loop_ended` fall back to the node's latest `*.findings` output across completed and failed attempts, excluding findings answered with `verdict: "fixed"` in a later `*.verdicts` output.
 - Deduplication hashes the normalized `(file, line, body)` into `dedup_key` (`sha256:...`) and derives a stable short `id` (`f_...`).
   Re-occurrences record their `(run_id, found_at)` sighting and update `last_seen` (`run_id`, `found_at`, `count`) without altering existing `triage` fields.

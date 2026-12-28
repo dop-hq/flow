@@ -932,6 +932,7 @@ A failed attempt that a [wave resume](runs.md#wave-resume) runs again is not the
 An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (`exhausted: pass`).
 With `fail_severity` (`high`, `medium` or `low`, default unset), a loop that ends on `stagnation` or `max` with `exhausted: pass` still fails the flow as exhausted when at least one actionable finding at or above `fail_severity` remains open.
 The journal records the reason (`loop_ended`) and the findings left open, and `dop run` names their count.
+It records them once per attempt: a resume that comes to an ended loop again journals no second `loop_ended`, and journals the one the journal lacks when the run stopped before it.
 `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` belong to `on_findings` only; on `on_fail` they fail validation.
 
 ### Parking on a failed step

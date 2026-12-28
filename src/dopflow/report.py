@@ -66,6 +66,7 @@ from dopflow.journal import (
     run_wall_clock_ms,
     session_costs,
     session_estimates,
+    without_stale_loop_ends,
 )
 from dopflow.outputs import PARK_KEY, is_findings_key, is_verdicts_key
 from dopflow.protocols import TaskPark
@@ -193,7 +194,7 @@ def build_report(
 
     With `feedback` (a feedback file that exists), each task carries its current verdicts under
     `feedback` and the run its aggregates under `feedback` (a wave run's `sum` over its unit runs)."""
-    events = journal.read_events()
+    events = without_stale_loop_ends(journal.read_events())
     state = journal.reconstruct()
 
     # session -> node it first ran in

@@ -1889,6 +1889,24 @@ def _add_record_cost(rec: NodeRecord, cost: float | None, estimated: float | Non
         rec.cost_usd_estimated = (rec.cost_usd_estimated or 0.0) + estimated
 
 
+def without_stale_loop_ends(events: list[JournalEvent]) -> list[JournalEvent]:
+    """`events` without each `loop_ended` of an attempt older than the last finished attempt of its
+    node: the later attempt's findings stand, so such an event says nothing about what is open."""
+    started: dict[str, int] = {}
+    finished: dict[str, int] = {}
+    kept: list[JournalEvent] = []
+    for ev in events:
+        if isinstance(ev, NodeStartedEvent):
+            started[node_key(ev.node_id, ev.task_id)] = ev.attempt
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
+            key = node_key(ev.node_id, ev.task_id)
+            finished[key] = started.get(key, 0)
+        elif isinstance(ev, LoopEndedEvent) and ev.attempt < finished.get(node_key(ev.node_id, ev.task_id), 0):
+            continue
+        kept.append(ev)
+    return kept
+
+
 def reconstruct_state(events: list[JournalEvent]) -> RunState:
     """Fold an append-only event stream into a `RunState`."""
     state = RunState()
@@ -1898,7 +1916,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
     attempts: dict[str, int] = {}
     unended: set[str] = set()
 
-    for ev in events:
+    for ev in without_stale_loop_ends(events):
         if isinstance(ev, RunStartedEvent):
             state.run_id = ev.run_id
             state.workflow = ev.workflow

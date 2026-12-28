@@ -82,6 +82,14 @@ def _sent_back(events: list[JournalEvent], nid: str, task_id: str | None, attemp
     return False
 
 
+def _loop_end_journaled(events: list[JournalEvent], nid: str, task_id: str | None, attempt: int) -> bool:
+    """Whether the journal holds the `loop_ended` of attempt `attempt` of node `nid`."""
+    return any(
+        isinstance(ev, LoopEndedEvent) and (ev.node_id, ev.task_id, ev.attempt) == (nid, task_id, attempt)
+        for ev in events
+    )
+
+
 class EdgeMixin(EngineHost):
     """How a `StepEngine` takes `on_fail` and `on_findings` edges and ends a findings loop.
 
@@ -106,7 +114,8 @@ class EdgeMixin(EngineHost):
         judged against an attempt before whose findings this edge sent back) or an edge already taken `max` times ends the loop with the `exhausted` outcome (upgraded
         to `fail` when `fail_severity` is set and an actionable finding at or above it remains
         open); otherwise the edge is taken (True). A loop that ends journals its reason and open
-        findings; with outcome `fail` it then fails the flow as exhausted.
+        findings, once per attempt: a resume that comes to the attempt again journals nothing when
+        the journal holds its loop end. With outcome `fail` it then fails the flow as exhausted.
         """
         task, journal = run.task, run.journal
         blocking = _blocking(findings, edge.min_severity)
@@ -145,19 +154,20 @@ class EdgeMixin(EngineHost):
         ):
             outcome = "fail"
             detail = f"{detail}; actionable findings at or above fail_severity={edge.fail_severity} remain open"
-        journal.append(
-            LoopEndedEvent(
-                node_id=nid,
-                task_id=task.id,
-                flow=flow_name,
-                step_id=step.step_id,
-                attempt=attempt,
-                reason=reason,
-                outcome=outcome,
-                open_findings=findings,
-                residual=self._residual_setting(step),
+        if not _loop_end_journaled(journal.journaled(), nid, task.id, attempt):
+            journal.append(
+                LoopEndedEvent(
+                    node_id=nid,
+                    task_id=task.id,
+                    flow=flow_name,
+                    step_id=step.step_id,
+                    attempt=attempt,
+                    reason=reason,
+                    outcome=outcome,
+                    open_findings=findings,
+                    residual=self._residual_setting(step),
+                )
             )
-        )
         if outcome == "fail":
             raise _FlowFailure(detail, exhausted=True, findings=findings)
         return False

@@ -40,6 +40,7 @@ from dopflow.journal import (
     journal_order_key,
     list_run_journals,
     run_id_time,
+    without_stale_loop_ends,
 )
 from dopflow.outputs import is_findings_key, is_verdicts_key
 from dopflow.paths import resolve_findings_path
@@ -310,12 +311,13 @@ def _read_run_findings(journal: EventJournal) -> _RunFindings | None:
     """The findings of one run journal, or None when it holds no event.
 
     Mirrors `journal.reconstruct_state` for loop state: a new `NodeStartedEvent` clears any
-    earlier `LoopEndedEvent` for that `(task_id, node_id)`. Findings in `LoopEndedEvent.open_findings`
+    earlier `LoopEndedEvent` for that `(task_id, node_id)`, and a `LoopEndedEvent` of an older
+    attempt than the node's last finished one is left out (`without_stale_loop_ends`). Findings in `LoopEndedEvent.open_findings`
     are authoritative residual findings and are never suppressed by an earlier `verdict: "fixed"`
     claim. Fallback `*.findings` outputs (non-loop review nodes or aborted runs) exclude findings
     answered with `verdict: "fixed"` in a later event.
     """
-    events = journal.read_events()
+    events = without_stale_loop_ends(journal.read_events())
     if not events:
         return None
 
