@@ -107,29 +107,25 @@ modules:
 
   gate:
     type: exec
-    # `intent-to-add.sh` first marks the new files the commit will hold, so `git grep` sees them here
-    # and not only after `scripts/commit.sh` has committed them (`land/gate` then fails alone)
-    cmd: >-
-      sh scripts/intent-to-add.sh || exit 1;
-      gate='uv run --quiet pytest -q && uv run --quiet ruff check conftest.py src tests packages examples
-      && uv run --quiet mypy && uv run --quiet --group docs zensical build --strict';
-      if command -v dop-burst >/dev/null 2>&1; then
-        exec dop-burst --when-busy -- sh -c "$gate";
-      else
-        exec sh -c "$gate";
-      fi
+    cmd: sh scripts/gate.sh
 
-  # the wave run only, after `wave/gate` passed: the tree hash of the clean wave lane it checked,
-  # empty when the lane holds uncommitted or untracked files (`gate` marks new files, which counts).
-  # `base-tree` compares the tree that landed with it; a failed `wave/gate` ends the run before this
-  gate-tree:
+  # the gate of the wave run, over the integrated wave lane: the checks and exit code of `gate`, and
+  # the tree they checked. `gate.tree` is the tree hash of the lane when it is the same and clean (no
+  # uncommitted or untracked file; the files `gate` marks as new count) at the start and at the end
+  # of the checks, else empty; a red gate delivers none. `base-tree` compares the tree that landed
+  # with it
+  wave-gate:
     type: exec
-    access: read-only
     cmd: |
-      export GIT_OPTIONAL_LOCKS=0
-      changes=$(git status --porcelain) || exit 1
+      clean_tree() {
+        changes=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain) || exit 1
+        if [ -z "$changes" ]; then git rev-parse 'HEAD^{tree}'; fi
+      }
+      start=$(clean_tree) || exit 1
+      sh scripts/gate.sh || exit $?
+      end=$(clean_tree) || exit 1
       tree=
-      if [ -z "$changes" ]; then tree=$(git rev-parse 'HEAD^{tree}') || exit 1; fi
+      if [ "$start" = "$end" ]; then tree=$end; fi
       printf '\n```json\n{"gate.tree": "%s"}\n```\n' "$tree"
     outputs: [gate.tree]
 
@@ -309,7 +305,7 @@ modules:
     cmd: "git -C {{base.dir}} merge --ff-only {{lane.branch}}"
 
   # after the merge: whether `base-gate` is due, which is in the wave run only and unless {{base.dir}}
-  # holds exactly the tree `wave/gate` passed on. It is due without a recorded tree, with another tree
+  # holds exactly the tree `wave/gate` checked. It is due without a recorded tree, with another tree
   # and with uncommitted or untracked files in {{base.dir}}
   base-tree:
     type: exec
@@ -396,9 +392,8 @@ flows:
       intake: live
       concurrency: 1
       run: unit
-    - use: gate
-      when: "lanes.landed"
-    - use: gate-tree
+    - id: gate
+      use: wave-gate
       when: "lanes.landed"
 
   unit:

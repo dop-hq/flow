@@ -23,6 +23,7 @@ from dopflow.engine import build_plan, render_template
 from dopflow.engine.wave import wave_lane
 from dopflow.harnesses import register_harness, unregister_harness
 from dopflow.journal import (
+    EventJournal,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeSkippedEvent,
@@ -92,6 +93,7 @@ def _wave_workflow(path: Path, *, land_branch: bool = False, collect: bool = Fal
         modules["wave-pr"]["cmd"] = f"echo wave-pr {{{{wave.land_branch}}}} >> {log}"
         modules["close-prs"]["cmd"] = f"echo close-prs {{{{wave.id}}}} >> {log}"
     modules["gate"]["cmd"] = "sh check.sh"
+    modules["wave-gate"]["cmd"] = modules["wave-gate"]["cmd"].replace("sh scripts/gate.sh", "sh check.sh")
     modules["base-gate"]["cmd"] = "cd {{base.dir}} && sh check.sh"
     for name in ("commit", "commit-with-message", "reword-last-commit", "land-commit"):
         if name in modules:
@@ -100,6 +102,14 @@ def _wave_workflow(path: Path, *, land_branch: bool = False, collect: bool = Fal
         if mod["type"] == "agent":
             mod["prompt"] = name
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+
+def _set_gate(doc: dict[str, Any], cmd: str) -> None:
+    """Make `cmd` the checks of the unit and land gates and of `wave/gate` in a `_wave_workflow`."""
+    modules = doc["modules"]
+    modules["gate"]["cmd"] = cmd
+    assert "sh check.sh" in modules["wave-gate"]["cmd"]
+    modules["wave-gate"]["cmd"] = modules["wave-gate"]["cmd"].replace("sh check.sh", f"({cmd}\n)")
 
 
 def _policy(path: Path) -> None:
@@ -227,7 +237,7 @@ def test_dopflow_yaml_entry_flow_holds_a_pool_over_wave_units_and_validates() ->
     # wave-wide gate runs on the integrated wave lane after the pool
     pool_idx = entry_steps.index(pool)
     after_pool = entry_steps[pool_idx + 1 :]
-    assert any(s.use == "gate" for s in after_pool)
+    assert [(s.step_id, s.use) for s in after_pool] == [("gate", "wave-gate")]
 
     report = validate_workflow(wf, wf_path.parent)
     assert report.errors == [] and report.warnings == []
@@ -706,9 +716,10 @@ def _wave_land_nodes(tmp_path: Path, *, base_moves: bool, commit: str = "") -> t
         doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
         base = shlex.quote(str(repo))
         commit = commit or f"echo moved > {base}/moved.txt && git -C {base} add moved.txt && git -C {base} commit -qm moved"
-        doc["modules"]["gate"]["cmd"] = (
+        _set_gate(
+            doc,
             'sh check.sh && if [ "{{run.id}}" = "{{wave.id}}" ]; then '
-            f"git -C {base} log -1 --format=%s | grep -qx moved || {{ {commit}; }}; fi"
+            f"git -C {base} log -1 --format=%s | grep -qx moved || {{ {commit}; }}; fi",
         )
         wf.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     _policy(pol)
@@ -770,15 +781,134 @@ def _output(cmd: str, cwd: Path) -> dict[str, Any]:
     return json.loads(done.stdout.split("```json\n")[1].split("\n```")[0])
 
 
+def _wave_gate(repo: Path, check: str) -> subprocess.CompletedProcess[str]:
+    """dopflow.yaml's `wave-gate` command in `repo`, with `check` in place of its checks."""
+    cmd = _module_cmd("wave-gate")
+    assert "sh scripts/gate.sh" in cmd
+    cmd = cmd.replace("sh scripts/gate.sh", f"({check}\n)")
+    return subprocess.run(["sh", "-c", cmd], check=False, cwd=repo, capture_output=True, text=True, timeout=60)
+
+
+def _gate_tree(repo: Path, check: str = "true") -> str:
+    done = _wave_gate(repo, check)
+    assert done.returncode == 0, done.stderr
+    return str(json.loads(done.stdout.split("```json\n")[1].split("\n```")[0])["gate.tree"])
+
+
 def test_an_empty_gate_tree_makes_base_gate_due(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    tree = _output(_module_cmd("gate-tree"), repo)["gate.tree"]
+    tree = _gate_tree(repo)
     due = _module_cmd("base-tree", wave_id="w", run_id="w", base_dir=str(repo), gate_tree="")
     assert _output(due, repo) == {"gate.base_due": True}
     same = _module_cmd("base-tree", wave_id="w", run_id="w", base_dir=str(repo), gate_tree=tree)
-    assert tree and _output(same, repo) == {"gate.base_due": False}
-    (repo / "untracked").write_text("x", encoding="utf-8")
-    assert _output(_module_cmd("gate-tree"), repo) == {"gate.tree": ""}
+    assert tree == _git(repo, "rev-parse", "HEAD^{tree}").strip()
+    assert _output(same, repo) == {"gate.base_due": False}
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "echo x > new && git add new && git commit -qm late",
+        "echo x > new",
+        "echo x >> README.md",
+    ],
+    ids=["commit", "untracked", "uncommitted"],
+)
+def test_wave_gate_records_no_tree_for_a_lane_that_changes_while_it_runs(tmp_path: Path, check: str) -> None:
+    assert _gate_tree(_repo(tmp_path), check) == ""
+
+
+@pytest.mark.parametrize("check", ["true", "rm new", "git add new && git commit -qm late"])
+def test_wave_gate_records_no_tree_for_a_lane_that_is_dirty_when_it_starts(tmp_path: Path, check: str) -> None:
+    repo = _repo(tmp_path)
+    (repo / "new").write_text("x", encoding="utf-8")
+    assert _gate_tree(repo, check) == ""
+
+
+def test_a_red_wave_gate_keeps_its_exit_code_and_records_no_tree(tmp_path: Path) -> None:
+    done = _wave_gate(_repo(tmp_path), "exit 7")
+    assert done.returncode == 7
+    assert "gate.tree" not in done.stdout
+
+
+def _broken_wave(tmp_path: Path, gate: str) -> list[str]:
+    """A one-task wave of dopflow.yaml whose gates run `gate` and whose base gate fails on
+    broken.txt; returns the arguments of `dop run` and `dop resume`."""
+    repo = _repo(tmp_path)
+    wf, pol, tasks, runs = (tmp_path / n for n in ("dopflow.yaml", "policy.yaml", "tasks.yaml", "runs"))
+    _wave_workflow(wf, land_branch=True)
+    doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
+    _set_gate(doc, gate)
+    doc["modules"]["base-gate"]["cmd"] = "cd {{base.dir}} && test ! -e broken.txt"
+    wf.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    _policy(pol)
+    tasks.write_text(
+        yaml.safe_dump({"tasks": [{"id": "TASK-1", "title": "First task", "status": "ready", "tier": "standard"}]}),
+        encoding="utf-8",
+    )
+    return [str(wf), "--policy", str(pol), "--tasks", str(tasks), "--repo", str(repo), "--runs-dir", str(runs)]
+
+
+def _wave_journal(tmp_path: Path) -> Any:
+    return next(j for j in list_run_journals(tmp_path / "runs") if j.reconstruct().wave_units is not None)
+
+
+def _base_gate_decisions(tmp_path: Path) -> list[bool]:
+    events = _wave_journal(tmp_path).read_events()
+    return [e.holds for e in events if isinstance(e, WhenEvaluatedEvent) and e.node_id == "land/base-gate"]
+
+
+_LATE_COMMIT = "echo x > broken.txt && git add broken.txt && git commit -qm late"
+
+
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
+def test_dopflow_yaml_gates_the_base_after_a_commit_during_the_wave_gate(
+    tmp_path: Path, wave_stub: _WaveStub
+) -> None:
+    gate = f'test ! -e broken.txt || exit 1; if [ "{{{{run.id}}}}" = "{{{{wave.id}}}}" ]; then {_LATE_COMMIT}; fi'
+    args = _broken_wave(tmp_path, gate)
+
+    result = CliRunner().invoke(app, ["run", *args])
+
+    assert result.exit_code != 0, result.output
+    assert _base_gate_decisions(tmp_path)[:1] == [True]
+
+
+class _Stopped(BaseException):
+    """The process dies."""
+
+
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.order_free
+def test_dopflow_yaml_gates_the_base_after_a_commit_between_the_wave_gate_and_the_resume(
+    tmp_path: Path, wave_stub: _WaveStub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _broken_wave(tmp_path, "test ! -e broken.txt")
+    append = EventJournal.append
+
+    def stop_after_wave_gate(self: EventJournal, event: Any) -> Any:
+        written = append(self, event)
+        if isinstance(event, NodeCompletedEvent) and event.node_id == "wave/gate":
+            raise _Stopped
+        return written
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EventJournal, "append", stop_after_wave_gate)
+        with pytest.raises(_Stopped):
+            CliRunner().invoke(app, ["run", *args], catch_exceptions=False)
+    (tmp_path / "runs" / "scheduler.json").unlink()  # it names this process, which is alive
+    listed = _git(tmp_path / "repo", "worktree", "list", "--porcelain").splitlines()
+    lane = next(Path(ln.split()[1]) for ln in listed if ln.startswith("worktree ") and "wave-" in ln)
+    _git(lane, "commit", "--allow-empty", "-qm", "before")
+    (lane / "broken.txt").write_text("x\n", encoding="utf-8")
+    _git(lane, "add", "broken.txt")
+    _git(lane, "commit", "-qm", "late")
+
+    result = CliRunner().invoke(app, ["resume", *args])
+
+    assert result.exit_code != 0, result.output
+    assert _base_gate_decisions(tmp_path)[:1] == [True]
 
 
 @pytest.mark.usefixtures("pool_order")
@@ -800,7 +930,7 @@ def test_dopflow_yaml_gates_the_base_by_the_tree_a_repaired_wave_gate_passed_on(
         base = shlex.quote(str(repo))
         commit = f"echo moved > {base}/moved.txt && git -C {base} add moved.txt && git -C {base} commit -qm moved"
         move = f" && {{ git -C {base} log -1 --format=%s | grep -qx moved || {{ {commit}; }}; }}"
-    doc["modules"]["gate"]["cmd"] = f'if [ "{{{{run.id}}}}" = "{{{{wave.id}}}}" ]; then test -e fix.txt{move}; fi'
+    _set_gate(doc, f'if [ "{{{{run.id}}}}" = "{{{{wave.id}}}}" ]; then test -e fix.txt{move}; fi')
     wf.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     _policy(pol)
     tasks.write_text(

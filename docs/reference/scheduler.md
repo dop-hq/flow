@@ -498,7 +498,7 @@ So the gate after a clean rebase has `on_fail: {call: repair-lane, then: base-cl
 `land/gate` has `when: rebase.moved`: after a rebase that moved nothing ("is up to date") it is skipped.
 `rebase` compares HEAD with `{{attempt.start_head}}`, the HEAD from when the node first started since it last completed ([workflow.md](workflow.md#placeholders)).
 So a rebase that a resume repeats, because dopflow died after it moved the lane, still reports `rebase.moved` and the gate runs.
-The skip is safe because `build/gate` already checked what `land/gate` would check: the `gate` module first marks the files `scripts/commit.sh` will commit with `git add --intent-to-add` (`scripts/intent-to-add.sh`; ignored files stay unmarked), so a git-based check such as `git grep` sees a new, still untracked file at `build/gate`, and the committed tree is the tree the gate checked.
+The skip is safe because `build/gate` already checked what `land/gate` would check: the `gate` module (`scripts/gate.sh`) first marks the files `scripts/commit.sh` will commit with `git add --intent-to-add` (`scripts/intent-to-add.sh`; ignored files stay unmarked), so a git-based check such as `git grep` sees a new, still untracked file at `build/gate`, and the committed tree is the tree the gate checked.
 
 The flow ends with the lane gated green, so `base-clean` and the merge follow as after a clean rebase.
 A lane repair that runs out fails the run, which applies `exhausted`.
@@ -513,14 +513,18 @@ So a test can pass in the lane and fail where the merge landed.
 After the wave merges onto its integration branch, `base-gate` (`when: "gate.base_due"`) therefore runs the same pytest and ruff commands in `{{base.dir}}`, the integration branch's worktree, under `lock: base` so no other lane merges meanwhile.
 It runs them with `PYTHONDONTWRITEBYTECODE=1`, `uv run --frozen`, `-p no:cacheprovider` and `ruff --no-cache`, so it writes no cache and does not re-resolve the lock file.
 
-`base-gate` is skipped when `{{base.dir}}` holds the tree `wave/gate` passed on, which is the case after a rebase that moved nothing; the journal holds the decision as `when_evaluated` with `holds: false`.
+`base-gate` is skipped when `{{base.dir}}` holds the tree `wave/gate` checked, which is the case after a rebase that moved nothing; the journal holds the decision as `when_evaluated` with `holds: false`.
 
-- In the wave flow, `gate-tree` runs after `wave/gate` passed and delivers `gate.tree`: the tree hash of `HEAD` of the wave lane, empty when the lane holds uncommitted or untracked files.
-  The files `gate` marked with `git add --intent-to-add` count as uncommitted, so a tree is recorded only when the gate checked exactly it.
-  After a `wave/gate` that failed, a resume runs the gate again and records the tree it passes on, a repair committed on the wave lane included.
+- In the wave flow, the step `gate` runs the module `wave-gate`: the checks and exit code of `gate`, plus the output `gate.tree`, the tree hash of `HEAD` of the wave lane that the checks ran on.
+  It reads the lane at the start and at the end of the checks, in the same node that runs them.
+- `gate.tree` is recorded when the checks pass, the lane holds no uncommitted or untracked file at either reading, and both readings give the same tree.
+- `gate.tree` stays empty when a commit that changes the tree reaches the lane while the checks run, and when the lane is dirty at either reading.
+  The files `gate` marks with `git add --intent-to-add` count as uncommitted, so a new file that nobody committed leaves it empty.
+- A red `wave/gate` records no tree and ends the run before anything lands.
+  A resume runs it again and records the tree it passes on, a repair committed on the wave lane included.
+- A `wave/gate` that completed is not run again by a resume, so it keeps its `gate.tree`: a commit that reaches the wave lane afterwards makes the landed tree differ.
 - After the merge, `base-tree` delivers `gate.base_due`: false in a unit run, and false in the wave run only when the tree hash of `HEAD` in `{{base.dir}}` equals `gate.tree` and `git status --porcelain` there is empty.
 - `base-gate` therefore runs when `wave/gate` was skipped, when no tree was recorded, and when the landed tree differs: the rebase brought in base commits, a resolution or a repair changed the lane, or a rebase that a resume repeats brought the lane onto a tree the gate has not seen.
-- A `wave/gate` that fails ends the run before anything lands.
 - The gates of the land flow (`land/gate`, the resolve and repair flows) record no tree, so `base-gate` runs after every rebase that changes the tree.
 
 A skipped `base-gate` checks no ignored file of `{{base.dir}}`; `wave/gate` checked the same tree with the ignored files of the wave lane.
