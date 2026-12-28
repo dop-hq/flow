@@ -6,6 +6,8 @@ import asyncio
 import errno
 import os
 import shutil
+import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -14,11 +16,14 @@ import pytest
 from test_engine_and_cli import FakeHarness
 from test_limit_retry import Clock, _limited
 from test_node_tmpdir import _init_git_repo
+from test_resume_prompt import _Run
+from test_resume_prompt import _wf as _resume_wf
 from test_task_transitions import FakeTasks
 
 import dopflow.engine.agent
 import dopflow.engine.nodes
 from dopflow.engine import ExecResult, StepEngine, default_exec_runner
+from dopflow.engine.context import PromptFileError, read_prompt
 from dopflow.journal import EdgeTakenEvent, EventJournal, NodeFailedEvent
 from dopflow.protocols import EventCallback, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
@@ -351,3 +356,275 @@ def test_exec_log_result_that_cannot_be_written_keeps_the_commands_result(
     monkeypatch.setattr(dopflow.engine.nodes, "_exec_log_result", _full_disk)
     engine = _engine(tmp_path, _wf("exec"))
     assert asyncio.run(engine.run(only_task="TASK-1")).ok
+
+
+BROKEN_PROMPTS = {
+    "directory": "chmod 000 prompts; exit 1",
+    "file": "chmod 000 prompts/fix.md; exit 1",
+    "encoding": "printf '\\351' > prompts/fix.md; exit 1",
+    "loop": "rm prompts/fix.md; ln -s fix.md prompts/fix.md; exit 1",
+}
+
+
+def _restore_permissions(repo: Path, folder: str) -> None:
+    for lane in (repo / ".dopflow").rglob("lane-*"):
+        for path in (lane / folder, lane / folder / "fix.md"):
+            if path.exists():  # False for a link that loops
+                path.chmod(0o755)
+
+
+def _run_with_broken_prompt(
+    tmp_path: Path,
+    repo: Path,
+    broken: str,
+    *,
+    fallback: bool,
+    prompt: str = "prompts/fix.md",
+    runs: bool = True,
+    folder: str = "prompts",
+    copy: str | None = None,
+) -> tuple[Any, list[Any], list[str]]:
+    """Run `impl`, which breaks the lane's prompt file and fails, then the `prompt_source: lane` agent."""
+    (repo / folder).mkdir()
+    (repo / folder / "fix.md").write_text("FIX\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "prompt"], cwd=repo, check=True)
+    workflow_dir = repo if fallback else tmp_path / "no-prompts"
+    workflow_dir.mkdir(exist_ok=True)
+    if copy is not None:
+        workflow_dir = tmp_path / "flow"
+        (workflow_dir / folder).mkdir(parents=True)
+        (workflow_dir / folder / "fix.md").write_text(copy, encoding="utf-8")
+    fix: dict[str, Any] = {"type": "agent", "prompt": prompt, "prompt_source": "lane"}
+    wf = WorkflowSpec.model_validate(
+        {
+            "name": "lane",
+            "tasks": {"provider": "yaml", "transitions": {"failure": {"to": "blocked"}, "exhausted": {"to": "blocked"}}},
+            "modules": {"impl": _exec(BROKEN_PROMPTS[broken].replace("prompts", f"'{folder}'")), "fix": fix},
+            "flows": {"build": [{"use": "impl", "on_fail": {"call": "fix", "max": 1}}]},
+        }
+    )
+    if not runs:
+        wf.flows["build"][0].on_fail = None
+    sent: list[str] = []
+
+    async def session(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        sent.append(req.prompt)
+        return SessionResult(ok=True, session_id="s1", text="done")
+
+    engine = _engine(
+        tmp_path,
+        wf,
+        workspace=GitWorktreeProvider(repo),
+        workflow_dir=workflow_dir,
+        exec_runner=default_exec_runner,
+        installed_harnesses=["claude"],
+        harness_factory=lambda name: FakeHarness(name, session),
+    )
+    try:
+        outcome = asyncio.run(engine.run(only_task="TASK-1"))
+    finally:
+        _restore_permissions(repo, folder)
+    events = _events(engine, outcome)
+    assert [e for e in events if e.event == "run_completed"]
+    assert engine.tasks.task.status == "blocked"
+    return outcome, events, sent
+
+
+NOT_FOR_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root reads files of mode 000")
+
+
+@NOT_FOR_ROOT
+@pytest.mark.parametrize("prompt", ["prompts/fix.md", "prompts/{{run.none}}fix.md", "{{task.id}}/../prompts/fix.md"])
+@pytest.mark.parametrize("broken", ["directory", "file", "encoding"])
+def test_a_broken_lane_prompt_falls_back_to_the_workflow_directory(
+    tmp_path: Path, repo: Path, broken: str, prompt: str
+) -> None:
+    if prompt.startswith("{{task.id}}"):
+        (repo / "TASK-1").mkdir()
+        (repo / "TASK-1" / ".keep").write_text("", encoding="utf-8")
+    _, _, sent = _run_with_broken_prompt(tmp_path, repo, broken, fallback=True, prompt=prompt)
+    assert sent == ["FIX\n"]
+
+
+@NOT_FOR_ROOT
+@pytest.mark.parametrize("prompt", ["prompts/fix.md", "prompts/{{missing}}fix.md"])
+@pytest.mark.parametrize("broken", ["directory", "file", "encoding"])
+def test_a_broken_lane_prompt_without_a_copy_fails_the_node(
+    tmp_path: Path, repo: Path, broken: str, prompt: str
+) -> None:
+    _, events, sent = _run_with_broken_prompt(
+        tmp_path, repo, broken, fallback=False, prompt=prompt.replace("{{missing}}", "{{run.none}}")
+    )
+    assert sent == []
+    assert [e.node_id for e in events if e.event == "node_started"] == ["build/impl", "build/impl__fix"]
+    failed = [e for e in events if isinstance(e, NodeFailedEvent)]
+    assert [e.node_id for e in failed] == ["build/impl", "build/impl__fix"]
+    assert "prompts" in failed[1].error and "fix.md" in failed[1].error
+    assert ("UTF-8" if broken == "encoding" else "Permission denied") in failed[1].error
+    assert "0xe9" not in failed[1].error
+    assert [e.edge for e in events if isinstance(e, EdgeTakenEvent)] == ["on_fail"]
+
+
+@NOT_FOR_ROOT
+@pytest.mark.parametrize("fallback", [True, False])
+@pytest.mark.parametrize("broken", ["directory", "file", "encoding"])
+def test_the_snapshot_scan_skips_a_broken_lane_prompt(
+    tmp_path: Path, repo: Path, broken: str, fallback: bool
+) -> None:
+    _, events, sent = _run_with_broken_prompt(tmp_path, repo, broken, fallback=fallback, runs=False)
+    assert sent == []
+    assert [e.node_id for e in events if isinstance(e, NodeFailedEvent)] == ["build/impl"]
+
+
+@NOT_FOR_ROOT
+@pytest.mark.parametrize(
+    "prompt",
+    ["my prompts/fix.md", "my prompts/{{run.none}}fix.md", "my prompts/{{run.none}}/fix.md", "{{run.none}}my prompts/fix.md"],
+)
+@pytest.mark.parametrize("broken", ["directory", "file", "encoding"])
+def test_a_broken_lane_prompt_in_a_folder_with_a_space_fails_the_node(
+    tmp_path: Path, repo: Path, broken: str, prompt: str
+) -> None:
+    _, events, sent = _run_with_broken_prompt(
+        tmp_path, repo, broken, fallback=False, prompt=prompt, folder="my prompts"
+    )
+    assert sent == []
+    failed = [e for e in events if isinstance(e, NodeFailedEvent)]
+    assert [e.node_id for e in failed] == ["build/impl", "build/impl__fix"]
+    assert "my prompts" in failed[1].error
+
+
+@NOT_FOR_ROOT
+@pytest.mark.parametrize("broken", ["directory", "file", "encoding"])
+def test_the_snapshot_scan_reads_the_workflow_copy_of_a_broken_lane_prompt(
+    tmp_path: Path, repo: Path, broken: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the calls, not the events: git takes no snapshot of a lane that holds an unreadable file
+    labels: list[str] = []
+    snapshot = GitWorktreeProvider.snapshot
+
+    def record(self: GitWorktreeProvider, ws: Any, label: str) -> str | None:
+        labels.append(label)
+        return snapshot(self, ws, label)
+
+    monkeypatch.setattr(GitWorktreeProvider, "snapshot", record)
+    _run_with_broken_prompt(tmp_path, repo, broken, fallback=True, runs=False, copy="FIX {{snapshots.impl}}")
+    assert [label for label in labels if label.endswith("build/impl-1")]
+
+
+@NOT_FOR_ROOT
+@pytest.mark.parametrize("template", ["p/f.md", "p/{{run.none}}f.md"])
+@pytest.mark.parametrize("first", ["encoding", "directory"])
+def test_a_broken_lane_prompt_falls_back_past_a_broken_copy_to_a_base(
+    tmp_path: Path, template: str, first: str
+) -> None:
+    lane, flow, base = tmp_path / "lane", tmp_path / "flow", tmp_path / "base"
+    for folder in (lane, flow, base):
+        (folder / "p").mkdir(parents=True)
+    (lane / "p" / "f.md").write_bytes(b"\xe9")
+    (base / "p" / "f.md").write_text("BASE", encoding="utf-8")
+    (flow / "p" / "f.md").write_bytes(b"\xe9")
+    if first == "directory":
+        (flow / "p").chmod(0)
+    mod = _wf("agent", prompt=template, prompt_source="lane").modules["impl"]
+    try:
+        found = read_prompt(mod, (flow, base), lane, "p/f.md", template=template)
+    finally:
+        (flow / "p").chmod(0o755)
+    assert found == (base / "p" / "f.md", "BASE")
+
+
+def _lane_module(prompt: str) -> Any:
+    return _wf("agent", prompt=prompt, prompt_source="lane").modules["impl"]
+
+
+@pytest.mark.parametrize(
+    ("template", "value"),
+    [
+        pytest.param("{{a}}-{{a}}-{{a}}", "-" * 3000 + " x", id="repeated-separator"),
+        pytest.param("{{a}}/{{b}}/{{c}}.md", "a/" * 2000 + " x/b/c.md", id="slashes"),
+    ],
+)
+def test_a_long_rendered_value_is_judged_without_backtracking(tmp_path: Path, template: str, value: str) -> None:
+    lane, flow = tmp_path / "lane", tmp_path / "flow"
+    lane.mkdir()
+    flow.mkdir()
+    started = time.monotonic()
+    assert read_prompt(_lane_module(template), (flow,), lane, value, template=template) is None
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("broken", ["encoding", "mode"])
+@pytest.mark.parametrize("template", ["p/f.md", "p/{{run.none}}f.md"])
+def test_a_broken_workflow_prompt_the_lane_does_not_hold_is_not_replaced_by_a_base(
+    tmp_path: Path, template: str, broken: str
+) -> None:
+    if broken == "mode" and os.geteuid() == 0:
+        pytest.skip("root reads files of mode 000")
+    lane, flow, base = tmp_path / "lane", tmp_path / "flow", tmp_path / "base"
+    for folder in (lane, flow / "p", base / "p"):
+        folder.mkdir(parents=True)
+    (base / "p" / "f.md").write_text("BASE", encoding="utf-8")
+    override = flow / "p" / "f.md"
+    override.write_bytes(b"\xe9")
+    if broken == "mode":
+        override.chmod(0)
+    try:
+        with pytest.raises(PromptFileError) as raised:
+            read_prompt(_lane_module(template), (flow, base), lane, "p/f.md", template=template)
+    finally:
+        override.chmod(0o644)
+    assert str(override) in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("template", "sent_text"),
+    [
+        ("{{task.id}}", "TASK-1"),
+        ("docs/{{task.id}} is the topic", "docs/TASK-1 is the topic"),
+        ("docs/{{task.id}}", "docs/TASK-1"),
+        ("fix", "fix"),
+        ("fix the {{task.id}}", "fix the TASK-1"),
+    ],
+)
+def test_an_inline_prompt_of_a_lane_module_is_sent_as_text(tmp_path: Path, template: str, sent_text: str) -> None:
+    sent: list[str] = []
+
+    async def session(req: SessionRequest, on_event: EventCallback | None) -> SessionResult:
+        sent.append(req.prompt)
+        return SessionResult(ok=True, session_id="s1", text="done")
+
+    engine = _engine(
+        tmp_path,
+        _wf("agent", edge=False, prompt=template, prompt_source="lane"),
+        harness_factory=lambda name: FakeHarness(name, session),
+    )
+    assert asyncio.run(engine.run(only_task="TASK-1")).ok
+    assert sent == [sent_text]
+
+
+@pytest.mark.parametrize("prompt", ["prompts/fix.md", "{{run.none}}prompts/fix.md", "prompts/{{run.none}}fix.md"])
+@pytest.mark.parametrize("fallback", [True, False])
+def test_a_lane_prompt_that_links_to_itself(tmp_path: Path, repo: Path, prompt: str, fallback: bool) -> None:
+    _, events, sent = _run_with_broken_prompt(tmp_path, repo, "loop", fallback=fallback, prompt=prompt)
+    failed = [e for e in events if isinstance(e, NodeFailedEvent)]
+    if fallback:
+        assert sent == ["FIX\n"]
+    else:
+        assert sent == []
+        assert "fix.md" in failed[1].error and "symbolic links" in failed[1].error
+
+
+def test_a_broken_resume_prompt_fails_the_node(tmp_path: Path) -> None:
+    flow = tmp_path / "flow"
+    flow.mkdir()
+    (flow / "again.md").write_bytes(b"\xe9")
+    run = _Run(tmp_path, _resume_wf(resume_prompt="again.md"), ["a finding", ""], workflow_dir=flow)
+    outcome = asyncio.run(run.engine().run(only_task="TASK-41"))
+    assert not outcome.ok
+    events = _events(run.engine(), outcome)
+    (failed,) = [e for e in events if isinstance(e, NodeFailedEvent)]
+    assert failed.node_id == "build/impl"
+    assert "again.md" in failed.error and "UTF-8" in failed.error
+    assert [e for e in events if e.event == "run_completed"]

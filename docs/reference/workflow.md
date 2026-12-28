@@ -644,6 +644,8 @@ A relative path starts at the workflow directory, and with `prompt_source: lane`
 The workflow directory is that of the file being run.
 With `extends`, a path that names no file there is looked up in the directory of each base in turn, whichever file states the prompt ([Extending a workflow](#extending-a-workflow)).
 A lane that a node removed or left unreadable is skipped, so the path starts at the workflow directory.
+A prompt file in the lane that cannot be examined or read as UTF-8 gives way to a readable UTF-8 file of that path in the workflow directory or the directory of a base.
+A prompt file that cannot be read and has no such replacement fails the node with an error that names the path and the cause.
 A path may name environment variables ([Environment variables](#environment-variables)).
 A value without a placeholder is the author's, so it names a file anywhere, also by an absolute path or one with `..`.
 A value with a placeholder may hold task text, so it names only a file that lies, with `..` and links resolved, in one of these places:
@@ -652,6 +654,9 @@ A value with a placeholder may hold task text, so it names only a file that lies
 - the folder that the literal text before the first placeholder names, such as `../shared` in `../shared/split-{{unit.id}}.md`.
 
 Every other rendered value is the prompt text, also one that names a path dopflow cannot examine, such as one below a directory without access.
+With `prompt_source: lane`, two cases count as a prompt file that cannot be read instead: the folder that the literal text before the first placeholder names lies in the lane and cannot be entered, or the value names a path inside the lane that cannot be examined and its placeholders put no whitespace into it.
+A link that loops is such a path, with or without a placeholder.
+A file of the workflow directory that the lane does not hold has no replacement from a base: it fails the node when it cannot be read.
 The rendered prompt may be of any size the runner accepts.
 Linux caps one argument of a process at 128 KiB, so the `claude` and `agy` adapters pass a prompt of 131072 bytes or more on stdin: `claude -p` reads it as is, and `agy` reads it as one `--input-format stream-json` user message.
 A runner adapter that cannot pass such a prompt fails the node with an error that names the prompt's size.

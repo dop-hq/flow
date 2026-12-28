@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import functools
 import json
 import logging
+import os
 import re
 from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
@@ -50,6 +53,101 @@ def prompt_bases(mod: ModuleSpec, dirs: Sequence[Path], cwd: Path | None) -> tup
     if mod.prompt_source == "lane" and cwd is not None and _lane_readable(cwd):
         return (cwd, *dirs)
     return tuple(dirs)
+
+
+class PromptFileError(OSError):
+    """A prompt file that cannot be examined or read as UTF-8; the message names the path and the
+    cause, never the file's content."""
+
+    def __init__(self, message: str, path: str | Path) -> None:
+        super().__init__(message)
+        self.path = Path(path)
+        """The file or folder that failed."""
+
+
+def read_prompt(
+    mod: ModuleSpec, dirs: Sequence[Path], cwd: Path | None, value: str, *, template: str
+) -> tuple[Path, str] | None:
+    """The prompt file `value` names for `mod` and its text; None for inline prompt text.
+
+    A file of the lane (`prompt_source: lane`) that cannot be examined or read as UTF-8 gives way to
+    a readable one in `dirs`. A file of `dirs` that the lane does not hold has no such replacement.
+
+    Raises:
+        PromptFileError: The named file cannot be examined or read as UTF-8, and for a file of the
+            lane, `dirs` holds no readable one.
+    """
+    bases = prompt_bases(mod, dirs, cwd)
+    if len(bases) == len(dirs):
+        return _first_prompt(value, bases, template)
+    try:
+        found = _first_prompt(value, bases, template)
+    except PromptFileError as broken:
+        if broken.path != bases[0] / value:
+            raise
+        found = _readable_prompt(value, dirs, template)
+        if found is None:
+            raise
+        return found
+    if found is None:
+        _require_examinable(bases[0], value, template)
+    return found
+
+
+def _first_prompt(value: str, bases: Sequence[Path], template: str) -> tuple[Path, str] | None:
+    """The first file `value` names below `bases`, with its text."""
+    try:
+        file = next(prompt_files(value, bases, template=template), None)
+        return None if file is None else (file, file.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        raise PromptFileError(f"prompt file {file} is not valid UTF-8", str(file)) from None
+    except OSError as exc:
+        path = exc.filename or value
+        raise PromptFileError(f"prompt file {path} cannot be read: {exc.strerror}", path) from None
+
+
+def _readable_prompt(value: str, dirs: Sequence[Path], template: str) -> tuple[Path, str] | None:
+    """The first file `value` names below `dirs` that can be read as UTF-8, with its text."""
+    # without a placeholder a directory that cannot be examined ends the search, so each is searched
+    # alone; with one, all of them are the places a named file may lie in
+    groups = [dirs] if PLACEHOLDER.search(template) else [(d,) for d in dirs]
+    for group in groups:
+        with contextlib.suppress(OSError):
+            for file in prompt_files(value, group, template=template):
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    return file, file.read_text(encoding="utf-8")
+    return None
+
+
+def _require_examinable(lane: Path, value: str, template: str) -> None:
+    """Raise when `value`, which names no file, reads as a path inside the lane that cannot be
+    examined, such as a link that loops. Without this the path itself would be the prompt text.
+
+    The path is `value` as a whole unless a placeholder put whitespace into it, which makes it text,
+    and the folder that the template's literal text before the first placeholder names."""
+    paths = []
+    # the placeholders put in no whitespace when `value` holds as much as the literal text does
+    if _spaces(value) == sum(map(_spaces, PLACEHOLDER.split(template)[::2])):
+        paths.append(str(lane / value))
+    placeholder = PLACEHOLDER.search(template)
+    folder = template[: placeholder.start()].rpartition("/")[0] if placeholder else ""
+    if folder:
+        paths.append(f"{lane / folder}/.")  # the trailing "." asks for a folder that can be entered
+    for path in paths:
+        if not Path(os.path.normpath(path)).is_relative_to(lane):
+            continue
+        try:
+            os.stat(path)
+        except ValueError:  # such as a null byte: no path at all
+            continue
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                named = path.removesuffix("/.")
+                raise PromptFileError(f"prompt file {named} cannot be read: {exc.strerror}", named) from None
+
+
+def _spaces(text: str) -> int:
+    return sum(c.isspace() for c in text)
 
 
 class _DeprecatedAlias(dict[str, Any]):
@@ -589,12 +687,18 @@ class ContextMixin(EngineHost):
         path and every file it names (per `mod.prompt_source`: the workflow directory, or the lane
         worktree first)."""
         texts: list[str] = []
+        dirs = self.workflow.prompt_dirs(self.workflow_dir)
         for ref in (mod.prompt, mod.resume_prompt):
             if not ref:
                 continue
             rendered_ref = render_template(ref, ctx)
             texts += [ref, rendered_ref]
-            texts += [p.read_text(encoding="utf-8") for p in prompt_files(rendered_ref, prompt_bases(mod, self.workflow.prompt_dirs(self.workflow_dir), cwd), template=ref)]
+            # `dirs` again on their own: a lane path that cannot be examined ends the search before them
+            for bases in (prompt_bases(mod, dirs, cwd), dirs):
+                with contextlib.suppress(OSError):
+                    for file in prompt_files(rendered_ref, bases, template=ref):
+                        with contextlib.suppress(OSError, UnicodeDecodeError):
+                            texts.append(file.read_text(encoding="utf-8"))
         return texts
 
     def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:
@@ -612,9 +716,13 @@ class ContextMixin(EngineHost):
 
     def _resolve_prompt(self, mod: ModuleSpec, ctx: dict[str, Any], cwd: Path, *, resume: bool = False) -> str:
         """The rendered `prompt` of `mod`, or its `resume_prompt` with `resume`: the file the rendered
-        value names, else the rendered value itself."""
+        value names, else the rendered value itself.
+
+        Raises:
+            PromptFileError: As `read_prompt`.
+        """
         ref = mod.resume_prompt if resume else mod.prompt
         assert ref is not None
         rendered_ref = render_template(ref, ctx)
-        file = next(prompt_files(rendered_ref, prompt_bases(mod, self.workflow.prompt_dirs(self.workflow_dir), cwd), template=ref), None)
-        return rendered_ref if file is None else render_template(file.read_text(encoding="utf-8"), ctx)
+        found = read_prompt(mod, self.workflow.prompt_dirs(self.workflow_dir), cwd, rendered_ref, template=ref)
+        return rendered_ref if found is None else render_template(found[1], ctx)

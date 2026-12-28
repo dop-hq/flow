@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from dopflow.engine.context import _task_context, prompt_bases, render_template
+from dopflow.engine.context import _task_context, read_prompt, render_template
 from dopflow.journal import (
     ConfigChange,
     EventJournal,
@@ -20,7 +20,6 @@ from dopflow.journal import (
     node_key,
     reconstruct_state,
 )
-from dopflow.prompt_files import prompt_files
 from dopflow.protocols import Task
 from dopflow.schema import ModuleSpec, WorkflowSpec
 
@@ -35,8 +34,8 @@ def _prompt_bytes(
     if not ref:
         return None
     try:
-        file = next(prompt_files(ref, prompt_bases(mod, dirs, cwd), template=template), None)
-        return None if file is None else file.read_bytes()
+        found = read_prompt(mod, dirs, cwd, ref, template=template)
+        return None if found is None else found[0].read_bytes()
     except OSError:
         return None
 

@@ -127,7 +127,14 @@ class AgentMixin(EngineHost):
             node=(nid, mod),
             reruns=reruns,
         )
-        prompt = base_prompt = self._resolve_prompt(mod, ctx, ws.path)
+        # a prompt that cannot be read or written fails the node once its start is journaled: see
+        # `setting_up`
+        prompt_error: OSError | None = None
+        try:
+            prompt = self._resolve_prompt(mod, ctx, ws.path)
+        except OSError as exc:
+            prompt, prompt_error = "", exc
+        base_prompt = prompt
         prompt_ref = render_template(mod.prompt, ctx) if mod.prompt else None
         resume_ref = render_template(mod.resume_prompt, ctx) if mod.resume_prompt else None
         fingerprint = self._module_fingerprint(
@@ -247,17 +254,19 @@ class AgentMixin(EngineHost):
         continues = switch_mode in ("continue", "park") and resume_session_id is not None
         sent_follow_up = interrupted_rec.prompt_kind == "resume" if interrupted_rec is not None else want_resume_session
         if mod.resume_prompt and continues and sent_follow_up:
-            prompt = self._resolve_prompt(mod, ctx, ws.path, resume=True)
+            try:
+                prompt = self._resolve_prompt(mod, ctx, ws.path, resume=True)
+            except OSError as exc:
+                prompt_error = exc
             prompt_kind = "resume"
 
         log_path = journal.run_dir / "logs" / f"{_safe_filename(nid)}-{attempt}.jsonl"
-        # a prompt that cannot be written fails the node once its start is journaled: see `setting_up`
         prompt_rel: str | None = None
-        prompt_error: OSError | None = None
-        try:
-            prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt)
-        except OSError as exc:
-            prompt_error = exc
+        if prompt_error is None:
+            try:
+                prompt_rel = _write_prompt(journal.run_dir, nid, attempt, prompt)
+            except OSError as exc:
+                prompt_error = exc
 
         sandbox = confining(mod.type, mod.access, self.sandbox)
         withheld = withheld_credentials(mod.type, mod.access, self.withheld)
