@@ -535,6 +535,28 @@ def test_a_broken_lane_prompt_falls_back_past_a_broken_copy_to_a_base(
     assert found == (base / "p" / "f.md", "BASE")
 
 
+@NOT_FOR_ROOT
+@pytest.mark.parametrize("template", ["p/f.md", "p/{{run.none}}f.md"])
+@pytest.mark.parametrize("broken", ["folder", "loop"])
+def test_a_lane_prompt_nobody_can_examine_gives_way_past_a_broken_copy_to_a_base(
+    tmp_path: Path, template: str, broken: str
+) -> None:
+    lane, flow, base = tmp_path / "lane", tmp_path / "flow", tmp_path / "base"
+    for folder in (lane, flow, base):
+        (folder / "p").mkdir(parents=True)
+    (base / "p" / "f.md").write_text("BASE", encoding="utf-8")
+    (flow / "p" / "f.md").write_bytes(b"\xe9")
+    if broken == "loop":
+        (lane / "p" / "f.md").symlink_to("f.md")
+    else:
+        (lane / "p").chmod(0)
+    try:
+        found = read_prompt(_lane_module(template), (flow, base), lane, "p/f.md", template=template)
+    finally:
+        (lane / "p").chmod(0o755)
+    assert found == (base / "p" / "f.md", "BASE")
+
+
 def _lane_module(prompt: str) -> Any:
     return _wf("agent", prompt=prompt, prompt_source="lane").modules["impl"]
 
@@ -553,6 +575,21 @@ def test_a_long_rendered_value_is_judged_without_backtracking(tmp_path: Path, te
     started = time.monotonic()
     assert read_prompt(_lane_module(template), (flow,), lane, value, template=template) is None
     assert time.monotonic() - started < 2
+
+
+@NOT_FOR_ROOT
+def test_a_rendered_value_with_whitespace_is_text_beside_a_lane_folder_without_access(tmp_path: Path) -> None:
+    lane, flow = tmp_path / "lane", tmp_path / "flow"
+    (lane / "secrets").mkdir(parents=True)
+    flow.mkdir()
+    (lane / "secrets").chmod(0)
+    try:
+        found = read_prompt(
+            _lane_module("{{task.title}}"), (flow,), lane, "secrets/key rotation", template="{{task.title}}"
+        )
+    finally:
+        (lane / "secrets").chmod(0o755)
+    assert found is None
 
 
 @pytest.mark.parametrize("broken", ["encoding", "mode"])

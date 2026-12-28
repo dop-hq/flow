@@ -8,6 +8,7 @@ A harness without a decoder shows its log lines raw.
 from __future__ import annotations
 
 import json
+import stat
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -84,6 +85,17 @@ class _Session:
                 yield SessionLine(self.node_id, self.task_id, " ".join(text.split()), raw=raw)
 
 
+def may_be_file(path: Path) -> bool:
+    """Whether `path` is a file, or may be one that cannot be examined, such as one below a folder
+    that cannot be entered; reading that one raises the error."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def session_log_path(run_dir: Path, log_path: str) -> Path:
     """Where a `node_started` log path lies now: under the run's own `logs/`, or at the journaled
     path when that is absolute (older journals). A relative journaled path names the file relative
@@ -91,7 +103,7 @@ def session_log_path(run_dir: Path, log_path: str) -> Path:
     a relative path never resolves against it."""
     path = Path(log_path)
     own = run_dir / "logs" / path.name
-    return path if not own.is_file() and path.is_absolute() and path.is_file() else own
+    return path if not may_be_file(own) and path.is_absolute() and may_be_file(path) else own
 
 
 @dataclass(frozen=True)

@@ -61,7 +61,7 @@ from dopflow.schema import (
     load_policy,
     workflow_of,
 )
-from dopflow.tail import session_log_path
+from dopflow.tail import may_be_file, session_log_path
 from dopflow.wave_view import build_wave_view, running_or_latest_wave, unit_run_journals
 from dopflow.workflow_files import (
     WorkflowDocument,
@@ -97,7 +97,8 @@ class AttemptRead(BaseModel):
     runner reported one; `cost_usd_estimated` dopflow's estimate apart from it. `waiting` says what
     a waiting attempt waits for, `resets_at` the account's reset (epoch seconds) when one is known.
     `edge` is the edge taken after the attempt ended, if any. `has_prompt` and `has_log` say whether
-    `read_attempt_prompt` and `read_attempt_log` find a file. `experiment` and `arm` name the
+    `read_attempt_prompt` and `read_attempt_log` find a file; also true for one below a folder that
+    cannot be entered, which those two raise `OSError` for. `experiment` and `arm` name the
     policy experiment and the arm that routed the attempt, None when no experiment applied.
     """
 
@@ -453,7 +454,7 @@ def _attempts(
                     current.account = ev.account
                 if ev.log_path:
                     cont_log = session_log_path(run_dir, ev.log_path)
-                    current.has_log = cont_log is not None and cont_log.is_file()
+                    current.has_log = cont_log is not None and may_be_file(cont_log)
                 meta[id(current)] = (ev.harness, ev.log_path, ev.model)
                 continue
             prompt = (run_dir / ev.prompt_path) if ev.prompt_path else None
@@ -477,8 +478,8 @@ def _attempts(
                 experiment=ev.experiment,
                 arm=ev.arm,
                 head=ev.head,
-                has_prompt=prompt is not None and prompt.is_file(),
-                has_log=log is not None and log.is_file(),
+                has_prompt=prompt is not None and may_be_file(prompt),
+                has_log=log is not None and may_be_file(log),
             )
             latest[key] = current
             meta[id(current)] = (ev.harness, ev.log_path, ev.model)
@@ -778,7 +779,7 @@ def read_prompt_file(run_dir: Path, prompt_path: str | None) -> str | None:
     if not prompt_path:
         return None
     path = (run_dir / prompt_path).resolve()
-    if not path.is_relative_to(run_dir.resolve()) or not path.is_file():
+    if not path.is_relative_to(run_dir.resolve()) or not may_be_file(path):
         return None
     return path.read_text(encoding="utf-8", errors="replace")
 
@@ -804,7 +805,7 @@ def read_log_of_starts(run_dir: Path, attempt_starts: list[NodeStartedEvent]) ->
     if not starts:
         return None
     path = session_log_path(run_dir, str(starts[-1].log_path))
-    if not path.is_file():
+    if not may_be_file(path):
         return None
     lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln.strip()]
     harness = starts[-1].harness

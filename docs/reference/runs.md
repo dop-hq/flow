@@ -745,6 +745,7 @@ The `file` of an entry is the prompt file or the log, which `e` opens whole.
 `live` is true while a process runs the run, so yard-tui reads it again and holds what was logged since.
 A prompt that was not kept, a missing log and a harness without a `read_log` are named in the entry; the harness's log shows as raw lines.
 A log or prompt file that cannot be read is named in its entry, with the error and where it lies, and the rest of the outline shows.
+A file below a folder that cannot be entered, such as the run's `logs/` or `artifacts/`, counts as one that cannot be read.
 A wave run shows the attempts of its own steps and, in a section `unit runs`, each unit run with its status and the command that outlines it.
 Prompts, logs and findings are printed without terminal escapes and control characters.
 An unknown run id or an unreadable journal exits with code 1.

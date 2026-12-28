@@ -430,3 +430,34 @@ def test_a_file_that_cannot_be_read_is_named_in_its_entry_and_the_rest_shows(
         assert "the prompt of #1 cannot be read" in _text(_entry(second, "input"))
         named = _entry(sections["implement #1"], "input")
     assert "cannot be read" in _text(named) and str(path) in _text(named)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root enters every folder")
+@pytest.mark.parametrize("folder", ["logs", "artifacts"])
+def test_a_folder_that_cannot_be_entered_is_named_in_its_entries_and_the_rest_shows(
+    unit: Journal, harness: Any, folder: str
+) -> None:
+    _exec(unit, "lint", log="$ make lint\n")  # running: no journaled command, the log alone names it
+    (unit.dir / "artifacts" / "policy.yaml").write_text("{}", encoding="utf-8")
+    unit.add(_run(UNIT, resumed=True, policy_file={"path": "p", "sha256": "0", "copy_path": "artifacts/policy.yaml"}))
+    unit.start("triage", "T-1", "Sort it.")  # a running agent, whose live usage its log holds
+    path = unit.dir / folder
+    path.chmod(0)
+    try:
+        sections = {s["title"]: s for s in _outline(unit.dir.parent)["sections"]}
+    finally:
+        path.chmod(0o755)
+
+    assert len(sections) == 6
+    gate, second = sections["gate #1"], sections["implement #2"]
+    if folder == "logs":
+        assert _text(_entry(gate, "input")) == "make gate"
+        assert "cannot be read" in _text(_entry(sections["lint #1"], "input"))
+        for named in (_entry(gate, "session"), _entry(second, "session"), _entry(sections["lint #1"], "session")):
+            assert "cannot be read" in _text(named) and str(path) in _text(named)
+    else:
+        assert "cannot be read" in _text(_entry(second, "input"))
+        assert "the prompt of #1 cannot be read" in _text(_entry(second, "input"))
+        named = _entry(second, "prompt")
+        assert "cannot be read" in _text(named) and str(path) in _text(named)
+        assert "file" not in named

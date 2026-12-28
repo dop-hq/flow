@@ -27,7 +27,7 @@ from dopflow.run_read import (
     run_is_live,
 )
 from dopflow.session_view import LINE_CHARS, SessionNotFound, clean, prompt_changes, shortened
-from dopflow.tail import session_log_path
+from dopflow.tail import may_be_file, session_log_path
 
 Line = str | dict[str, str]
 
@@ -187,7 +187,7 @@ def _step_lines(step: LogStep) -> list[Line]:
 def _session_lines(run_dir: Path, starts: list[NodeStartedEvent], log_path: Path | None) -> list[Line]:
     if log_path is None:
         return ["no session log: the journal names none"]
-    if not log_path.is_file():
+    if not may_be_file(log_path):
         return [f"no session log: {log_path} does not exist"]
     try:
         log = read_log_of_starts(run_dir, starts)
@@ -288,7 +288,7 @@ def _section(
     running = status == "running"
     named = next((s.log_path for s in reversed(starts) if s.log_path), None)
     log_path = session_log_path(run_dir, named) if named else None
-    file = str(log_path) if log_path is not None and log_path.is_file() else None
+    file = str(log_path) if log_path is not None and may_be_file(log_path) else None
 
     if att.node_type == "agent":
         entries = _agent_input(run_dir, starts, before)

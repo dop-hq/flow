@@ -71,7 +71,8 @@ def read_prompt(
     try:
         found = _first_prompt(value, bases, template)
     except PromptFileError as broken:
-        if broken.path != bases[0] / value:
+        # the file that failed is the lane's, or one behind a lane path nobody can examine
+        if broken.path != bases[0] / value and _examine_error(bases[0] / value) is None:
             raise
         found = _readable_prompt(value, dirs, template)
         if found is None:
@@ -124,14 +125,21 @@ def _require_examinable(lane: Path, value: str, template: str) -> None:
     for path in paths:
         if not Path(os.path.normpath(path)).is_relative_to(lane):
             continue
-        try:
-            os.stat(path)
-        except ValueError:  # such as a null byte: no path at all
-            continue
-        except OSError as exc:
-            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
-                named = path.removesuffix("/.")
-                raise PromptFileError(f"prompt file {named} cannot be read: {exc.strerror}", named) from None
+        if error := _examine_error(path):
+            named = path.removesuffix("/.")
+            raise PromptFileError(f"prompt file {named} cannot be read: {error.strerror}", named)
+
+
+def _examine_error(path: str | Path) -> OSError | None:
+    """Why `path` cannot be examined, such as a folder without access or a link that loops; None
+    for a path that can be, or one that nothing lies at."""
+    try:
+        os.stat(path)
+    except ValueError:  # such as a null byte: no path at all
+        return None
+    except OSError as exc:
+        return None if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG) else exc
+    return None
 
 
 def _spaces(text: str) -> int:
