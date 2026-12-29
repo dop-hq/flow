@@ -224,6 +224,10 @@ A `file-tasks` step journals as a node of type `file-tasks`: `node_started`, the
 A resumed run continues an interrupted step and creates only the drafts no `task_created` names.
 
 A `switch` step journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before its target flow's first node.
+A `parallel` step journals `parallel_ended` once all its members have ended: `node_id`, `flow`, `step_id`, `attempts` (the attempt of each member, by module), `failed` (as its `into` output), `min`, `into` and `outcome`, one of `ok`, `failed` and `waits`.
+With `waits` it also carries `account`, `until` (epoch seconds) and `wait_seconds`, and the failed members run again as their next attempt.
+The `node_started` of a member names the step in `parallel`.
+A resumed wave runs every member again that a failed `parallel` step names in `failed`.
 A resumed run continues in the journaled target flow without repeating finished nodes.
 
 Each decision of a step's or an edge's `when` journals `when_evaluated`: `node_id`, `flow`, `step_id`, `edge` (`on_fail` or `on_findings`, absent for the step's own `when`), `when` (the expression), `holds`, and `forced`, true when it holds without being evaluated ([workflow.md](workflow.md#when-a-condition-is-decided)).
@@ -342,7 +346,13 @@ Without a running scheduler, the latest run shows the same text on a `Waiting:` 
 `quota_wait` of a unit in `dop status --json` holds the same: `node_id`, `reason` without control characters and line breaks, `since` and `until` as epoch seconds.
 It is read from the run's last `node_waiting` without `parks_step` that carries a reset time (`resets_at`) or a duration (`wait_seconds`): `since` is the time of that event, `until` its reset time, else `since` plus the duration.
 The wait lasts only while a process owns the run.
-It ends when the node starts, completes or fails, when the run ends or is resumed, and when the run goes on to wait for something else, such as a lock or a free slot of an account.
+It ends when the node starts, completes or fails, when the run ends or is resumed, and when the node goes on to wait for something else, such as a lock or a free slot of an account.
+
+### Parallel members
+
+While a run is at a `parallel` step, its lane row names every running member and then each waiting one with what it waits for, such as `review-opus, review-neon running · review-carbon waiting for a slot of account 'agy-gemini' held by run …`.
+The latest run shows the same on a `Parallel:` line, and the list of open runs names the node of each such member.
+In `dop status --json` the unit then holds `members` in place of `lock_wait` and `quota_wait`.
 
 ### dop status --json
 
@@ -355,7 +365,7 @@ Its keys:
 - `live`: `true` while a scheduler runs, `false` otherwise;
 - `started_at`, `updated_at`, `stopped_at`: UTC times, `null` when unknown;
 - `stop_reason`: why it stopped, `null` while it runs;
-- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started), `account`, `harness`, `model` and `effort` (those of the current attempt at that node, `model` as the runner reported it, else the requested one; each `null` when unknown, as for a step without an agent) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began, and, only while its run waits for the quota of an account, `quota_wait`: `{node_id, reason, since, until}` ([Quota waits](#quota-waits));
+- `units`: a list, each with `id`, `title`, `status`, `lane`, `run_id`, `current_node` (the node id the unit's run is at, `null` before any started), `account`, `harness`, `model` and `effort` (those of the current attempt at that node, `model` as the runner reported it, else the requested one; each `null` when unknown, as for a step without an agent) and `error`, and, only while its run waits for a lock, `lock_wait`: `{kind, lock, node_id, since, holders}` as in `lock_waiting` ([The journal](#the-journal)), `since` being when the wait began, and, only while its run waits for the quota of an account, `quota_wait`: `{node_id, reason, since, until}` ([Quota waits](#quota-waits)), and, only while its run is at a `parallel` step, `members`: a list of `{node_id, status, waiting, account, harness, model, effort}` with `status` `running` or `waiting` ([Parallel members](#parallel-members));
 - `waiting`: the tasks that wait to start, or the units of a running wave that its pools have not started, each with `id`, `title` and `reason`;
 - `accounts`: each account's state as the scheduler sees it (`name`, `harness`, `active`, `max_concurrent`, `shared`, utilization and reset time of each window, `blocked`, `reason`, …); with `shared: true`, `active` counts the sessions of every `dop` process on the machine; `five_hour_resets_at` and `seven_day_resets_at` are epoch seconds, `null` when unknown;
 - `slots`: only while a run on the machine holds one, each account and listed lock with a held slot: `kind` (`account` or `lock`), `name`, `in_use` and `holders`, each with `run_id`, `task_id` and `node_id`;

@@ -36,6 +36,8 @@ from dopflow.journal import (
     current_record,
     format_duration,
     list_run_journals,
+    members_now,
+    members_text,
     node_key,
     read_state,
     scheduler_alive,
@@ -368,7 +370,8 @@ class StatusReader:
             at.cost, at.cost_estimated = rec.cost_usd, rec.cost_usd_estimated  # of the session so far
         activity = self._activity(run_dir, rec) if status == "running" and run_dir is not None else None
         slow = self._attention(state, rec, activity, now) if status == "running" and rec is not None else None
-        why = self._why(unit, state, rec, status, now)
+        members = members_now(state) if going else []
+        why = members_text(members) or self._why(unit, state, rec, status, now)
         step = at.name if at is not None else rec.step_id if rec is not None else None
         since = _epoch(rec.started_at) if rec is not None else None
         between = status == "running" and rec is not None and rec.status == "completed"

@@ -411,7 +411,7 @@ def validate_workflow(
                 step=step.step_id,
             )
 
-    for problem in wf.wave_read_issues(prompts):
+    for problem in [*wf.wave_read_issues(prompts), *wf.parallel_read_issues(prompts)]:
         if problem.message not in report.errors:
             report.error(problem.message, flow=problem.flow, step=problem.step, module=problem.module)
 

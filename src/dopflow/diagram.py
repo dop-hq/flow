@@ -25,6 +25,9 @@ def _label(wf: WorkflowSpec, step: StepSpec) -> str:
     if step.type == "file-tasks":
         labels = f"<br/>labels: {', '.join(step.labels)}" if step.labels else ""
         return f"{step.step_id} (file-tasks)<br/>from: {step.from_}<br/>into: {step.into}{labels}"
+    if step.type == "parallel":
+        members = "".join(f"<br/>{name}" for name in step.modules or [])
+        return f"{step.step_id} (parallel, min {step.min_delivered}){members}<br/>into: {step.into}"
     assert step.use is not None  # validated by WorkflowSpec
     mod = wf.modules[step.use]
     suffix = f", {mod.access}" if mod.type == "agent" else ""

@@ -302,6 +302,9 @@ def build_plan(
 
     walked: set[str] = set()
     walking: list[str] = []
+    # inside a `parallel` step: per checked task, each history the step starts with and the one its
+    # members so far leave; every member routes from the first
+    beside: dict[str | None, list[tuple[RouteHistory, RouteHistory]]] | None = None
     unit_ends: list[RouteHistories] = []
 
     def _route_node(
@@ -313,7 +316,9 @@ def build_plan(
         label = impl_model_of(for_task.labels) if for_task else None
         decisions: list[RouteDecision] = []
         reached: list[RouteHistory] = []
-        for history in histories.get(key, ((),)):
+        starts = histories.get(key, ((),))
+        pairs = [(h, h) for h in starts] if beside is None else beside.setdefault(key, [(h, h) for h in starts])
+        for history, end in pairs:
             req = RouteRequest(
                 kind=kind,
                 tier=tier,
@@ -321,11 +326,14 @@ def build_plan(
                 after_account=_account_before(history, kind, label),
             )
             decision = router.preview(req, harness_override=harness_override)
-            reached.append(_with_node(history, kind, decision.account))
+            reached.append(_with_node(end, kind, decision.account))
             # a wait counts down between two previews, so its length tells no routes apart
             if all(decision.model_copy(update={"wait_seconds": d.wait_seconds}) != d for d in decisions):
                 decisions.append(decision)
-        histories[key] = tuple(dict.fromkeys(reached))
+        if beside is None:
+            histories[key] = tuple(dict.fromkeys(reached))
+        else:
+            beside[key] = [(start, end) for (start, _), end in zip(pairs, reached, strict=True)]
         return decisions
 
     def _plan_node(
@@ -433,6 +441,7 @@ def build_plan(
         """Plan the steps of a flow, those of the flows its pool, subflow, switch and `call` steps
         run included, and return the histories the flow ends with. A flow that several steps run
         is listed once, by the first; a later walk only follows its routes."""
+        nonlocal beside
         if flow_name in walking:
             return histories
         listed = flow_name not in walked
@@ -463,6 +472,26 @@ def build_plan(
                         labels=list(step.labels or []),
                     )
                 )
+                continue
+
+            if step.type == "parallel":
+                members = step.modules or []
+                if listed:
+                    planned.append(
+                        PlannedStep(
+                            flow=flow_name,
+                            step_id=step.step_id,
+                            node_type=step.type,
+                            when=step.when,
+                            edges=[f"at least {step.min_delivered} of {len(members)}: {', '.join(members)}"],
+                            outputs=[step.into or ""],
+                        )
+                    )
+                beside = {}
+                for name in members:
+                    _plan_node(flow_name, StepSpec(use=name), [], histories, listed=listed)
+                histories.update({key: tuple(dict.fromkeys(e for _, e in pairs)) for key, pairs in beside.items()})
+                beside = None
                 continue
 
             if step.type == "switch":

@@ -487,6 +487,7 @@ class NodeMixin(EngineHost):
                     task_id=task.id,
                     attempt=attempt,
                     fingerprint=self._module_fingerprint(mod, cwd=run.ws.path),
+                    parallel=run.parallel,
                     **self._workspace_state(run.ws),
                     **_enforcement(mod, confining(mod.type, mod.access, self.sandbox), None, None),
                 )

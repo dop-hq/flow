@@ -55,6 +55,7 @@ from dopflow.journal import (
     current_record,
     find_latest_run,
     find_resumable_run,
+    members_now,
     read_state,
     resumable_runs,
     scheduler_alive,
@@ -62,7 +63,7 @@ from dopflow.journal import (
     waiting_reason,
 )
 from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
-from dopflow.ownership import OwnedElsewhere, runs_dir_lock
+from dopflow.ownership import OwnedElsewhere, run_owned, runs_dir_lock
 from dopflow.processes import process_identity
 from dopflow.protocols import RouteRequest, Task, TaskPark, TaskProvider
 from dopflow.routing import PolicyRouter, accounts_cap
@@ -599,7 +600,11 @@ def _route_json(state: RunState | None) -> dict[str, Any]:
 
 def _wait_json(runs_dir: Path, run_id: str, state: RunState) -> dict[str, Any]:
     """The `lock_wait` and `quota_wait` keys of a unit whose run waits for a lock or for the quota of
-    an account; no key otherwise."""
+    an account, or in their place the `members` key while it is at a `parallel` step; no key
+    otherwise."""
+    members = members_now(state)
+    if members and run_owned(runs_dir, run_id):
+        return {"members": [m.model_dump() for m in members]}
     lock = _status_view.live_lock_wait(runs_dir, run_id, state)
     quota = _status_view.live_quota_wait(runs_dir, run_id, state)
     return {
@@ -615,7 +620,8 @@ def status_json(runs_dir: Path) -> dict[str, Any]:
 
     Keys: workflow, live, started_at, updated_at, stopped_at, stop_reason, units (id, title,
     status, lane, run_id, current_node, account, harness, model, effort, error, `lock_wait` while its run waits for a lock and
-    `quota_wait` (node_id, reason, since, until) while it waits for an account's quota), waiting (id, title, reason) and accounts (`active`
+    `quota_wait` (node_id, reason, since, until) while it waits for an account's quota, or `members` (node_id,
+    status, waiting and the runner of each) while it runs a parallel step), waiting (id, title, reason) and accounts (`active`
     of a `shared` one counts every dop process of the machine); `slots` while any run on the machine holds
     one (kind, name, in_use, holders); for a
     running or the latest wave also `wave`: run_id, workflow, status, live, step and pools (node_id,

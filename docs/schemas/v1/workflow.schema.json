@@ -575,7 +575,7 @@
     },
     "StepSpec": {
       "additionalProperties": false,
-      "description": "One node inside a named flow.\n\nA `file-tasks` step creates a board task per task draft of the output `from:` names, through the\ntask provider, and delivers the created task IDs, in draft order, as the output `into:` names;\n`labels:` are templates rendered and added to every created task.",
+      "description": "One node inside a named flow.\n\nA `file-tasks` step creates a board task per task draft of the output `from:` names, through the\ntask provider, and delivers the created task IDs, in draft order, as the output `into:` names;\n`labels:` are templates rendered and added to every created task.\n\nA `parallel` step runs its `modules`, read-only agent modules, at the same time and delivers the\nmembers that failed as the output `into:` names (ADR-0013).",
       "properties": {
         "id": {
           "anyOf": [
@@ -608,7 +608,8 @@
                 "pool",
                 "subflow",
                 "file-tasks",
-                "switch"
+                "switch",
+                "parallel"
               ],
               "type": "string"
             },
@@ -757,6 +758,34 @@
           ],
           "default": null,
           "title": "Default"
+        },
+        "modules": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Modules"
+        },
+        "min": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min"
         },
         "land_per": {
           "anyOf": [

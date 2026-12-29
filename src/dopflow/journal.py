@@ -517,6 +517,8 @@ class NodeStartedEvent(_BaseEvent):
     # the snapshot of the workspace a writing agent node's attempt started on, which a restart of the
     # attempt goes back to; None for any other node and a provider that restores no snapshot
     start_state: str | None = None
+    # the id of the `parallel` step the node runs in as a member; None for a step of its own
+    parallel: str | None = None
 
 
 class StepSilentEvent(_BaseEvent):
@@ -775,6 +777,36 @@ class SwitchTakenEvent(_BaseEvent):
     by: str
     value: str
     target: str
+
+
+class FailedMember(BaseModel):
+    """A member of a `parallel` step that did not deliver, as the step's `into:` output lists it."""
+
+    module: str
+    node: str
+    end_kind: str | None = None
+    error: str | None = None
+
+
+class ParallelEndedEvent(_BaseEvent):
+    """Every member of a `parallel` step has ended. `attempts` holds the attempt of each member, by
+    module, in the step's order. The outcome is `ok` with at least `min` members delivered, else
+    `waits` (for the quota of `account`, until the epoch second `until`, to run the failed members
+    again) or `failed`."""
+
+    event: Literal["parallel_ended"] = "parallel_ended"
+    node_id: str
+    task_id: str | None = None
+    flow: str
+    step_id: str
+    attempts: dict[str, int]
+    failed: list[FailedMember] = Field(default_factory=list)
+    min: int
+    into: str
+    outcome: Literal["ok", "waits", "failed"]
+    account: str | None = None
+    until: int | None = None
+    wait_seconds: int | None = None
 
 
 class WhenEvaluatedEvent(_BaseEvent):
@@ -1193,6 +1225,7 @@ JournalEvent = Annotated[
     | BoardWriteEvent
     | EdgeTakenEvent
     | SwitchTakenEvent
+    | ParallelEndedEvent
     | WhenEvaluatedEvent
     | RoundsCarriedEvent
     | WorkDiscardedEvent
@@ -1444,6 +1477,14 @@ def format_event(
             what = f"{ev.node_id} {ev.edge} -> {ev.target} (#{ev.count})"
         case SwitchTakenEvent():
             what = f"{ev.node_id} switch {ev.by}={ev.value!r} -> {ev.target}"
+        case ParallelEndedEvent():
+            what = f"{ev.node_id} {len(ev.attempts) - len(ev.failed)} of {len(ev.attempts)} members delivered"
+            if ev.failed:
+                what += f" · failed: {', '.join(m.module for m in ev.failed)}"
+            if ev.outcome == "waits":
+                what += f" · waits for {ev.account}"
+            elif ev.outcome == "failed":
+                what += f" · fewer than min {ev.min}"
         case WhenEvaluatedEvent():
             what = f"{ev.node_id} {f'{ev.edge} ' if ev.edge else ''}when `{ev.when}` "
             what += ("holds" if ev.holds else "does not hold") + (" (forced)" if ev.forced else "")
@@ -1631,6 +1672,8 @@ class NodeRecord(BaseModel):
     error: str | None = None
     end_kind: str | None = None
     edge_taken: bool = False
+    # the `parallel` step the node runs in as a member
+    parallel: str | None = None
     # the latest silence reported for this execution, until the node waits or ends
     silent: StepSilentEvent | None = None
 
@@ -1644,12 +1687,14 @@ def waiting_text(rec: NodeRecord) -> str:
 
 
 def waiting_reason(state: RunState) -> str | None:
-    """What the latest `waiting` node of `state` waits for, or None when none waits."""
+    """What the latest `waiting` node or step of `state` waits for, or None when none waits."""
     for key in reversed(state.node_order):
         rec = state.nodes.get(key)
         if rec is not None and rec.status == "waiting" and rec.waiting_reason:
             return waiting_text(rec)
-    return None
+    # a `parallel` step that waits for a quota has no record of its own
+    wait = state.quota_wait
+    return f"{wait.reason} · resets {epoch_iso(wait.until)}" if wait is not None else None
 
 
 def holders_text(holders: Sequence[LockHolder]) -> str:
@@ -1754,10 +1799,10 @@ class RunState(BaseModel):
     park: TaskPark | None = None
     resumes: int = 0
     nodes: dict[str, NodeRecord] = Field(default_factory=dict)
-    # the lock the run waits for, as its journal ends; a process that died leaves it standing
-    lock_wait: LockWait | None = None
-    # the quota the run waits for, as its journal ends; a process that died leaves it standing
-    quota_wait: QuotaWait | None = None
+    # per node that waits, the lock it waits for, as the journal ends; a process that died leaves it standing
+    lock_waits: dict[str, LockWait] = Field(default_factory=dict)
+    # per node that waits, the quota it waits for, as the journal ends; a process that died leaves it standing
+    quota_waits: dict[str, QuotaWait] = Field(default_factory=dict)
     node_order: list[str] = Field(default_factory=list)
     start_counts: dict[str, int] = Field(default_factory=dict)
     sticky_by_node: dict[str, StickyRoute] = Field(default_factory=dict)
@@ -1790,6 +1835,16 @@ class RunState(BaseModel):
     finished_at: str | None = None
     # warnings the run journaled for its reader, such as a workflow file that changed under it
     warning_events: list[WarningEvent] = Field(default_factory=list)
+
+    @property
+    def lock_wait(self) -> LockWait | None:
+        """The lock wait that began last; only members of a `parallel` step wait beside each other."""
+        return next(reversed(self.lock_waits.values()), None)
+
+    @property
+    def quota_wait(self) -> QuotaWait | None:
+        """The quota wait that began last; only members of a `parallel` step wait beside each other."""
+        return next(reversed(self.quota_waits.values()), None)
 
     @property
     def warnings(self) -> list[str]:
@@ -1949,8 +2004,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.resumes += 1
             finished = False
             state.status = "running"
-            state.lock_wait = None
-            state.quota_wait = None
+            state.lock_waits.clear()
+            state.quota_waits.clear()
             state.error = None
             state.closed_reason = None
             # an end an earlier segment reached is not this segment's end
@@ -1990,9 +2045,15 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             # instance, so resume never skips work of the abandoned iteration.
             if key in seq:
                 idx = seq.index(key)
+                beside = [
+                    k
+                    for k in seq[idx + 1 :]
+                    if ev.parallel is not None and k in state.nodes and state.nodes[k].parallel == ev.parallel
+                ]
                 for trailing in seq[idx + 1 :]:
-                    state.nodes.pop(trailing, None)
-                del seq[idx + 1 :]
+                    if trailing not in beside:  # a member restarts nothing of its neighbours
+                        state.nodes.pop(trailing, None)
+                seq[idx + 1 :] = beside
             else:
                 seq.append(key)
             if key not in state.node_order:
@@ -2005,8 +2066,9 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 state.sticky_by_node.pop(key, None)  # a new attempt has a route of its own
             unended.add(key)
             attempts[key] = ev.attempt
-            if state.quota_wait is not None and state.quota_wait.node_id == ev.node_id:
-                state.quota_wait = None
+            state.quota_waits.pop(ev.node_id, None)
+            if ev.parallel is not None:  # the step's own wait, for a quota of its failed members, is over
+                state.quota_waits.pop(f"{ev.flow}/{ev.parallel}", None)
             if ev.harness and ev.model:
                 new_sticky = StickyRoute(
                     account=ev.account,
@@ -2045,6 +2107,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 log_path=ev.log_path or (prev_rec.log_path if prev_rec else None),
                 switch_mode=ev.switch_mode,
                 takeover_from=ev.takeover_from,
+                parallel=ev.parallel,
             )
             scope = scope_key(ev.flow, ev.task_id)
             pend = state.pending_then.get(scope)
@@ -2067,8 +2130,10 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 rec.denials += 1
 
         elif isinstance(ev, NodeWaitingEvent):
-            state.lock_wait = None  # it waits for something else now; a wait for a slot is journaled after
-            state.quota_wait = _quota_wait(ev)
+            state.lock_waits.pop(ev.node_id, None)  # it waits for something else now; a wait for a slot is journaled after
+            state.quota_waits.pop(ev.node_id, None)
+            if (quota := _quota_wait(ev)) is not None:
+                state.quota_waits[ev.node_id] = quota
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
                 rec.status = "waiting"
@@ -2081,10 +2146,10 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 rec.duration_ms += ev.duration_ms
 
         elif isinstance(ev, LockWaitingEvent):
-            state.quota_wait = None
-            prev = state.lock_wait
-            same = prev is not None and (prev.kind, prev.lock, prev.node_id) == (ev.kind, ev.lock, ev.node_id)
-            state.lock_wait = LockWait(
+            state.quota_waits.pop(ev.node_id, None)
+            prev = state.lock_waits.pop(ev.node_id, None)
+            same = prev is not None and (prev.kind, prev.lock) == (ev.kind, ev.lock)
+            state.lock_waits[ev.node_id] = LockWait(
                 kind=ev.kind,
                 lock=ev.lock,
                 node_id=ev.node_id,
@@ -2093,13 +2158,12 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             )
 
         elif isinstance(ev, LockAcquiredEvent):
-            state.lock_wait = None
+            state.lock_waits.pop(ev.node_id, None)
 
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
             _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
             unended.discard(node_key(ev.node_id, ev.task_id))
-            if state.quota_wait is not None and state.quota_wait.node_id == ev.node_id:
-                state.quota_wait = None
+            state.quota_waits.pop(ev.node_id, None)
             rec = state.nodes.get(node_key(ev.node_id, ev.task_id))
             if rec is not None:
                 rec.tokens += ev.tokens
@@ -2148,6 +2212,9 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                     source=ev.step_id, goto=ev.target, then=ev.then
                 )
 
+        elif isinstance(ev, ParallelEndedEvent):
+            state.outputs[ev.into] = [m.model_dump() for m in ev.failed]
+
         elif isinstance(ev, LoopEndedEvent):
             state.open_findings_by_node[node_key(ev.node_id, ev.task_id)] = list(ev.open_findings)
             if ev.residual == "note":
@@ -2165,8 +2232,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, RunCompletedEvent):
             finished = True
-            state.lock_wait = None
-            state.quota_wait = None
+            state.lock_waits.clear()
+            state.quota_waits.clear()
             # each `run_completed` carries the run's whole duration, earlier segments included
             state.duration_ms = ev.duration_ms
             state.status = "completed" if ev.ok else "parked" if ev.park is not None else "failed"
@@ -2187,8 +2254,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
 
         elif isinstance(ev, RunClosedEvent):
             finished = True
-            state.lock_wait = None
-            state.quota_wait = None
+            state.lock_waits.clear()
+            state.quota_waits.clear()
             state.status = "closed"
             state.closed_reason = ev.reason
             state.finished_at = ev.ts
@@ -2369,14 +2436,18 @@ def session_costs(events: list[JournalEvent]) -> dict[str, float]:
 def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     """The executions and edges of `events`, as a resume replays them.
 
+    The failed members of a `parallel` step that waits for a quota (`parallel_ended`) run again as
+    their next attempts, and so do all of them when the step's failure ended a wave run.
+
     A wave run that failed and is resumed (`run_started` with `resumed` and `wave_units` after a
     `run_completed` that is not ok) runs the node whose failure ended it again, as its next attempt
     and continuing its session, where a failed run's replay would fail at it once more. The failed
     execution stays ended and is marked `retried`. A journal whose next start of the node carries
     the failed attempt's number continues that execution instead."""
     log = ReplayLog()
-    last_ended: ExecutionRecord | None = None  # the execution that terminated last
-    failing: ExecutionRecord | None = None  # the failed execution that ended the run
+    # the execution that terminated last, or the members a `parallel` step that ended last failed with
+    last_ended: list[ExecutionRecord] = []
+    failing: list[ExecutionRecord] = []  # the failed executions that ended the run
     started: list[ExecutionRecord] = []  # every execution, in start order
     # every `when:` and switch decision, with how many executions had started
     decided: list[tuple[int, WhenEvaluatedEvent | SwitchTakenEvent]] = []
@@ -2402,12 +2473,18 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                 log.parks.append(members)
                 forget_decisions_after(parked[-1])
         elif isinstance(ev, RunCompletedEvent):
-            failing = last_ended if not ev.ok and last_ended is not None and last_ended.terminal == "failed" else None
+            failing = [] if ev.ok else [rec for rec in last_ended if rec.terminal == "failed"]
         elif isinstance(ev, RunStartedEvent):
-            if ev.resumed and ev.wave_units is not None and failing is not None:
-                failing.retried = True
-                forget_decisions_after(failing)
-            failing = None
+            if ev.resumed and ev.wave_units is not None:
+                for rec in failing:
+                    rec.retried = True
+                    forget_decisions_after(rec)
+            failing = []
+        elif isinstance(ev, ParallelEndedEvent):
+            ended_failed = [log.executions[node_key(m.node, ev.task_id)][-1] for m in ev.failed]
+            for rec in ended_failed if ev.outcome == "waits" else []:
+                rec.retried = True
+            last_ended = ended_failed if ev.outcome == "failed" else []
         elif isinstance(ev, NodeStartedEvent):
             key = node_key(ev.node_id, ev.task_id)
             execs = log.executions.setdefault(key, [])
@@ -2468,7 +2545,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
                 rec.terminal = "completed" if isinstance(ev, NodeCompletedEvent) else "failed"
                 rec.outputs = dict(ev.outputs)
                 rec.absent = list(ev.absent or [])
-                last_ended = rec
+                last_ended = [rec]
                 if isinstance(ev, NodeFailedEvent):
                     rec.error = ev.error
                     rec.end_kind = ev.end_kind
@@ -3130,6 +3207,63 @@ def current_record(state: RunState) -> NodeRecord | None:
         if rec.status not in ("completed", "failed"):
             return rec
     return records[-1] if records else None
+
+
+class MemberNow(BaseModel):
+    """What a member of the `parallel` step a run is at does now: it runs, or waits for `waiting`.
+    The runner fields are those of its attempt, None before one started."""
+
+    node_id: str
+    status: Literal["running", "waiting"]
+    waiting: str | None = None
+    account: str | None = None
+    harness: str | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+def members_now(state: RunState) -> list[MemberNow]:
+    """The members of the `parallel` step a run is at that have not ended, in the order they started,
+    then those that wait to start; empty when the run is at no such step."""
+    at = current_record(state)
+    if at is None or at.status in ("completed", "failed"):
+        at = None
+    beside = [
+        rec
+        for key in state.node_order
+        if (rec := state.nodes.get(key)) is not None
+        and at is not None
+        and at.parallel is not None
+        and (rec.flow, rec.task_id, rec.parallel) == (at.flow, at.task_id, at.parallel)
+        and rec.status not in ("completed", "failed")
+    ]
+    waits = {n: w.reason for n, w in state.quota_waits.items()} | {n: w.text for n, w in state.lock_waits.items()}
+    # nodes wait beside each other only as members of one step
+    if not beside and len(waits) < 2:
+        return []
+    members = []
+    for rec in beside:
+        waiting = waits.pop(rec.node_id, None) or (waiting_text(rec) if rec.status == "waiting" else None)
+        members.append(
+            MemberNow(
+                node_id=rec.node_id,
+                status="waiting" if waiting else "running",
+                waiting=waiting,
+                account=rec.account,
+                harness=rec.harness,
+                model=rec.actual_model or rec.model,
+                effort=rec.effort,
+            )
+        )
+    return members + [MemberNow(node_id=n, status="waiting", waiting=text) for n, text in waits.items()]
+
+
+def members_text(members: Sequence[MemberNow]) -> str:
+    """The running members by module, then each waiting one with what it waits for."""
+    running = [m.node_id.rpartition("/")[2] for m in members if m.status == "running"]
+    parts = [f"{', '.join(running)} running"] if running else []
+    parts += [f"{m.node_id.rpartition('/')[2]} {m.waiting}" for m in members if m.status == "waiting"]
+    return " · ".join(parts)
 
 
 def current_node(state: RunState) -> str | None:

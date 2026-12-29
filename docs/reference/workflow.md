@@ -240,6 +240,7 @@ A step either uses a module (`use: <module>`) or is a control step:
 
 - `type: subflow` with `run: <flow>` runs another flow.
 - `type: switch` with `id`, `by`, `cases` and optionally `default` runs the flow matching the value of an enum output ([Switching on an enum output](#switching-on-an-enum-output)).
+- `type: parallel` with `id`, `modules` and `into` runs several read-only agent modules at the same time ([Running modules in parallel](#running-modules-in-parallel)).
 - `type: pool` with `id`, `items` and `run: <flow>` starts a unit run of that flow per unit, at most `concurrency` (default 1) at once ([Pools and waves](#pools-and-waves)).
   An experiment arm's `flow` replaces the flow a pool runs ([policy.md](policy.md#experiments)).
 - `type: file-tasks` with `id`, `from` and `into` creates board tasks from a node's task drafts ([Filing tasks](#filing-tasks)).
@@ -425,6 +426,67 @@ Reading `by` before any node produced it fails the flow.
 The engine journals `switch_taken` (`node_id`, `flow`, `step_id`, `by`, `value`, `target`) before the chosen flow's first node; a resumed run continues in the journaled target flow.
 A `switch` reached again by the next attempt of a [parked step](#parking-on-a-failed-step), or of a node that failed a resumed wave, chooses its flow from the output of that pass.
 `dop plan` lists the switch step and walks each case flow; `dop diagram` draws it as a diamond with edges labelled by the values that lead to each flow.
+
+### Running modules in parallel
+
+A `parallel` step runs several read-only agent modules at the same time and continues with the next step once all of them have ended ([ADR-0013](../adr/0013-parallel-step.md)).
+Each member runs as the node `<flow>/<module>`, with its own route, session and attempts.
+
+```yaml
+flows:
+  build:
+    - use: implement
+    - id: reviews
+      type: parallel
+      modules: [review-opus, review-sonnet, review-neon]
+      into: reviews.failed
+      min: 1
+    - use: review-merge
+```
+
+```mermaid
+flowchart LR
+  implement --> reviews
+  subgraph reviews["reviews (parallel)"]
+    review-opus
+    review-sonnet
+    review-neon
+  end
+  reviews -- "at least min delivered" --> review-merge
+  reviews -. "too few, a quota among the failures: wait, run the failed members again" .-> reviews
+  reviews -. "too few, no quota among the failures" .-> failed["the flow fails"]
+```
+
+Keys of a `parallel` step:
+
+- `id`: the step's name (required).
+- `modules`: the members, each an `agent` module with `access: read-only` (required).
+- `into`: the output the step delivers its failed members as (required).
+- `min`: how many members must deliver (default `1`).
+- `when` and `description`: optional, as on any step; a `when:` that does not hold skips the whole step.
+
+A `parallel` step takes no other key: a member has no edges, and neither has the step.
+
+Every member reads the outputs, and routes on the accounts used before it, as they were when the step started, also when a resume runs it later than its neighbours.
+The outputs of the members are readable by the steps after the step, whichever member ended first.
+An output that a failed member did not deliver is removed, so a value of an earlier round never stands in for it.
+
+`into` holds a list with `{module, node, end_kind, error}` per failed member, and an empty list when none failed.
+A failure stops no other member.
+With fewer than `min` members delivered:
+
+- when no failure is an account limit (`end_kind` `limit`), the flow fails;
+- else the step waits for the first of the limited accounts to reset, and runs every failed member again as its next attempt, continuing its session; beyond `policy.wait_for_reset_up_to_min` the run parks until then.
+  After `policy.limit_retries` resets waited out in one pass, the flow fails.
+
+Set `on_blocked: fail` on the members so that a blocked account fails one member; with the default `wait`, that member waits or parks the run itself, after the others have ended.
+With `min: 0` the step neither fails nor waits, and the steps after it read `into`.
+
+How many members run at once follows from `max_concurrent` of their accounts: a member without a free slot queues ([scheduler.md](scheduler.md#accounts-quotas-and-limits)).
+
+The step journals `parallel_ended` once all members have ended.
+A resumed run never runs a finished member again; it continues an interrupted one in its session.
+`dop plan` lists the step and then each member; `dop diagram` draws it as one box that names the members.
 
 ## Pools and waves
 
@@ -1025,6 +1087,7 @@ modules:
 - every output name is well formed, stays out of the engine's reserved context names, and does not sit inside another declared output ([Reading outputs](#reading-outputs)); a `file-tasks` step's `into` counts as an output;
 - every `file-tasks` step reads, as `from`, a required output that an earlier step's module declares ([Filing tasks](#filing-tasks));
 - every `switch` step names a required enum output in `by` that an earlier step's module declares (with an `enum` in every module that declares it), names only values of that enum in `cases`, covers every enum value through `cases` or `default`, and names only existing flows ([Switching on an enum output](#switching-on-an-enum-output));
+- every member of a `parallel` step is an `agent` module with `access: read-only`, listed once, that declares no output of another member, reads none in its `requires` or prompt, and is no other step of the flow; `min` is at most the number of members, and `into` is no output a module declares ([Running modules in parallel](#running-modules-in-parallel));
 - a wave workflow reads no task outside a pool's flow, nests no pool, has `scheduler.land` and no `scheduler.concurrency`, its pools read no output of a later wave step, and each pool's `items` is `wave.units` or an output an earlier wave step delivers ([Pools and waves](#pools-and-waves));
 - an `on_findings` loop that goes back to an agent module whose prompt does not reference the review's findings output (`{{review.findings}}` or `{{history.review.findings}}`) is an error;
 - every name a `when:` or edge condition reads is a context name (`task`, `unit`, `leaf`, `run`, `runs`, `base`, `lane`, `attempt`, `diff`, `failure`, `history`, `snapshots`, `milestone`, `wave`), a declared output, a pool's `<pool id>.landed` or `<pool id>.not_landed`, or `history.<key>` of one; an unknown name such as a typo is an error naming the flow, step and name.

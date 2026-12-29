@@ -3656,12 +3656,15 @@ def status(
         find_latest_run,
         find_unfinished_runs,
         format_duration,
+        members_now,
+        members_text,
         read_state,
         runner_label,
         scheduler_alive,
         waiting_reason,
         waiting_text,
     )
+    from dopflow.ownership import run_owned
     from dopflow.scheduler import render_status, render_wave, unfinished_runs_table
     from dopflow.status_scroll import ScrollView, read_key
     from dopflow.status_view import (
@@ -3790,9 +3793,14 @@ def status(
             highlight=False,
             soft_wrap=True,
         )
-    if lock_wait := live_lock_wait(runs_dir, journal.run_id, state):
+    members = members_now(state) if run_owned(runs_dir, journal.run_id) else []
+    if members:
+        console.print(
+            f"[cyan]Parallel:[/cyan] {escape(members_text(members))}", highlight=False, soft_wrap=True
+        )
+    elif lock_wait := live_lock_wait(runs_dir, journal.run_id, state):
         console.print(f"[yellow]Waiting:[/yellow] {escape(lock_wait.text)}", highlight=False, soft_wrap=True)
-    if quota_wait := live_quota_wait(runs_dir, journal.run_id, state):
+    elif quota_wait := live_quota_wait(runs_dir, journal.run_id, state):
         text = quota_wait_text(quota_wait, time.time())
         console.print(f"[yellow]Waiting:[/yellow] {escape(text)}", highlight=False, soft_wrap=True)
     if state.error:
@@ -3883,7 +3891,13 @@ def tail(
     started last.
     """
     from dopflow.harnesses import harness_log_decoder
-    from dopflow.journal import EventJournal, current_node, find_run_to_follow, format_event
+    from dopflow.journal import (
+        EventJournal,
+        current_node,
+        find_run_to_follow,
+        format_event,
+        members_now,
+    )
     from dopflow.tail import Quiet, SessionLine, UnitItem, follow_run, follow_wave
     runs_dir = _default_runs_dir(runs_dir)
     if run_id is None:
@@ -3891,8 +3905,9 @@ def tail(
         if chosen is None and open_runs:
             err_console.print(f"{len(open_runs)} open runs; pass a run id: dop tail <run-id>", markup=False)
             for journal, state in open_runs:
+                at = ", ".join(m.node_id for m in members_now(state)) or current_node(state) or "—"
                 err_console.print(
-                    f"  {journal.run_id}  task={state.only_task or '—'}  node={current_node(state) or '—'}",
+                    f"  {journal.run_id}  task={state.only_task or '—'}  node={at}",
                     markup=False,
                     highlight=False,
                 )

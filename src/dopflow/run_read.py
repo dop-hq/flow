@@ -217,7 +217,8 @@ class StepRead(BaseModel):
     `items`, `concurrency`, `land_per`, `split`, `order` and `intake` as the workflow sets them; a
     `file-tasks` step the output it reads (`from_output`), the output it delivers (`into`) and its
     `labels`; a `switch` step the enum output it branches on (`by`), its `cases` mapping values to
-    flows, and its optional `default` flow."""
+    flows, and its optional `default` flow; a `parallel` step the `modules` it runs at the same time,
+    how many of them must deliver (`min`) and the output that lists the failed ones (`into`)."""
 
     step_id: str
     type: str
@@ -241,6 +242,8 @@ class StepRead(BaseModel):
     by: str | None = None
     cases: dict[str, str] = Field(default_factory=dict)
     default: str | None = None
+    modules: list[str] = Field(default_factory=list)
+    min: int | None = None
 
 
 class WorkflowRead(BaseModel):
@@ -356,6 +359,8 @@ def _step(raw: Any, modules: dict[str, ModuleSpec]) -> StepRead | None:
         by=step.by,
         cases=dict(step.cases or {}),
         default=step.default,
+        modules=list(step.modules or []),
+        min=step.min_delivered if step.type == "parallel" else None,
     )
 
 

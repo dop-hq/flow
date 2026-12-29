@@ -144,11 +144,11 @@ One `outputs:` entry written as a mapping: `{name: implement.summary, optional: 
 
 ### StepSpec
 
-One node inside a named flow. A `file-tasks` step creates a board task per task draft of the output `from:` names, through the task provider, and delivers the created task IDs, in draft order, as the output `into:` names; `labels:` are templates rendered and added to every created task.
+One node inside a named flow. A `file-tasks` step creates a board task per task draft of the output `from:` names, through the task provider, and delivers the created task IDs, in draft order, as the output `into:` names; `labels:` are templates rendered and added to every created task. A `parallel` step runs its `modules`, read-only agent modules, at the same time and delivers the members that failed as the output `into:` names (ADR-0013).
 
 - `id` (string | null)
 - `use` (string | null)
-- `type` ('pool' | 'subflow' | 'file-tasks' | 'switch' | null)
+- `type` ('pool' | 'subflow' | 'file-tasks' | 'switch' | 'parallel' | null)
 - `description` (string | null)
 - `from` (string | null)
 - `into` (string | null)
@@ -160,6 +160,8 @@ One node inside a named flow. A `file-tasks` step creates a board task per task 
 - `by` (string | null)
 - `cases` (map[string] | null)
 - `default` (string | null)
+- `modules` (list[string] | null)
+- `min` (integer | null)
 - `land_per` ('unit' | 'task' | null)
 - `split` (string | null)
 - `order` ('critical-path' | 'board' | null)

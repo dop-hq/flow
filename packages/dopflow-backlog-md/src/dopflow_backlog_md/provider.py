@@ -354,7 +354,7 @@ class BacklogMdProvider:
     """`TaskProvider` over a Backlog.md board."""
 
     name = "backlog-md"
-    contract_version = "4.10"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.11"  # dopflow.plugin contract this adapter is built against
     options_model: ClassVar[type[BaseModel]] = BacklogMdOptions
 
     @classmethod

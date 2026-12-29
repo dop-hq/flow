@@ -325,6 +325,7 @@ class AgentMixin(EngineHost):
                     takeover_from=takeover_from,
                     fingerprint=fingerprint,
                     start_state=start.state,
+                    parallel=run.parallel,
                     **self._workspace_state(lane_ws or ws),
                     **_enforcement(mod, sandbox, withheld, lane_ws),
                 )

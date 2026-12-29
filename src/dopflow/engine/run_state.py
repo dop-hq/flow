@@ -179,6 +179,8 @@ class LiveRun:
     """True while the walk is in the `scheduler.land` flow."""
     package: list[Task] = field(default_factory=list)
     """Every task of the pass's package, lead first; empty outside a unit run's pass."""
+    parallel: str | None = None
+    """The id of the `parallel` step this view of the run belongs to (`member_view`)."""
     pool_passes: dict[str, int] = field(default_factory=dict)
     """Per pool step (`<flow>/<step id>`), how many times the walk has run it: the wave journal's
     pass of that number, when it has one, is what a resume continues."""
@@ -263,6 +265,13 @@ class LiveRun:
     def is_wave_run(self) -> bool:
         """Whether this is a wave run, whose `task` stands for the wave and is no board task."""
         return self.wave is not None and self.wave.id == self.journal.run_id
+
+    def member_view(self, step_id: str) -> LiveRun:
+        """The run as a member of the `parallel` step `step_id` sees it: outputs and account history of
+        its own, as they are now; every other field is shared."""
+        return dataclasses.replace(
+            self, parallel=step_id, outputs=dict(self.outputs), route_history=list(self.route_history)
+        )
 
     def with_workspace(self, ws: Workspace) -> LiveRun:
         """The same run in another workspace (a disposable checkout); every other field is shared."""

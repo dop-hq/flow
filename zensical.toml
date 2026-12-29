@@ -51,6 +51,7 @@ nav = [
     "adr/0010-switch-step.md",
     "adr/0011-external-runtime-state.md",
     "adr/0012-session-commands.md",
+    "adr/0013-parallel-step.md",
   ] },
   { "Contributing" = [
     "contributing/index.md",

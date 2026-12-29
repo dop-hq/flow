@@ -35,6 +35,7 @@ from dopflow.engine.file_tasks import FileTasksMixin
 from dopflow.engine.landing import LandingMixin
 from dopflow.engine.locks import TrackedLock
 from dopflow.engine.nodes import ExecRunner, NodeMixin, default_exec_runner
+from dopflow.engine.parallel import ParallelMixin
 from dopflow.engine.plan import ResumePlanItem, _describe_resume_plan
 from dopflow.engine.reconcile import BoardWritesMixin
 from dopflow.engine.resume_config import diff_run_config, module_fingerprint, unaccepted_changes
@@ -144,6 +145,7 @@ class RunOutcome(BaseModel):
 
 class StepEngine(
     ContextMixin, NodeMixin, AgentMixin, RoutingMixin, EdgeMixin, LandingMixin, BoardWritesMixin, FileTasksMixin,
+    ParallelMixin,
     WaveMixin,
 ):
     """Executes a `WorkflowSpec` for one task, or as a wave run (`run_wave`), with journaled
@@ -1256,9 +1258,11 @@ class StepEngine(
         nid = f"{flow_name}/{step.step_id}"
         nkey = node_key(nid, run.task.id)
         ran = nkey in run.unpassed
-        rec = run.pending_execution(nkey)
-        if rec is not None:
-            mod = self.workflow.modules.get(step.use or "")
+        for node, module in step.step_nodes().items():
+            rec = run.pending_execution(node_key(f"{flow_name}/{node}", run.task.id))
+            if rec is None:
+                continue
+            mod = self.workflow.modules.get(module)
             ran = ran or rec.terminal != "completed" or bool(rec.outputs.get(_findings_key(mod)))
         ran = ran or (step.type == "switch" and run.holds_switch(nkey))
         ctx = self._context(run.task, fresh=run.fresh, outputs=run.outputs, journal=run.journal, ws=run.ws)
@@ -1356,6 +1360,11 @@ class StepEngine(
 
             if step.type == "switch":
                 await self._run_switch(run, flow_name=flow_name, step=step)
+                idx += 1
+                continue
+
+            if step.type == "parallel":
+                await self._run_parallel(run, flow_name=flow_name, step=step)
                 idx += 1
                 continue
 

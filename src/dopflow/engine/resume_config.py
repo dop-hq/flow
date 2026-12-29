@@ -101,9 +101,10 @@ def workflow_nodes(workflow: WorkflowSpec, *, split: str | None = None) -> dict[
         step_ids = {s.step_id for s in steps}
         for step in steps:
             nid = f"{flow_name}/{step.step_id}"
-            if step.use and step.use in workflow.modules:
-                nodes[nid] = workflow.modules[step.use]
-            elif step.type in {"file-tasks", "pool"}:
+            for node, name in step.step_nodes().items():
+                if name in workflow.modules:
+                    nodes[f"{flow_name}/{node}"] = workflow.modules[name]
+            if step.type in {"file-tasks", "pool"}:
                 nodes[nid] = None
             for edge in (step.on_fail, step.on_findings):
                 if edge is None:

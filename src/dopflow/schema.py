@@ -535,7 +535,7 @@ def reads_output(names: set[str], key: str) -> bool:
 
 
 class ReadIssue(NamedTuple):
-    """A read a wave workflow cannot satisfy: its message, and the flow with the step or module that reads."""
+    """A read a wave or a parallel step cannot satisfy: its message, and the flow with the step or module that reads."""
 
     message: str
     flow: str
@@ -543,7 +543,7 @@ class ReadIssue(NamedTuple):
     module: str | None = None
 
 
-StepType = Literal["pool", "subflow", "file-tasks", "switch"]
+StepType = Literal["pool", "subflow", "file-tasks", "switch", "parallel"]
 LandPer = Literal["unit", "task"]
 
 
@@ -557,7 +557,10 @@ class StepSpec(BaseModel):
 
     A `file-tasks` step creates a board task per task draft of the output `from:` names, through the
     task provider, and delivers the created task IDs, in draft order, as the output `into:` names;
-    `labels:` are templates rendered and added to every created task."""
+    `labels:` are templates rendered and added to every created task.
+
+    A `parallel` step runs its `modules`, read-only agent modules, at the same time and delivers the
+    members that failed as the output `into:` names (ADR-0013)."""
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -579,6 +582,10 @@ class StepSpec(BaseModel):
     """A `switch` step's mapping of enum output values to flow names."""
     default: str | None = None
     """A `switch` step's fallback flow for any enum value not named in `cases`."""
+    modules: list[str] | None = None
+    """A `parallel` step's members: the read-only agent modules it runs at the same time."""
+    min: int | None = Field(default=None, ge=0)
+    """How many members of a `parallel` step must deliver for the step to pass (default 1)."""
     land_per: LandPer | None = None
     """A pool's landing of a unit of several tasks: `unit` (the default) lands the unit once after
     its last task, `task` lands after each task's pass."""
@@ -600,6 +607,18 @@ class StepSpec(BaseModel):
     def step_id(self) -> str:
         return self.id or self.use or self.run or "step"
 
+    @property
+    def min_delivered(self) -> int:
+        """How many members of a `parallel` step must deliver: its `min`, else 1."""
+        return 1 if self.min is None else self.min
+
+    def step_nodes(self) -> dict[str, str]:
+        """The modules the step runs as nodes, by the step part of their node id: the members of a
+        `parallel` step under their module name, else its `use` under the step id."""
+        if self.type == "parallel":
+            return {name: name for name in self.modules or []}
+        return {self.step_id: self.use} if self.use else {}
+
     def switch_flows(self) -> list[str]:
         """The flows a `switch` step can run, in case order then `default`, each once."""
         if self.type != "switch":
@@ -619,6 +638,25 @@ class StepSpec(BaseModel):
     @model_validator(mode="after")
     def _check_shape(self) -> StepSpec:
         given = {name for name in type(self).model_fields if getattr(self, name) is not None}
+        if self.type == "parallel":
+            if not self.id or not self.modules or not self.into:
+                raise ValueError("parallel step requires 'id', 'modules', and 'into'")
+            other = sorted(given - {"id", "type", "modules", "into", "min", "when", "description"})
+            if other:
+                raise ValueError(
+                    f"parallel step '{self.id}' takes no {', '.join(k.rstrip('_') for k in other)}"
+                )
+            twice = next((name for name in self.modules if self.modules.count(name) > 1), None)
+            if twice is not None:
+                raise ValueError(f"parallel step '{self.id}' lists module '{twice}' twice")
+            if self.min_delivered > len(self.modules):
+                raise ValueError(
+                    f"parallel step '{self.id}': min {self.min_delivered} is more than its "
+                    f"{len(self.modules)} modules"
+                )
+            return self
+        if parallel_keys := {"modules", "min"} & given:
+            raise ValueError(f"{', '.join(sorted(parallel_keys))}: only a parallel step takes these")
         file_tasks_keys = {"from_", "into", "labels"} & given
         switch_keys = {"by", "cases", "default"} & given
         if self.type == "file-tasks":
@@ -665,7 +703,7 @@ class StepSpec(BaseModel):
             if not self.run:
                 raise ValueError("subflow step requires 'run'")
         elif not self.use:
-            raise ValueError("step must specify 'use' (a module name) or type 'pool'/'subflow'/'file-tasks'/'switch'")
+            raise ValueError("step must specify 'use' (a module name) or type 'pool'/'subflow'/'file-tasks'/'switch'/'parallel'")
         return self
 
 
@@ -697,8 +735,7 @@ class StepOrder:
 
     def step_modules(self, step: StepSpec, *, edges: bool = True) -> set[str]:
         mods: set[str] = set()
-        if step.use:
-            mods.add(step.use)
+        mods.update(step.step_nodes().values())
         if step.run:
             mods |= self.flow_modules(step.run)
         for target in step.switch_flows():
@@ -1051,12 +1088,13 @@ class WorkflowSpec(BaseModel):
         return self._flows_from(pool.run, into_pools=True)
 
     def step_outputs(self) -> dict[str, str]:
-        """The outputs control steps deliver, `{key: step id}`: the `into:` of every `file-tasks` step."""
+        """The outputs control steps deliver, `{key: step id}`: the `into:` of every `file-tasks` and
+        `parallel` step."""
         return {
             step.into: step.step_id
             for steps in self.flows.values()
             for step in steps
-            if step.type == "file-tasks" and step.into
+            if step.into
         }
 
     def rules(self) -> BuiltinRules:
@@ -1098,6 +1136,14 @@ class WorkflowSpec(BaseModel):
                     raise ValueError(
                         f"flow '{flow_name}' step '{sid}' references unknown subflow '{step.run}'"
                     )
+                if step.type == "parallel":
+                    for name in step.modules or []:
+                        if name in seen_ids:
+                            raise ValueError(
+                                f"flow '{flow_name}' step '{sid}' runs module '{name}' as node "
+                                f"'{flow_name}/{name}', which another step of the flow is"
+                            )
+                        seen_ids.add(name)
                 if step.type == "switch":
                     for case_val, target in (step.cases or {}).items():
                         if target not in self.flows:
@@ -1142,6 +1188,7 @@ class WorkflowSpec(BaseModel):
         self._check_file_tasks()
         self._check_optional_outputs_never_steer()
         self._check_switches()
+        self._check_parallels()
         self._check_enum_comparisons()
         return self
 
@@ -1151,7 +1198,7 @@ class WorkflowSpec(BaseModel):
         used: dict[str, str] = {}
         for flow in flows:
             for step in self.flows[flow]:
-                names = [step.use] + [
+                names = [*step.step_nodes().values()] + [
                     target
                     for edge in (step.on_fail, step.on_findings)
                     if edge is not None
@@ -1319,13 +1366,13 @@ class WorkflowSpec(BaseModel):
             before = self._flow_modules_of([s for _, s in order[:index]])
             after = self._flow_modules_of([s for _, s in order[index + 1 :]])
             unit_side = set(self._flow_modules([*self.unit_flows(pool), *land]))
-            before_into = {s.into for _, s in order[:index] if s.type == "file-tasks"}
+            before_into = {s.into for _, s in order[:index] if s.into}
             # an output the unit run delivers itself is read from there, whoever else delivers it
             own = {key for name in unit_side for key in self.modules[name].outputs}
             after_into = {
                 s.into: s.step_id
                 for _, s in order[index + 1 :]
-                if s.type == "file-tasks" and s.into and s.into not in before_into
+                if s.into and s.into not in before_into
             }
             for read_flow, what, names, read_step, read_module in self._flow_reads(self.unit_flows(pool), prompts):
                 for key, step_id in after_into.items():
@@ -1406,7 +1453,7 @@ class WorkflowSpec(BaseModel):
         """The modules `steps` run, as nodes or `call` and `then` targets, each with its step id."""
         used: dict[str, str] = {}
         for step in steps:
-            for name in [step.use] + [
+            for name in [*step.step_nodes().values()] + [
                 target
                 for edge in (step.on_fail, step.on_findings)
                 if edge is not None
@@ -1458,6 +1505,82 @@ class WorkflowSpec(BaseModel):
                         f"{where}: switch on '{step.by}' leaves value(s) {', '.join(missing)} without a "
                         "case and has no default"
                     )
+
+    def _check_parallels(self) -> None:
+        """ADR-0013: every member of a `parallel` step is an agent module with `access: read-only`,
+        no two members declare the same output, no member reads an output of another, and `into:`
+        names no module output."""
+        declared = {key for mod in self.modules.values() for key in mod.outputs}
+        for flow_name, steps in self.flows.items():
+            for step in steps:
+                if step.type != "parallel":
+                    continue
+                where = f"flow '{flow_name}' step '{step.step_id}'"
+                owner: dict[str, str] = {}
+                for name in step.modules or []:
+                    mod = self.modules.get(name)
+                    if mod is None:
+                        raise ValueError(f"{where}: '{name}' is not a module")
+                    if mod.type != "agent" or mod.access != "read-only":
+                        raise ValueError(
+                            f"{where}: module '{name}' is no agent module with access: read-only, and a "
+                            "parallel step runs no other"
+                        )
+                    for key in mod.outputs:
+                        if key in owner:
+                            raise ValueError(
+                                f"{where}: modules '{owner[key]}' and '{name}' both declare output '{key}', "
+                                "which only one member can deliver"
+                            )
+                        owner[key] = name
+                if step.into in declared:
+                    raise ValueError(
+                        f"{where}: into: '{step.into}' is an output a module declares; "
+                        f"name an output only this step delivers"
+                    )
+        problems = self.parallel_read_issues()
+        if problems:
+            raise ValueError(problems[0].message)
+
+    def parallel_read_issues(self, prompts: Mapping[str, str | None] | None = None) -> list[ReadIssue]:
+        """Each read by a member of a `parallel` step of an output that another member delivers, from
+        the latest values or the history: the members run at the same time, so none may depend on
+        another. `prompts` (module name to prompt text) adds each member's prompt text to its
+        `requires` and prompt path."""
+        issues: list[ReadIssue] = []
+        for flow_name, steps in self.flows.items():
+            for step in steps:
+                if step.type != "parallel":
+                    continue
+                members = step.modules or []
+                for name in members:
+                    mod = self.modules[name]
+                    texts = [("requires", mod.requires), ("prompt", mod.prompt), ("resume_prompt", mod.resume_prompt)]
+                    texts += [("prompt file", (prompts or {}).get(name))]
+                    texts += [("resume_prompt file", (prompts or {}).get(f"{name}:resume"))]
+                    for what, text in texts:
+                        names = set(_TEMPLATE_NAME.findall(text or ""))
+                        read = next(
+                            (
+                                (other, key)
+                                for other in members
+                                if other != name
+                                for key in self.modules[other].outputs
+                                if any(reads_output(names, alias) for alias in output_aliases(key))
+                            ),
+                            None,
+                        )
+                        if read is not None:
+                            issues.append(
+                                ReadIssue(
+                                    f"flow '{flow_name}' step '{step.step_id}': module '{name}' {what} reads output "
+                                    f"'{read[1]}' of module '{read[0]}', which runs at the same time",
+                                    flow_name,
+                                    step.step_id,
+                                    name,
+                                )
+                            )
+        return issues
 
     def _check_enum_comparisons(self) -> None:
         """A `when:` or edge condition that compares an enum output (`==`, `!=`) to a string literal
@@ -1533,7 +1656,7 @@ class WorkflowSpec(BaseModel):
         for key, sid in self.step_outputs().items():
             if not _OUTPUT_NAME.fullmatch(key) or key.split(".", 1)[0] in RESERVED_PREFIXES:
                 raise ValueError(
-                    f"file-tasks step '{sid}' delivers into: '{key}': an output name is dot-separated "
+                    f"step '{sid}' delivers into: '{key}': an output name is dot-separated "
                     f"identifiers outside the engine's reserved names ({', '.join(sorted(RESERVED_PREFIXES))})"
                 )
             declared.setdefault(key, f"step '{sid}'")

@@ -8,6 +8,11 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- A step `type: parallel` runs several read-only agent modules at the same time and goes on once all have ended ([ADR-0013](docs/adr/0013-parallel-step.md)).
+  `min` says how many must deliver, `into` lists the failed ones, and too few because of a quota wait for the reset and run the failed ones again.
+  The journal gains `parallel_ended` and the optional `parallel` of `node_started`; a unit of `dop status --json` gains the optional `members`.
+  `StepRead` gains `modules` and `min`, and `CONTRACT_VERSION` is `4.11` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.10` keep loading.
+  Migration: none; a workflow without the step runs as before. A run that journaled the step cannot be read by an older dopflow.
 - An `agent` module takes `on_blocked: fail`: when a quota blocks every account of its route, or its session ends on the account limit, the node fails at once and the step's `on_fail` edge decides, instead of the wait that may park the run.
   Migration: none; the default `wait` is what every module does today.
 - `dop board search <words>` and `dop board show <id>` let a running node, read-only ones included, read the board through the task provider.

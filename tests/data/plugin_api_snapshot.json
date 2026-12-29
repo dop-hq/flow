@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.10",
+  "contract_version": "4.11",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -1096,6 +1096,11 @@
           "required": true,
           "type": "str"
         },
+        "parallel": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
         "prefer": {
           "default": "None",
           "required": false,
@@ -2140,10 +2145,20 @@
           "required": false,
           "type": "str | None"
         },
+        "min": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
         "module": {
           "default": "None",
           "required": false,
           "type": "str | None"
+        },
+        "modules": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[str]"
         },
         "on_fail": {
           "default": "None",

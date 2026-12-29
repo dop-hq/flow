@@ -43,6 +43,8 @@ from dopflow.journal import (
     find_unfinished_runs,
     format_duration,
     holders_text,
+    members_now,
+    members_text,
     runner_label,
     scheduler_alive,
     waiting_reason,
@@ -442,7 +444,9 @@ def _append_wave_row(
     block.append("  ")
     block.append(current.step_id, style="bold")
     block.append(f"  {current.module or current.node_type}")
-    if current.status == "waiting" and current.waiting_reason:
+    if members := members_now(wave_state):
+        block.append(f"  {members_text(members)}")
+    elif current.status == "waiting" and current.waiting_reason:
         block.append(f"  waiting: {waiting_text(current)}", style="yellow")
     if runner := _runner_text(current):
         block.append(f"  {runner}")
@@ -613,7 +617,7 @@ def unfinished_runs_table(unfinished: list[tuple[EventJournal, RunState]]) -> An
             escape(journal.run_id),
             escape(run_state.workflow or "—"),
             escape(run_state.only_task or "—"),
-            escape(current_node(run_state) or "—"),
+            escape(", ".join(m.node_id for m in members_now(run_state)) or current_node(run_state) or "—"),
             status_cell,
         )
     return table
@@ -851,6 +855,10 @@ def render_status(
                 if run_state is not None and isinstance(run_id, str)
                 else None
             )
+            # several members of a parallel step: each is named with what it waits for
+            members = members_now(run_state) if run_state is not None else []
+            if any(m.status == "running" for m in members):
+                wait = quota = None
             # while the run waits, no step is running: the wait has its own time
             waits_since = (
                 _age_seconds(wait.since, now) if wait is not None
@@ -868,14 +876,17 @@ def render_status(
                 lanes_text_block.append_text(_flow_breadcrumb(run_state))
             else:
                 lanes_text_block.append("starting…", style="dim")
-            if wait is not None:
+            if members:
+                style = "yellow" if any(m.status == "waiting" for m in members) else ""
+                lanes_text_block.append(f"  {members_text(members)}", style=style)
+            elif wait is not None:
                 lanes_text_block.append(f"  {wait.text}", style="yellow")
             elif quota is not None:
                 lanes_text_block.append(f"  {quota_wait_text(quota, now)}", style="yellow")
             elif current is not None and current.status == "waiting" and current.waiting_reason:
                 lanes_text_block.append(f"  waiting: {waiting_text(current)}", style="yellow")
 
-            if current is not None and (runner := _runner_text(current)):
+            if not members and current is not None and (runner := _runner_text(current)):
                 lanes_text_block.append(f"  {runner}")
 
             run_elapsed = _since(
