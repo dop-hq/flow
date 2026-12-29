@@ -17,7 +17,7 @@ from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.host import EngineHost
 from dopflow.engine.node_outputs import _absent, _session_outputs
 from dopflow.engine.nodes import MovedHeads, _deprecated_env, _enforcement
-from dopflow.engine.routing import NodeStart
+from dopflow.engine.routing import NodeStart, _AccountBlocked
 from dopflow.engine.run_files import _node_tmp_dir, _output_dir, _safe_filename, _write_prompt
 from dopflow.engine.run_state import LiveRun
 from dopflow.findings import settle_or_error
@@ -188,64 +188,89 @@ class AgentMixin(EngineHost):
         resume_session_id: str | None = None
         route: StickyRoute
 
-        if prev_route is not None and self.harness_override and self.harness_override != prev_route.harness:
-            # explicit --harness switch on a resumed node
-            mode: HarnessSwitchMode = self.on_harness_switch or "takeover"
-            if mode == "park":
-                switch_mode = "park"
+        fail_when_blocked = mod.on_blocked == "fail"
+        blocked: str | None = None
+        try:
+            if prev_route is not None and self.harness_override and self.harness_override != prev_route.harness:
+                # explicit --harness switch on a resumed node
+                mode: HarnessSwitchMode = self.on_harness_switch or "takeover"
+                if mode == "park":
+                    switch_mode = "park"
+                    route = prev_route
+                    resume_session_id = prev_session
+                    if self.router is not None and route.account:
+                        await self._wait_for_sticky_account(
+                            route.account,
+                            nid=nid,
+                            task_id=task.id,
+                            journal=journal,
+                            blocked_route=route if fail_when_blocked else None,
+                        )
+                elif mode == "restart":
+                    switch_mode = "restart"
+                    takeover_from = prev_route.harness
+                    route = await self._pick_route(
+                        route_req, nid=nid, task_id=task.id, journal=journal, fail_when_blocked=fail_when_blocked
+                    )
+                    restart(route)
+                    resume_session_id = None
+                else:
+                    switch_mode = "takeover"
+                    takeover_from = prev_route.harness
+                    route = await self._pick_route(
+                        route_req, nid=nid, task_id=task.id, journal=journal, fail_when_blocked=fail_when_blocked
+                    )
+                    resume_session_id = None
+                    prompt = _handover_prompt(
+                        prompt,
+                        old_harness=prev_route.harness,
+                        new_harness=route.harness,
+                        old_log_path=prev_log,
+                        reason="explicit --harness takeover",
+                    )
+            elif prev_route is not None:
+                # Sticky harness rule (ADR-0001): never switch mid-session
+                switch_mode = "continue"
                 route = prev_route
                 resume_session_id = prev_session
                 if self.router is not None and route.account:
-                    await self._wait_for_sticky_account(route.account, nid=nid, task_id=task.id, journal=journal)
-            elif mode == "restart":
-                switch_mode = "restart"
-                takeover_from = prev_route.harness
-                route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
-                restart(route)
-                resume_session_id = None
-            else:
-                switch_mode = "takeover"
-                takeover_from = prev_route.harness
-                route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
-                resume_session_id = None
-                prompt = _handover_prompt(
-                    prompt,
-                    old_harness=prev_route.harness,
-                    new_harness=route.harness,
-                    old_log_path=prev_log,
-                    reason="explicit --harness takeover",
-                )
-        elif prev_route is not None:
-            # Sticky harness rule (ADR-0001): never switch mid-session
-            switch_mode = "continue"
-            route = prev_route
-            resume_session_id = prev_session
-            if self.router is not None and route.account:
-                switched = await self._switch_blocked_sticky(
-                    route, route_req, nid=nid, task=task, restart=restart, journal=journal
-                )
-                if switched is None:
-                    await self._wait_for_sticky_account(route.account, nid=nid, task_id=task.id, journal=journal)
-                else:
-                    switch_mode, new_route = switched
-                    takeover_from = prev_route.harness
-                    resume_session_id = None
-                    if switch_mode == "takeover":
-                        prompt = _handover_prompt(
-                            prompt,
-                            old_harness=prev_route.harness,
-                            new_harness=new_route.harness,
-                            old_log_path=prev_log,
-                            reason=f"account limit on {route.account}",
+                    switched = None
+                    if not fail_when_blocked:
+                        switched = await self._switch_blocked_sticky(
+                            route, route_req, nid=nid, task=task, restart=restart, journal=journal
                         )
-                    route = new_route
-        else:
-            if self.router is not None and impl_model and all(prev == kind for prev, _ in run.route_history):
-                problem = self.router.impl_model_problem(route_req)
-                if problem:
-                    log.warning("task %s, node %s: label 'impl-model:%s' %s", task.id, nid, impl_model, problem)
-            route = await self._pick_route(route_req, nid=nid, task_id=task.id, journal=journal)
-            resume_session_id = prev_session if want_resume_session else None
+                    if switched is None:
+                        await self._wait_for_sticky_account(
+                            route.account,
+                            nid=nid,
+                            task_id=task.id,
+                            journal=journal,
+                            blocked_route=route if fail_when_blocked else None,
+                        )
+                    else:
+                        switch_mode, new_route = switched
+                        takeover_from = prev_route.harness
+                        resume_session_id = None
+                        if switch_mode == "takeover":
+                            prompt = _handover_prompt(
+                                prompt,
+                                old_harness=prev_route.harness,
+                                new_harness=new_route.harness,
+                                old_log_path=prev_log,
+                                reason=f"account limit on {route.account}",
+                            )
+                        route = new_route
+            else:
+                if self.router is not None and impl_model and all(prev == kind for prev, _ in run.route_history):
+                    problem = self.router.impl_model_problem(route_req)
+                    if problem:
+                        log.warning("task %s, node %s: label 'impl-model:%s' %s", task.id, nid, impl_model, problem)
+                route = await self._pick_route(
+                    route_req, nid=nid, task_id=task.id, journal=journal, fail_when_blocked=fail_when_blocked
+                )
+                resume_session_id = prev_session if want_resume_session else None
+        except _AccountBlocked as exc:
+            route, blocked = exc.route, str(exc)
 
         # The follow-up goes only to a session that really continues on its own account: the node runs
         # again with `session: resume`, or `dop resume` continues an attempt that sent it.
@@ -306,6 +331,9 @@ class AgentMixin(EngineHost):
             )
 
         journal_started()
+        if blocked is not None:
+            journal.append(NodeFailedEvent(node_id=nid, task_id=task.id, end_kind="limit", error=blocked))
+            return False, {}, blocked
         session_env = {
             **ws.env,
             "DOP_TASK_ID": task.id,
@@ -523,7 +551,7 @@ class AgentMixin(EngineHost):
                     break
                 resets_at = self.router.limit_reset(route.account, res.rate)
                 self.router.report_limit(route.account, resets_at=resets_at)
-                if limit_waits >= limit_retries:
+                if fail_when_blocked or limit_waits >= limit_retries:
                     break
                 limit_waits += 1
                 prev_log = str(log_path)

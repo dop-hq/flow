@@ -205,6 +205,11 @@ Module keys:
   An attempt that starts a new session ends the use of the earlier one, also when it fails before the runner names its session: a later attempt continues only a session named since then, and else starts a new one with the full `prompt`.
   An attempt that fails before any session starts, such as when its disposable checkout cannot be made, keeps the earlier one.
   A session belongs to its harness and account, so a node that moves to another one (`--harness`, a takeover or restart after an account limit) starts a new session.
+- `on_blocked` (`agent` only): what the node does when no account of its route is free of a quota block, one of `wait` (default) and `fail`.
+  `wait` waits for the reset, and parks the run when it lies beyond `policy.wait_for_reset_up_to_min` ([scheduler.md](scheduler.md)).
+  `fail` fails the node at once, naming the account and the reason, so that the step's `on_fail` edge decides, such as `on_fail: { call: note-missing, then: next, max: 1 }` for a step the flow can go on without.
+  It also fails a node whose session ends on the account limit, instead of continuing it after the reset or on another account.
+  An account at `max_concurrent` is waited for either way.
 - `residual_findings`: what happens to the findings an `on_findings` loop of this review leaves open (below `min_severity`, with `actionable: false`, or still open when it ends with `exhausted: pass`).
   `note` (default) posts them as one board note at the end of the run; `ignore` leaves them in the journal only.
 

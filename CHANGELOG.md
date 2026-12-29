@@ -8,6 +8,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- An `agent` module takes `on_blocked: fail`: when a quota blocks every account of its route, or its session ends on the account limit, the node fails at once and the step's `on_fail` edge decides, instead of the wait that may park the run.
+  Migration: none; the default `wait` is what every module does today.
 - `dop board search <words>` and `dop board show <id>` let a running node, read-only ones included, read the board through the task provider.
   `TaskProvider` gains the optional `list_done_tasks()`, which returns the new `DoneTasks` and which `backlog-md` and `yaml` implement, and `CONTRACT_VERSION` is `4.9` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.8` keep loading.
   Migration: none.

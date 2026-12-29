@@ -329,6 +329,11 @@ class ModuleSpec(BaseModel):
     `wait_seconds`, in the same attempt, at most `max` times. Past that the node parks the run like
     `park_on_exit`, so a code that says the machine and not the work was at fault never reaches an
     `on_fail` edge. A code listed here is not also a `park_on_exit` code."""
+    on_blocked: Literal["wait", "fail"] = "wait"
+    """An agent module only: what happens when no account of its route is free of a quota block, or
+    its session ends on the account limit. `wait` (default) waits for the reset and parks the run
+    beyond `policy.wait_for_reset_up_to_min`; `fail` fails the node at once, so that the step's
+    `on_fail` edge decides. An account at `max_concurrent` is waited for either way."""
     _output_shapes: dict[str, str] = PrivateAttr(default_factory=dict)
     residual_findings: Literal["note", "ignore"] = "note"
     """What happens to the findings an `on_findings` loop of this review leaves open (below
@@ -427,6 +432,8 @@ class ModuleSpec(BaseModel):
             raise ValueError("on_detached requires interactive: true")
         if self.park_on_exit is not None and self.type != "exec":
             raise ValueError("only an exec module may set park_on_exit")
+        if self.on_blocked != "wait" and self.type != "agent":
+            raise ValueError("only an agent module may set on_blocked")
         if self.retry_on_exit is not None and self.type != "exec":
             raise ValueError("only an exec module may set retry_on_exit")
         if self.retry_on_exit is not None and self.park_on_exit in self.retry_on_exit.codes:

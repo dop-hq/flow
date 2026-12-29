@@ -432,6 +432,15 @@
           ],
           "default": null
         },
+        "on_blocked": {
+          "default": "wait",
+          "enum": [
+            "wait",
+            "fail"
+          ],
+          "title": "On Blocked",
+          "type": "string"
+        },
         "residual_findings": {
           "default": "note",
           "enum": [

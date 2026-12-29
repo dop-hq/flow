@@ -101,6 +101,7 @@ Reusable node definition referenced by flow steps. `outputs` lists the declared 
 - `on_detached` ('run' | 'skip' | 'fail')
 - `park_on_exit` (integer | null)
 - `retry_on_exit` (RetryOnExit | null)
+- `on_blocked` ('wait' | 'fail')
 - `residual_findings` ('note' | 'ignore')
 
 ### OutputDecl

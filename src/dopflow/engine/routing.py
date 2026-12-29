@@ -26,7 +26,6 @@ from dopflow.routing import RESET_MARGIN_SECONDS, UNKNOWN_HARNESS_MODEL, BusyDec
 log = logging.getLogger(__name__)
 
 
-
 SleepFn = Callable[[float], Awaitable[None]]
 
 
@@ -37,6 +36,15 @@ class NodeStart(NamedTuple):
     head: str | None = None
     dirty: bool | None = None
     state: str | None = None
+
+
+class _AccountBlocked(Exception):
+    """No account of a node with `on_blocked: fail` is free of a quota block. `route` is the one the
+    node would have run on, on the account that frees up first; no slot of it is held."""
+
+    def __init__(self, route: StickyRoute, reason: str) -> None:
+        super().__init__(reason)
+        self.route = route
 
 
 def _slot_holder(journal: EventJournal, task_id: str, nid: str) -> LockHolder:
@@ -267,12 +275,14 @@ class RoutingMixin(EngineHost):
         task_id: str,
         journal: EventJournal,
         announced: bool = False,
+        blocked_route: StickyRoute | None = None,
     ) -> None:
         """Wait until the sticky account is neither quota-blocked nor full, then hold one of its slots.
 
         An account absent from the policy stops the run at once. A quota block beyond
         `policy.wait_for_reset_up_to_min` parks the run (it ends interrupted).
-        `announced`: the caller has already journaled the first quota wait."""
+        `announced`: the caller has already journaled the first quota wait. With `blocked_route` a
+        quota block raises `_AccountBlocked` with it instead of waiting."""
         assert self.router is not None
         if not self.router.has_account(account_name):
             raise _FlowFailure(
@@ -303,6 +313,8 @@ class RoutingMixin(EngineHost):
                 probe = await self.router.wait_for_release()
                 continue
             slot_wait.drop()
+            if blocked_route is not None:
+                raise _AccountBlocked(blocked_route, f"account {account_name} blocked: {reason or 'quota'}")
             announced_busy = False  # a slot wait after this quota wait is journaled anew
             w = wait_s or 0
             if not announced:
@@ -337,7 +349,10 @@ class RoutingMixin(EngineHost):
         nid: str,
         task_id: str,
         journal: EventJournal,
+        fail_when_blocked: bool = False,
     ) -> StickyRoute:
+        """Pick and reserve an account for the node, waiting for a slot or a quota reset. With
+        `fail_when_blocked` a quota block raises `_AccountBlocked` instead of waiting."""
         if self.router is None:
             harness = self.default_harness()
             model = getattr(self._get_harness(harness), "default_model", None) or UNKNOWN_HARNESS_MODEL
@@ -398,6 +413,16 @@ class RoutingMixin(EngineHost):
                 continue
             announced_busy = False
             slot_wait.drop()
+            if fail_when_blocked and dec.wait_account is not None:
+                account = dec.wait_account
+                harness = self.router.spec.accounts[account].harness
+                model, effort = self.router.session_model(
+                    harness, self.router.model_for(account, req), req, self.router.effort_for(account, req)
+                )
+                raise _AccountBlocked(
+                    StickyRoute(account=account, harness=harness, model=model, effort=effort),
+                    f"no account available: {dec.reason or 'quota'}",
+                )
             wait_s = dec.wait_seconds if dec.wait_seconds is not None else 5
             too_long = wait_s > max_wait_s
             # a wait for an account's reset parks the run beyond the limit: a quota wait is no node

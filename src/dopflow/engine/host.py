@@ -192,6 +192,7 @@ class EngineHost:
             task_id: str,
             journal: EventJournal,
             announced: bool = False,
+            blocked_route: StickyRoute | None = None,
         ) -> None: ...
 
         async def _pick_route(
@@ -201,6 +202,7 @@ class EngineHost:
             nid: str,
             task_id: str,
             journal: EventJournal,
+            fail_when_blocked: bool = False,
         ) -> StickyRoute: ...
 
         async def _execute_module(
