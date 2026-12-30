@@ -143,7 +143,7 @@ A wave workflow takes no `scheduler.concurrency`, which fails validation: each p
 The combined `max_concurrent` of the accounts an automatic route may take caps that number: every account but an `opt_in` one whose harness the run does not allow with `--allow-harness` ([policy.md](policy.md#opt-in-accounts)).
 With `--harness <name>`, only the accounts whose harness is `<name>` form that cap, and a `--harness` that no account of the policy runs on stays uncapped.
 With `dop run --route '*=<accounts>'`, only the accounts the `*` route names, those of the named routes and those of enabled experiment arms form that cap ([policy.md](policy.md#overriding-routes-for-one-run)); `--route` for a named key alone leaves the cap as it is.
-Every lane's unit run, and a wave run's unit runs, apply the same `--prefer`, `--route` and `--allow-harness`.
+Every lane's unit run, and a wave run's unit runs, apply the same `--prefer`, `--route`, `--allow-harness` and `--stop-at`.
 
 All lanes share one router, so a node whose accounts are all at `max_concurrent` waits until a slot is released.
 The count covers every `dop` process on the machine, so the slot can be held by another run ([policy.md](policy.md#limits-across-runs)).

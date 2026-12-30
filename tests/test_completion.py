@@ -364,6 +364,19 @@ def test_routes(project: Path, typed: str, expected: list[str]) -> None:
     assert list(_complete(f"dop run --policy policy.yaml --route {typed}")) == expected
 
 
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("", ["*=", "main=", "spare="]),
+        ("ma", ["main="]),
+        ("main=", ["main=5h:", "main=7d:"]),
+        ("main=5h:100,", ["main=5h:100,7d:"]),
+    ],
+)
+def test_stop_at(project: Path, typed: str, expected: list[str]) -> None:
+    assert list(_complete(f"dop resume --policy policy.yaml --stop-at {typed}")) == expected
+
+
 def test_routes_without_a_readable_policy(project: Path) -> None:
     assert _complete("dop run --policy missing.yaml --route ") == {}
     Path("policy.yaml").write_text("accounts: 3\n")

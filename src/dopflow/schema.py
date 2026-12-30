@@ -1717,6 +1717,41 @@ class StopThresholds(BaseModel):
         return five_hour, seven_day
 
 
+STOP_AT_WINDOWS = {"5h": "five_hour", "five_hour": "five_hour", "7d": "seven_day", "seven_day": "seven_day"}
+
+
+class StopAtOverride(BaseModel):
+    """Thresholds one `--stop-at` entry sets for an account in one run. They replace the account's
+    `stop_at` thresholds, its time-limited overrides included, for the windows they name; a window
+    they do not name keeps the threshold it has otherwise."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    five_hour: float | None = None
+    seven_day: float | None = None
+
+    @field_validator("five_hour", "seven_day", mode="before")
+    @classmethod
+    def _normalize_fraction(cls, v: Any) -> float | None:
+        return None if v is None else _fraction(v)
+
+    def apply(self, thresholds: StopThresholds) -> StopThresholds:
+        """`thresholds` with the windows this entry names replaced, for every point in time."""
+        replaced = {k: v for k, v in (("five_hour", self.five_hour), ("seven_day", self.seven_day)) if v is not None}
+        overrides = [o.model_copy(update=dict.fromkeys(replaced)) for o in thresholds.overrides]
+        return thresholds.model_copy(
+            update={
+                **replaced,
+                "overrides": [o for o in overrides if o.five_hour is not None or o.seven_day is not None],
+            }
+        )
+
+    def describe(self) -> str:
+        """The entry as `5h:<pct>,7d:<pct>`, the windows it names only."""
+        parts = [(label, v) for label, v in (("5h", self.five_hour), ("7d", self.seven_day)) if v is not None]
+        return ",".join(f"{label}:{round(v * 100, 2):g}%" for label, v in parts)
+
+
 class ModelPrice(BaseModel):
     """A model's price in US dollars per million tokens. Thinking tokens are part of the output and
     cost the output price unless `thinking` sets one of their own. Cache-write tokens cost the
@@ -1937,13 +1972,16 @@ class RouteOverride(BaseModel):
     accounts, and with a `prefer` the preference, of the route under that key; a `<kind>` key
     stands for every route of its kind (`<kind>` and each `<kind>:<tier>`) and `*` for every route.
     A `<kind>:<tier>` key wins over its `<kind>`, and both win over `*`; a `prefer` on a `routes`
-    entry wins over `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses."""
+    entry wins over `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses.
+    `stop_at` replaces the `stop_at` thresholds of an account (key `*`: of every account; an
+    account's own entry over `*`) for the windows an entry names."""
 
     model_config = ConfigDict(extra="forbid")
 
     prefer: Prefer | None = None
     routes: dict[str, RouteOverrideEntry] = Field(default_factory=dict)
     allow_harnesses: list[str] = Field(default_factory=list)
+    stop_at: dict[str, StopAtOverride] = Field(default_factory=dict)
 
     @classmethod
     def parse(
@@ -1953,11 +1991,12 @@ class RouteOverride(BaseModel):
         prefer: str | None = None,
         routes: list[str] | None = None,
         allow_harnesses: list[str] | None = None,
+        stop_at: list[str] | None = None,
     ) -> RouteOverride:
-        """The override `--prefer`, the `--route <key>=<accounts>[:<prefer>]` values and the
-        `--allow-harness` names give, checked against `policy`: every account exists, and every
-        allowed harness has an `opt_in` account. A value that fails raises ValueError
-        naming the allowed ones."""
+        """The override `--prefer`, the `--route <key>=<accounts>[:<prefer>]` values, the
+        `--allow-harness` names and the `--stop-at <account>=<thresholds>` values give, checked
+        against `policy`: every account exists, and every allowed harness has an `opt_in` account.
+        A value that fails raises ValueError naming the allowed ones."""
         allowed_prefer = ", ".join(get_args(Prefer))
         if prefer is not None and prefer not in get_args(Prefer):
             raise ValueError(f"--prefer: unknown value '{prefer}' (allowed: {allowed_prefer})")
@@ -2001,7 +2040,24 @@ class RouteOverride(BaseModel):
             entries[key] = RouteOverrideEntry(
                 accounts=names, prefer=cast(Prefer, route_prefer.strip()) if colon else None
             )
-        return cls(prefer=cast(Prefer | None, prefer), routes=entries, allow_harnesses=allowed)
+        limits: dict[str, StopAtOverride] = {}
+        for raw in stop_at or []:
+            name, limit = _parse_stop_at(policy, raw)
+            if name in limits:
+                raise ValueError(f"--stop-at: the account '{name}' is given twice")
+            limits[name] = limit
+        return cls(prefer=cast(Prefer | None, prefer), routes=entries, allow_harnesses=allowed, stop_at=limits)
+
+    def stop_at_of(self, account: str) -> StopAtOverride | None:
+        """The thresholds `--stop-at` sets for `account`: its own entry over the `*` entry, window
+        by window; None when neither names it."""
+        every, own = self.stop_at.get(ALL_ROUTES), self.stop_at.get(account)
+        if every is None or own is None:
+            return own or every
+        return StopAtOverride(
+            five_hour=own.five_hour if own.five_hour is not None else every.five_hour,
+            seven_day=own.seven_day if own.seven_day is not None else every.seven_day,
+        )
 
     def describe(self) -> str:
         """The override as one line: `--prefer <value>` and each `--route`, as given."""
@@ -2009,7 +2065,38 @@ class RouteOverride(BaseModel):
         for key, route in self.routes.items():
             parts.append(f"--route {key}={','.join(route.accounts)}{':' + route.prefer if route.prefer else ''}")
         parts.extend(f"--allow-harness {harness}" for harness in self.allow_harnesses)
+        parts.extend(f"--stop-at {account}={limit.describe()}" for account, limit in self.stop_at.items())
         return " ".join(parts)
+
+
+_STOP_AT_FORM = "<account>=<percent> or <account>=<window>:<percent>[,<window>:<percent>] (windows 5h, 7d; account * for every account)"
+
+
+def _parse_stop_at(policy: PolicySpec, raw: str) -> tuple[str, StopAtOverride]:
+    """One `--stop-at` value, checked against `policy`: the account and the thresholds it sets."""
+    key, sep, value = raw.partition("=")
+    key, value = key.strip(), value.strip()
+    if not sep or not key or not value:
+        raise ValueError(f"--stop-at: '{raw}' is not {_STOP_AT_FORM}")
+    if key != ALL_ROUTES and key not in policy.accounts:
+        raise ValueError(
+            f"--stop-at: '{raw}' names the unknown account '{key}' (accounts: {', '.join(policy.accounts)})"
+        )
+    windows: dict[str, str] = {}
+    for part in value.split(","):
+        window, colon, percent = part.strip().rpartition(":")
+        names = ["five_hour", "seven_day"] if not colon else [STOP_AT_WINDOWS.get(window.strip().lower(), "")]
+        if not all(names):
+            raise ValueError(f"--stop-at: '{raw}' names the unknown window '{window.strip()}' (windows: 5h, 7d)")
+        for name in names:
+            if name in windows:
+                raise ValueError(f"--stop-at: '{raw}' sets the window {name} twice")
+            windows[name] = percent.strip().removesuffix("%").strip()
+    try:
+        return key, StopAtOverride.model_validate(windows)
+    except ValidationError as exc:
+        reason = "; ".join(str(e["msg"]).removeprefix("Value error, ") for e in exc.errors())
+        raise ValueError(f"--stop-at: '{raw}': {reason} ({_STOP_AT_FORM})") from None
 
 
 class NoRoute(ValueError):

@@ -115,6 +115,7 @@ dop plan [OPTIONS] [workflow]
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
 - `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
+- `--stop-at`: For this run, the quota utilisation at which the router stops picking an account, replacing its stop_at: <account>=<percent> for both windows, or <account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; account * for every account, an account's own entry over *. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
@@ -137,6 +138,7 @@ dop run [OPTIONS] [workflow]
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
 - `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
+- `--stop-at`: For this run, the quota utilisation at which the router stops picking an account, replacing its stop_at: <account>=<percent> for both windows, or <account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; account * for every account, an account's own entry over *. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
@@ -167,6 +169,7 @@ dop resume [OPTIONS] [workflow]
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
 - `--route`: For this run, the accounts of a route, and with :<prefer> its preference, as <key>=<accounts>[:<prefer>]; accounts separated by commas, key * for every route, <kind> for every tier of a kind, <kind>:<tier> over <kind>, both over *. Repeatable
 - `--allow-harness`: For this run, the routes may take the accounts with opt_in: true on this harness, where a route lists them. Repeatable
+- `--stop-at`: For this run, the quota utilisation at which the router stops picking an account, replacing its stop_at: <account>=<percent> for both windows, or <account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; account * for every account, an account's own entry over *. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent

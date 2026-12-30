@@ -202,6 +202,18 @@ def evaluate_rate_block(
     return _BlockInfo(blocked=False)
 
 
+def _with_stop_at(spec: PolicySpec, override: RouteOverride | None) -> PolicySpec:
+    """`spec` with the `stop_at` thresholds `--stop-at` sets for this run; `spec` itself without any."""
+    if override is None or not override.stop_at:
+        return spec
+    accounts = dict(spec.accounts)
+    for name, account in spec.accounts.items():
+        limit = override.stop_at_of(name)
+        if limit is not None:
+            accounts[name] = account.model_copy(update={"stop_at": limit.apply(account.stop_at)})
+    return spec.model_copy(update={"accounts": accounts})
+
+
 class PolicyRouter:
     """Stateful internal router driven by `PolicySpec`."""
 
@@ -215,10 +227,11 @@ class PolicyRouter:
         adapter_of: Callable[[str], RunnerAdapter | None] = adapter_for,
         route_override: RouteOverride | None = None,
     ) -> None:
-        self.spec = spec
+        self.spec = _with_stop_at(spec, route_override)
         # `--prefer` and `--route`: replace the policy's routes and preference for the first choice
         # of an account in this run, a session that has an account never reads them;
-        # `--allow-harness`: lets the routes take the opt_in accounts of those harnesses
+        # `--allow-harness`: lets the routes take the opt_in accounts of those harnesses;
+        # `--stop-at`: replaces the accounts' stop_at thresholds in `self.spec`
         self.route_override = route_override
         self._clock = clock
         self._adapter_of = adapter_of

@@ -23,7 +23,7 @@ Each account takes:
 - `opt_in`: with `true`, an automatic route takes the account only in a run that allows its harness with `--allow-harness` (default `false`; see [Opt-in accounts](#opt-in-accounts)).
 - `models`: a map from route kind to tier to model, `models[<kind>][<tier>]`; a model is a name or `{model, effort}` (see [Model and effort](#model-and-effort)).
 - `max_concurrent`: how many nodes may run on it at once on this machine, over every `dop` process (at least 1; default unlimited; see [Limits across runs](#limits-across-runs)).
-- `stop_at: {five_hour, seven_day}`: the quota utilisation at which the router stops picking it (default 0.92 each; a value above 1 reads as a percentage); `overrides` replaces them for a while (see [Time-limited thresholds](#time-limited-thresholds)).
+- `stop_at: {five_hour, seven_day}`: the quota utilisation at which the router stops picking it (default 0.92 each; a value above 1 reads as a percentage); `overrides` replaces them for a while (see [Time-limited thresholds](#time-limited-thresholds)), and `--stop-at` for one run (see [Thresholds for one run](#thresholds-for-one-run)).
 - `quota_bucket`: the bucket of agy's usage report the router reads the account's live utilisation from (default none).
 - `billing`: `api` (the default) or `subscription`; on `subscription`, any dollar figure — runner-reported or price-estimated — is journaled as `cost_usd_estimated` (see [Billing and prices](#billing-and-prices)).
 - `prices`: a map from model name to its price in US dollars per million tokens, `{input, output, cache_read}` and optionally `cache_write` and `thinking` (see [Billing and prices](#billing-and-prices)).
@@ -71,6 +71,28 @@ A window an entry does not name keeps the threshold it has otherwise, and of two
 
 The router reads the time at every choice of an account, so a running scheduler returns to the account's thresholds when an entry ends.
 It reads `policy.yaml` only when it starts: a new or changed entry applies from the next `dop run` or `dop resume`.
+
+### Thresholds for one run
+
+`dop run`, `dop resume` and `dop plan` take `--stop-at`, which replaces an account's `stop_at` thresholds for that run without an edit to `policy.yaml`:
+
+```
+dop run --stop-at agy-claude=100                  # both windows of agy-claude at 100 %
+dop run --stop-at agy-claude=5h:100%,7d:95%       # each window on its own
+dop run --stop-at '*=7d:99' --stop-at claude-sub=7d:90
+```
+
+- The value is `<account>=<percent>` for both windows, or `<account>=<window>:<percent>[,<window>:<percent>]` with the windows `5h` and `7d`.
+- A percent reads as `stop_at` does: a value above 1 is a percentage, a value up to 1 a fraction, and a trailing `%` is allowed.
+- The account `*` stands for every account; an account's own entry wins over `*`, window by window.
+- A window the option names takes its value for the whole run, over the account's own threshold and over every entry of `stop_at.overrides`.
+- A window it does not name keeps the threshold it has otherwise, time-limited entries included.
+- Give the option once per account.
+
+The command stops before it starts anything when the value has another form, names an account that is not in `accounts:` or a window other than `5h` and `7d`, gives a percent of 0 or above 100, names an account or a window twice, or the run has no policy.
+`dop plan` shows the thresholds the option sets in its accounts table, `dop status` shows them on the run's accounts, and `run_started` journals them in `route_override` ([runs.md](runs.md)).
+`dop resume` takes the thresholds of its own command line, not those of the start: give `--stop-at` again to keep them.
+`dop run --detach` and `dop resume --detach` pass the option to the scheduler they start.
 
 ### Billing and prices
 

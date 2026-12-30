@@ -220,19 +220,24 @@ def _load_start_harnesses(pol: PolicySpec | None, harness: str | None) -> None:
 
 
 def _route_override(
-    pol: PolicySpec | None, prefer: str | None, routes: list[str] | None, allow_harnesses: list[str] | None = None
+    pol: PolicySpec | None,
+    prefer: str | None,
+    routes: list[str] | None,
+    allow_harnesses: list[str] | None = None,
+    stop_at: list[str] | None = None,
 ) -> RouteOverride | None:
-    """The override `--prefer`, `--route` and `--allow-harness` give for this run, checked against
-    the policy; None without any of them. Raises ValueError for a value the policy does not allow,
-    or when there is no policy to override."""
+    """The override `--prefer`, `--route`, `--allow-harness` and `--stop-at` give for this run,
+    checked against the policy; None without any of them. Raises ValueError for a value the policy
+    does not allow, or when there is no policy to override."""
     from dopflow.schema import RouteOverride
-    if prefer is None and not routes and not allow_harnesses:
+    if prefer is None and not routes and not allow_harnesses and not stop_at:
         return None
     if pol is None:
         raise ValueError(
-            "--prefer, --route and --allow-harness override policy.yaml, and no policy is in effect (--policy)"
+            "--prefer, --route, --allow-harness and --stop-at override policy.yaml, "
+            "and no policy is in effect (--policy)"
         )
-    return RouteOverride.parse(pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses)
+    return RouteOverride.parse(pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses, stop_at=stop_at)
 
 
 def _warn_unused_routes(wf: WorkflowSpec, pol: PolicySpec | None, override: RouteOverride | None) -> None:
@@ -1040,6 +1045,19 @@ def plan(
             autocompletion=completion.harnesses,
         ),
     ] = None,
+    stop_at: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stop-at",
+            help=(
+                "For this run, the quota utilisation at which the router stops picking an account, "
+                "replacing its stop_at: <account>=<percent> for both windows, or "
+                "<account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; "
+                "account * for every account, an account's own entry over *. Repeatable"
+            ),
+            autocompletion=completion.stop_at,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -1096,7 +1114,7 @@ def plan(
         read_only = pol.enforcement.read_only if pol is not None else "lane"
         ws_provider = _workspace_provider(repo, policy)
         _load_run_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
     except Exception as exc:
         err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -1478,6 +1496,19 @@ def run(
             autocompletion=completion.harnesses,
         ),
     ] = None,
+    stop_at: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stop-at",
+            help=(
+                "For this run, the quota utilisation at which the router stops picking an account, "
+                "replacing its stop_at: <account>=<percent> for both windows, or "
+                "<account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; "
+                "account * for every account, an account's own entry over *. Repeatable"
+            ),
+            autocompletion=completion.stop_at,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -1639,6 +1670,7 @@ def run(
             prefer=prefer,
             routes=routes,
             allow_harnesses=allow_harnesses,
+            stop_at=stop_at,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -1668,6 +1700,7 @@ def run(
                 prefer=prefer,
                 routes=routes,
                 allow_harnesses=allow_harnesses,
+                stop_at=stop_at,
                 runs_dir=runs_dir,
                 tasks=tasks,
                 repo=repo,
@@ -1687,6 +1720,7 @@ def run(
             prefer=prefer,
             routes=routes,
             allow_harnesses=allow_harnesses,
+            stop_at=stop_at,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -1710,7 +1744,7 @@ def run(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         ws_provider = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2128,6 +2162,7 @@ def _run_wave(
     prefer: str | None = None,
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
+    stop_at: list[str] | None = None,
     accept_changes: bool = False,
     intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
@@ -2153,7 +2188,7 @@ def _run_wave(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2272,6 +2307,7 @@ def _scheduler_setup(
     prefer: str | None = None,
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
+    stop_at: list[str] | None = None,
     resume_in: Path | None = None,
     wave: bool = False,
     waiting: bool = False,
@@ -2296,7 +2332,7 @@ def _scheduler_setup(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2325,6 +2361,7 @@ def _schedule(
     prefer: str | None = None,
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
+    stop_at: list[str] | None = None,
     accept_changes: bool = False,
     intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
@@ -2334,10 +2371,10 @@ def _schedule(
     from dopflow.scheduler import Scheduler, SchedulerRefused
     wf, pol, task_provider, workspace, sandbox, withheld = _scheduler_setup(
         workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
-        allow_harnesses=allow_harnesses, resume_in=None if pick_new else runs_dir,
+        allow_harnesses=allow_harnesses, stop_at=stop_at, resume_in=None if pick_new else runs_dir,
     )
     _warn_unknown_intake_keys(intake_filters, task_provider)
-    router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses))
+    router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses, stop_at))
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
@@ -2426,6 +2463,7 @@ def _start_detached(
     prefer: str | None = None,
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
+    stop_at: list[str] | None = None,
     runs_dir: Path,
     tasks: Path | None,
     repo: Path,
@@ -2453,7 +2491,8 @@ def _start_detached(
     for wave in kinds if command == "resume" else (False,):
         wf, _, task_provider, *_ = _scheduler_setup(
             workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
-            allow_harnesses=allow_harnesses, resume_in=runs_dir if command == "resume" else None, wave=wave,
+            allow_harnesses=allow_harnesses, stop_at=stop_at, resume_in=runs_dir if command == "resume" else None,
+            wave=wave,
             waiting=True,
         )
         refusal = None if wf.is_wave else units_refusal(wf)
@@ -2514,6 +2553,8 @@ def _start_detached(
         argv += ["--route", entry]
     for name in allow_harnesses or []:
         argv += ["--allow-harness", name]
+    for entry in stop_at or []:
+        argv += ["--stop-at", entry]
     for clause in intake_filters:
         argv += ["--intake", str(clause)]
     if no_land:
@@ -2622,6 +2663,19 @@ def resume(
             autocompletion=completion.harnesses,
         ),
     ] = None,
+    stop_at: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stop-at",
+            help=(
+                "For this run, the quota utilisation at which the router stops picking an account, "
+                "replacing its stop_at: <account>=<percent> for both windows, or "
+                "<account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; "
+                "account * for every account, an account's own entry over *. Repeatable"
+            ),
+            autocompletion=completion.stop_at,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -2723,6 +2777,7 @@ def resume(
             prefer=prefer,
             routes=routes,
             allow_harnesses=allow_harnesses,
+            stop_at=stop_at,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -2746,6 +2801,7 @@ def resume(
             prefer=prefer,
             routes=routes,
             allow_harnesses=allow_harnesses,
+            stop_at=stop_at,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -2767,6 +2823,7 @@ def resume(
             prefer=prefer,
             routes=routes,
             allow_harnesses=allow_harnesses,
+            stop_at=stop_at,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,

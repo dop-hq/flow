@@ -376,6 +376,29 @@ def routes(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
                 yield f"{key}={chosen}{comma}{name}", f"account on {account.harness}"
 
 
+@_completer("dopflow.schema", value=_ROUTE)
+def stop_at(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
+    """`--stop-at <account>=<window>:<percent>[,...]`, one part at a time: the account, then each
+    window the value does not name yet."""
+    from dopflow.cli import _load_optional_policy
+    from dopflow.schema import ALL_ROUTES
+
+    policy = _load_optional_policy(_typed_path(ctx, "policy"))
+    if policy is None:
+        return
+    key, equals, value = incomplete.partition("=")
+    if not equals:
+        yield f"{ALL_ROUTES}=", "every account"
+        for name, account in policy.accounts.items():
+            yield f"{name}=", f"account on {account.harness}"
+        return
+    done, comma, _ = value.rpartition(",")
+    named = {part.partition(":")[0] for part in done.split(",") if part}
+    for window, text in (("5h", "5-hour window"), ("7d", "7-day window")):
+        if window not in named:
+            yield f"{key}={done}{comma}{window}:", text
+
+
 # ------------------------------------------------------------------ wiring
 
 

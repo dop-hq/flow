@@ -31,6 +31,7 @@ Until then a zsh script that an earlier `dop` installed completes file names onl
 | `--prefer` | `order`, `least-busy`, `least-headroom`, `most-headroom` | |
 | `--intake` of `dop run` and `dop plan` | the keys with their operator, then the board's values, clause by clause after each comma | the board of the workflow, through its task provider |
 | `--route` | the route keys, then accounts, then preferences | `policy.yaml` |
+| `--stop-at` | the accounts and `*`, then the windows `5h` and `7d` not named yet | `policy.yaml` |
 
 A completer reads the `--workflow` (or the workflow argument), `--tasks`, `--policy`, `--repo` and `--runs-dir` already typed, with the same defaults as the command.
 `dop wave add` without `--workflow` reads the workflow of the running wave.
