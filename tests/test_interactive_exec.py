@@ -574,7 +574,7 @@ def test_a_cancelled_dop_run_on_a_terminal_ends_its_interactive_command(
     dop_pid = tmp_path / "dop.pid"
     # dop is the parent of the command's shell; the handler tells dopflow's SIGTERM from any other end
     terminated = tmp_path / "terminated"
-    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), sys.exit())"
+    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), os._exit(0))"
     cmd = f"echo $PPID > {dop_pid}; {_program(tmp_path, command_pid, first=f'signal.signal(signal.SIGTERM, {note})')}"
 
     with _dop_run_on_a_terminal(tmp_path, cmd, mode="scheduler", grace_s=_LONG_GRACE_S) as dop:
@@ -693,14 +693,14 @@ def test_a_clean_up_that_ignores_further_ctrl_cs_finishes_after_its_parent_exite
 ) -> None:
     log, child, parent = tmp_path / "log", tmp_path / "child.py", tmp_path / "parent.py"
     child.write_text(
-        "import os, signal, sys, time\n"
-        f"def log(word): open({str(log)!r}, 'a').write(word + ' ')\n"
+        "import os, signal, time\n"
+        f"def log(word):\n    with open({str(log)!r}, 'a') as f: f.write(word + ' ')\n"
         "def clean(*_):\n"
         "    signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
         "    log('sigint')\n"
         "    time.sleep(1.5)\n"
         "    log('cleaned')\n"
-        "    sys.exit()\n"
+        "    os._exit(0)\n"
         "signal.signal(signal.SIGINT, clean)\n"
         f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
         f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
@@ -711,8 +711,8 @@ def test_a_clean_up_that_ignores_further_ctrl_cs_finishes_after_its_parent_exite
     )
     # exits on the Ctrl-C while its child still cleans up, and the command's shell with it
     parent.write_text(
-        "import signal, subprocess, sys, time\n"
-        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit()))\n"
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), os._exit(0)))\n"
         f"subprocess.Popen([sys.executable, {str(child)!r}])\n"
         "while True:\n"
         "    time.sleep(0.05)\n",
@@ -730,8 +730,8 @@ def _launcher(tmp_path: Path, child: list[str], *, stdin: str = "None") -> str:
     waiting for it, and the command's shell with it."""
     path = tmp_path / "parent.py"
     path.write_text(
-        "import signal, subprocess, sys, time\n"
-        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit()))\n"
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), os._exit(0)))\n"
         f"subprocess.Popen({child!r}, stdin={stdin})\n"
         "while True:\n"
         "    time.sleep(0.05)\n",
@@ -752,15 +752,15 @@ def test_a_clean_up_that_calls_system_finishes_after_its_parent_exited(
 ) -> None:
     log, child = tmp_path / "log", tmp_path / "child.py"
     child.write_text(
-        "import os, signal, sys, time\n"
-        f"def log(word): open({str(log)!r}, 'a').write(word + ' ')\n"
+        "import os, signal, time\n"
+        f"def log(word):\n    with open({str(log)!r}, 'a') as f: f.write(word + ' ')\n"
         "def clean(*_):\n"
         "    log('sigint')\n"
         f"    time.sleep({delay_s})\n"
         # system() ignores SIGINT and SIGQUIT in the caller while the command runs
         "    os.system('sleep 1.5')\n"
         "    log('cleaned')\n"
-        "    sys.exit()\n"
+        "    os._exit(0)\n"
         "signal.signal(signal.SIGINT, clean)\n"
         f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
         f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
@@ -852,7 +852,7 @@ def test_sigterm_and_sighup_end_an_interactive_command_at_once(
 ) -> None:
     monkeypatch.setattr(processes, "GRACE_S", _LONG_GRACE_S)
     terminated = tmp_path / "terminated"
-    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), sys.exit())"
+    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), os._exit(0))"
     script = _program(tmp_path, command_pid, first=f"signal.signal(signal.SIGTERM, {note})")
 
     async def lanes() -> None:
