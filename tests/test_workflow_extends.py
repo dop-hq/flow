@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -2437,7 +2438,7 @@ def test_an_interrupted_unit_run_lands_a_task_it_passed_again(tmp_path: Path) ->
     assert state.status == "completed" and "T-1" in state.landed_tasks, result.output
 
 
-def _post_landing_doc(tmp_path: Path, doc: dict[str, Any], steps: list[str], *, git: bool = False) -> dict[str, Any]:
+def _post_landing_doc(tmp_path: Path, doc: dict[str, Any], steps: list[Any], *, git: bool = False) -> dict[str, Any]:
     """`_landing_doc` with the land flow `steps` of `merge`, which appends to `merged`, or in a git
     repo fast-forwards the base; `post`, which parks until `post` exists; `check`, `post` as a
     `base-write` node; and `prepare`, a `base-write` node that leaves the base as it is."""
@@ -2450,17 +2451,34 @@ def _post_landing_doc(tmp_path: Path, doc: dict[str, Any], steps: list[str], *, 
     doc["modules"]["post"] = _park_until(tmp_path / "post")
     doc["modules"]["check"] = {**_park_until(tmp_path / "post"), "access": "base-write"}
     doc["modules"]["prepare"] = {"type": "exec", "access": "base-write", "cmd": "true"}
-    doc["flows"]["land"] = [{"use": step} for step in steps]
+    doc["flows"]["land"] = [{"use": step} if isinstance(step, str) else step for step in steps]
     return doc
 
 
 def _finished_with_no_land(
-    tmp_path: Path, steps: list[str], *, git: bool = False, merge_parks: bool = False
+    tmp_path: Path,
+    steps: list[Any],
+    *,
+    git: bool = False,
+    merge_parks: bool = False,
+    flows: dict[str, Any] | None = None,
+    modules: dict[str, Any] | None = None,
+    edit: Callable[[dict[str, Any]], None] | None = None,
+    extends: bool = True,
 ) -> tuple[list[str], str, str]:
     """A parked run `old` of `T-1`, then a run `new` that stops in its land flow `steps` and is
     finished with `--no-land`: the options of `dop resume`, and the ids of `old` and `new`."""
     single = _post_landing_doc(tmp_path, _single_doc(tmp_path), steps, git=git)
+    single["modules"]["pick"] = {
+        "type": "exec",
+        "cmd": """echo '{"pick.way": "merge"}'""",
+        "outputs": [{"name": "pick.way", "enum": ["merge", "other"]}],
+    }
+    single["flows"].update(flows or {})
+    single["modules"].update(modules or {})
     base, _child, args = _layout(tmp_path, single, "T-1")
+    if not extends:
+        args[0] = str(base)  # a resume of a file without `extends` reads it as it is now
     if git:
         _git_repo(tmp_path / "repo")
     runner.invoke(app, ["run", *args, "--only", "T-1"])
@@ -2476,6 +2494,10 @@ def _finished_with_no_land(
     runner.invoke(app, ["run", *args, "--only", "T-1"])
     _old, new = _run_of(tmp_path, "T-1")
     assert EventJournal(tmp_path / "runs" / new).reconstruct().status == "interrupted"
+    if edit is not None:
+        edit(single)
+        _write(base, single)
+        _write_tasks(tmp_path / "repo" / "tasks.yaml")
     finished = runner.invoke(app, ["run", *args, "--only", "T-1", "--run-id", new, "--no-land"])
     assert EventJournal(tmp_path / "runs" / new).reconstruct().status == "completed", finished.output
     (tmp_path / "merge-ok").touch()
@@ -2532,6 +2554,137 @@ def test_a_run_finished_with_no_land_that_never_merged_overtakes_nothing(
 
     assert result.exit_code == 0, result.output
     assert EventJournal(tmp_path / "runs" / old).reconstruct().status == "completed", result.output
+
+
+_WHEN_MERGE = {"use": "merge", "when": "run.id != ''"}
+_SWITCH = {"id": "route", "type": "switch", "by": "pick.way", "cases": {"merge": "merging", "other": "idle"}}
+_MERGING = {"merging": [{"use": "merge"}], "idle": [{"use": "inside"}]}
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("steps", "flows"),
+    [
+        (["prepare", "post", _WHEN_MERGE], None),
+        (["prepare", "post", {"type": "subflow", "run": "merging", "when": "run.id != ''"}], _MERGING),
+        (["pick", "prepare", "post", _SWITCH], _MERGING),
+        (["prepare", "post", {"type": "subflow", "run": "merging"}], {"merging": [_WHEN_MERGE]}),
+    ],
+    ids=["when", "subflow with when", "switch", "when in a subflow"],
+)
+def test_a_run_finished_with_no_land_before_a_conditional_merge_overtakes_nothing(
+    tmp_path: Path, steps: list[Any], flows: dict[str, Any] | None
+) -> None:
+    args, old, new = _finished_with_no_land(tmp_path, steps, git=True, flows=flows)
+    assert "land_skipped" in _events_of(tmp_path, new)
+    assert _merges(tmp_path) == 0
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / old).reconstruct().status == "completed", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("steps", "flows"),
+    [
+        (["prepare", _WHEN_MERGE, "post"], None),
+        (["prepare", {"use": "merge", "when": "run.id == ''"}, "post"], None),
+        (["pick", _SWITCH, "post"], _MERGING),
+        (["pick", {**_SWITCH, "cases": {"merge": "idle", "other": "merging"}}, "prepare", "post"],
+         {"merging": [{"use": "merge"}], "idle": [{"use": "prepare"}]}),
+    ],
+    ids=["behind when", "when decided false", "in a switch case", "switch case not chosen"],
+)
+def test_a_run_finished_with_no_land_past_its_conditional_steps_still_overtakes(
+    tmp_path: Path, steps: list[Any], flows: dict[str, Any] | None
+) -> None:
+    args, old, new = _finished_with_no_land(tmp_path, steps, flows=flows)
+    assert "land_skipped" not in _events_of(tmp_path, new)
+    before = _events_of(tmp_path, old)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, old) == before, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("edge", "after"),
+    [
+        ({"goto": "gate"}, []),
+        ({"call": "fix", "then": "gate"}, []),
+        ({"goto": "after", "then": "gate"}, [{"id": "after", "use": "fix"}]),
+    ],
+    ids=["goto", "call then", "goto a later step then"],
+)
+def test_an_edge_back_takes_back_the_skip_of_a_conditional_merge(
+    tmp_path: Path, edge: dict[str, str], after: list[dict[str, str]]
+) -> None:
+    looped = tmp_path / "looped"
+    flaky = {"use": "flaky", "on_fail": {**edge, "max": 1}}
+    steps: list[Any] = ["prepare", {"use": "gate"}, {"use": "merge", "when": "run.id == ''"}, flaky, *after]
+    modules = {
+        "gate": {"type": "exec", "cmd": f"test ! -e {looped} || exit 75", "park_on_exit": 75},
+        "flaky": {"type": "exec", "cmd": f"touch {looped}; false"},
+        "fix": {"type": "exec", "cmd": "true"},
+    }
+
+    _args, _old, new = _finished_with_no_land(tmp_path, steps, modules=modules)
+
+    assert "land_skipped" in _events_of(tmp_path, new)
+
+
+@pytest.mark.order_free
+def test_a_no_land_finish_ends_after_the_chosen_case_flow_is_renamed(tmp_path: Path) -> None:
+    flows = {"merging": [{"use": "post"}, {"use": "merge"}], "idle": [{"use": "inside"}]}
+
+    def rename(doc: dict[str, Any]) -> None:
+        doc["flows"]["merging2"] = doc["flows"].pop("merging")
+        doc["flows"]["land"][-1]["cases"] = {"merge": "merging2", "other": "idle"}
+
+    _args, _old, new = _finished_with_no_land(
+        tmp_path, ["pick", "prepare", _SWITCH], flows=flows, edit=rename, extends=False
+    )
+
+    assert "land_skipped" in _events_of(tmp_path, new)
+
+
+@pytest.mark.order_free
+def test_a_no_land_finish_ends_on_land_subflows_that_form_a_cycle(tmp_path: Path) -> None:
+    steps: list[Any] = ["prepare", "post", {"type": "subflow", "run": "again"}]
+    flows = {"again": [{"type": "subflow", "run": "land"}]}
+
+    _args, _old, new = _finished_with_no_land(tmp_path, steps, flows=flows)
+
+    assert "land_skipped" not in _events_of(tmp_path, new)
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_wave_finished_with_no_land_before_a_conditional_merge_overtakes_nothing(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"])
+    steps: list[Any] = ["prepare", "post", {"use": "merge", "when": "run.id == wave.id"}]
+    pool = _post_landing_doc(tmp_path, _pool_doc(tmp_path), steps)
+    pool["modules"]["post"]["cmd"] = f"test {{{{run.id}}}} != {{{{wave.id}}}} || test -e {tmp_path}/post || exit 75"
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (outside,) = _run_of(tmp_path, "T-1")
+    _write(base, pool)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    _open(tmp_path)
+    runner.invoke(app, ["run", *args])  # the wave prepares and parks in `post`
+    (wave,) = _run_of(tmp_path, "wave")
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+
+    result = runner.invoke(app, ["run", *args, "--no-land"])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert "land_skipped" in _events_of(tmp_path, wave), result.output
+    assert _merges(tmp_path) == 0
+    assert _hold_of(tmp_path, outside) is None, result.output
 
 
 @pytest.mark.order_free

@@ -174,7 +174,11 @@ A wave run that skips its land flow, because no unit landed or because of `--no-
 A run outside a wave journals it too when it ends ok under `--no-land` and its workflow has a land flow.
 Neither journals it for `--no-land` when its land flow wrote the base in an earlier start: the work is on the base then, whatever the last start was told.
 The land flow wrote the base when one of its `base-write` nodes moved the base's `HEAD`.
-It wrote it too when at least one `base-write` node of it ran and every one that has to run completed: those that started, and those the land flow or a subflow of it runs without a `when`.
+It wrote it too when at least one `base-write` node of it ran and every one that has to run completed.
+Those that have to run are the ones that started, and every `base-write` step of the land flow, its `subflow` steps and its `switch` cases.
+A step whose `when:` was decided false does not count, nor does what such a `subflow` or `switch` step runs, or a case its `switch` did not choose.
+A step whose `when:` or `switch` is not decided yet counts, and so does every case of that `switch`.
+An edge whose `goto` or `then` names a step of its flow takes back the decisions of the steps from the earliest of those on.
 A unit run that leaves commits of other work out of its kept lane journals `lane_commits_left_out` (`lane`, `commits`, `refs`, the refs that keep the lane as it stood) before its first node ([scheduler.md](scheduler.md#kept-unit-lanes)).
 A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`, `met_dod`) for each task of a pass that ended ok, and its `run_completed` lists `landed_tasks`, the tasks the land flow landed.
 A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
