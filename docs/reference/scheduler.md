@@ -94,7 +94,7 @@ A unit run that parks without an account limit, through an `exec` module's `park
 - Once nothing else can run, the wave run parks, naming each unit set aside with the reason.
 - A resume continues a unit run set aside after the pool's other units.
   When it parks again, the pool sets it aside again.
-- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`, unless later runs completed all its unit had left to do ([Units that later runs completed](runs.md#units-that-later-runs-completed)).
+- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`, unless other runs completed all its unit had left to do ([Units that other runs completed](runs.md#units-that-other-runs-completed)).
 
 A unit run that parks on an account limit ([Accounts, quotas and limits](#accounts-quotas-and-limits)) is resumable, and its pool decides what follows:
 
@@ -134,7 +134,7 @@ Before the first node of a unit run, the engine leaves those commits out, so the
 ## Lanes and concurrency
 
 The scheduler first continues interrupted runs of the workflow, oldest first.
-It leaves a unit run of a wave to its wave run, and a run that a later one overtook as it is ([runs.md](runs.md#resuming-a-workflow-with-extends)).
+It leaves a unit run of a wave to its wave run, and a run that another one overtook as it is ([runs.md](runs.md#resuming-a-workflow-with-extends)).
 Then it starts every unit the intake admits and the start rules let start ([tasks.md](tasks.md)).
 Its own lanes and the board's `in_progress` tasks count as running, as in `dop plan`.
 It runs at most `scheduler.concurrency` (an integer of at least 1) units at once, else 1.
@@ -184,6 +184,7 @@ A run that parks without `task.park`, such as on an account limit or through `pa
 A run that fails, runs out of attempts or parks its task keeps the worktree and branch, and so does a run with `--no-land` or without `scheduler.land`.
 A wave run with a land flow (`scheduler.land`, without `--no-land`) in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
 A wave run with `--no-land` journals `land_skipped` too, once its entry flow ends ok, and keeps its wave lane.
+A run outside a wave with a land flow and `--no-land` journals `land_skipped` once its entry flow ends ok, and keeps its lane.
 [Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
 A unit run lands on the wave lane whatever `--no-land` says.
 

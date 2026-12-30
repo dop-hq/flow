@@ -376,7 +376,7 @@ class UnitRunEndedEvent(_BaseEvent):
     """A pool's unit ended: `landed` tells whether it landed on the wave lane; `status` is `ok`,
     `failed`, `parked` (its task parked), `closed` (a person closed its unit run) or `not_started`
     (the pool does not run it; `error` says why). A continued wave ends a unit `not_started` when
-    later runs completed it (`unit_finish`); `run_id` then names its interrupted or closed unit
+    other runs completed it (`unit_finish`); `run_id` then names its interrupted or closed unit
     run, and an interrupted one stays open until `dop close`. A unit whose task the board no longer holds
     ends `not_started` too; `run_id` then names its unit run, if it had one. A unit run parked on an
     account limit has not ended: it journals `UnitRunParkedEvent` instead."""
@@ -438,7 +438,8 @@ class UnitRunParkedEvent(_BaseEvent):
 
 
 class LandSkippedEvent(_BaseEvent):
-    """A wave run runs no land flow `flow`: `reason` says why."""
+    """A wave run, or a run outside a wave that ended ok, runs no land flow `flow`: `reason` says
+    why."""
 
     event: Literal["land_skipped"] = "land_skipped"
     flow: str
@@ -2935,7 +2936,7 @@ def _unit_lanes(
         events = journal.read_events()
         state = reconstruct_state(events)
         unit = state.only_task if state.wave_run is not None else None
-        brought = state.wave_run is None or reached(state.wave_run)
+        brought = state.wave_run is None or reached(state.wave_run) is not None
         passed: set[str] = set()  # a resumed run journals an ended pass again, which is no new one
         own = frozenset([*(state.unit_tasks or []), *(ev.task_id for ev in events if isinstance(ev, PassEndedEvent))])
         for ev in events:
@@ -2973,11 +2974,19 @@ def _unit_lanes(
     return lanes
 
 
-def _reached_base(runs_dir: Path, wave_run: str) -> bool:
-    """Whether the wave run `wave_run` brought its wave lane to the base: it completed, without
-    skipping its land flow (`land_skipped`)."""
+def _completed_at(events: Sequence[JournalEvent]) -> datetime | None:
+    """When the run of `events` completed: the time of its last `run_completed`, None without one."""
+    ended = (ev for ev in reversed(events) if isinstance(ev, RunCompletedEvent))
+    return next((datetime.fromisoformat(ev.ts) for ev in ended), None)
+
+
+def _reached_base(runs_dir: Path, wave_run: str) -> datetime | None:
+    """When the wave run `wave_run` brought its wave lane to the base: the time it completed, None
+    when it has not, or when it skipped its land flow (`land_skipped`)."""
     events = EventJournal(runs_dir / wave_run).read_events()
-    return reconstruct_state(events).status == "completed" and not any(isinstance(ev, LandSkippedEvent) for ev in events)
+    if reconstruct_state(events).status != "completed" or any(isinstance(ev, LandSkippedEvent) for ev in events):
+        return None
+    return _completed_at(events)
 
 
 def unended_landed_tasks(runs_dir: Path, journal: EventJournal, state: RunState) -> list[str]:
@@ -3396,57 +3405,81 @@ def awaits_resume(state: RunState) -> bool:
 
 
 def overtaking_run(runs_dir: Path, journal: EventJournal) -> str | None:
-    """The id of a run that started from the same workflow file after the run of `journal` and
-    completed its task (`finished_by_later_runs`), so that `dop resume` does not continue that one;
+    """The id of a run of the same workflow file that completed the task of the run of `journal`
+    after that run started (`finished_since_start`), so that `dop resume` does not continue it;
     None when there is none."""
     task = journal.reconstruct().only_task
     if task is None:
         return None
-    return finished_by_later_runs(runs_dir, journal, [task]).get(task)
+    return finished_since_start(runs_dir, journal, [task]).get(task)
 
 
-def finished_by_later_runs(
+def finished_since_start(
     runs_dir: Path, journal: EventJournal, tasks: Collection[str], *, since: str | None = None
 ) -> dict[str, str]:
-    """For each of `tasks` that a run completed which started from the same workflow file after the
-    run of `journal`, and after the time `since` when given, the id of the first such run.
+    """For each of `tasks` that another run of the same workflow file completed after the run of
+    `journal` started, and after the time `since` when given, the id of the run that did so first.
 
-    A run outside a wave that completed has completed its own task. A unit run completes tasks,
-    whatever the id of its unit: those it landed, also from a kept lane and also when it failed or
-    parked afterwards, and once it completed those whose pass ended ok, so never a task its `split` left
-    out. It counts once its wave run completed. A unit run its wave ended without, one a person
-    closed or one left open, completes what `unended_landed_tasks` names. Runs of a
-    single-file workflow finish nothing."""
-    path = extends_run_file(journal.read_events())
+    When that other run started does not matter: what counts is when it brought the task to the
+    base. A completion before the run of `journal` started does not count, so it does not overtake a
+    run of a reopened task, and for a task whose pass that run ended ok itself, only a completion
+    after that pass does. A run outside a wave that completed has completed its own task, at the
+    time it completed, unless it skipped its land flow (`land_skipped`). A unit run completes tasks,
+    whatever the id of its unit: those it landed, also from a kept lane and also
+    when it failed or parked afterwards, and once it completed those whose pass ended ok, so never a
+    task its `split` left out. A unit run its wave ended without, one a person closed or one left
+    open, completes what `unended_landed_tasks` names. What a unit run completes counts at the time
+    its wave run completed (`_reached_base`), so nothing does of a wave run that has not, or that
+    skipped its land flow. Runs of a single-file workflow finish nothing."""
+    events = journal.read_events()
+    path = extends_run_file(events)
     if path is None:
         return {}
-    found: dict[str, str] = {}
+    after = datetime.fromisoformat(events[0].ts)
+    if since is not None:
+        after = max(after, datetime.fromisoformat(since))
     wanted = set(tasks)
-    journals = list_run_journals(runs_dir)
-    index = next((i for i, j in enumerate(journals) if j.run_id == journal.run_id), len(journals))
-    for later in journals[index + 1 :]:
-        if not wanted - found.keys():
-            break
-        state = later.reconstruct()
+    passed_at: dict[str, datetime] = {}  # its own passes, each at its first journaling
+    for ev in events:
+        if isinstance(ev, PassEndedEvent):
+            passed_at.setdefault(ev.task_id, datetime.fromisoformat(ev.ts))
+    reached = functools.cache(lambda wave_run: _reached_base(runs_dir, wave_run))
+    completions: list[tuple[datetime, str, list[str]]] = []
+    for other in list_run_journals(runs_dir):
+        if other.run_id == journal.run_id:
+            continue
+        other_events = other.read_events()
+        if extends_run_file(other_events) != path:
+            continue
+        state = reconstruct_state(other_events)
+        at = _completed_at(other_events)
+        if state.wave_run is not None:
+            brought = reached(state.wave_run)
+            at = None if brought is None else max(brought, at or brought)
+        elif state.status != "completed" or (
+            # a later start without `--no-land` may have landed what an earlier one skipped
+            not state.landed_tasks and any(isinstance(ev, LandSkippedEvent) for ev in other_events)
+        ):
+            continue
+        if at is None or at <= after:
+            continue
         if state.wave_run is None:
-            completed = [state.only_task] if state.status == "completed" else []
+            completed = [state.only_task]
         else:
             passed = state.passed_tasks if state.status == "completed" else []
-            completed = [*state.landed_tasks, *passed, *unended_landed_tasks(runs_dir, later, state)]
-        done = [t for t in completed if t is not None and t in wanted and t not in found]
-        if not done:
-            continue
-        events = later.read_events()
-        if extends_run_file(events) != path or (since is not None and _ts_ms(events[0].ts) <= _ts_ms(since)):
-            continue
-        if state.wave_run is not None and EventJournal(runs_dir / state.wave_run).reconstruct().status != "completed":
-            continue
-        found.update({task: later.run_id for task in done})
+            completed = [*state.landed_tasks, *passed, *unended_landed_tasks(runs_dir, other, state)]
+        if done := [t for t in completed if t is not None and t in wanted]:
+            completions.append((at, other.run_id, done))
+    found: dict[str, str] = {}
+    for at, run_id, done in sorted(completions, key=lambda c: c[0]):
+        for task in done:
+            if task not in passed_at or at > passed_at[task]:
+                found.setdefault(task, run_id)
     return found
 
 
 def finished_note(finished: dict[str, str]) -> str:
-    """Which run completed which task, from `finished_by_later_runs`, as a sentence part."""
+    """Which run completed which task, from `finished_since_start`, as a sentence part."""
     by_run: dict[str, list[str]] = {}
     for task, run_id in finished.items():
         by_run.setdefault(run_id, []).append(task)
@@ -3454,7 +3487,7 @@ def finished_note(finished: dict[str, str]) -> str:
 
 
 class UnitFinish(NamedTuple):
-    """What later runs completed of a wave unit: `by` names per task the run that did, and `left`
+    """What other runs completed of a wave unit: `by` names per task the run that did, and `left`
     lists the tasks nothing completed, neither those runs nor the unit itself by landing them."""
 
     by: dict[str, str]
@@ -3462,7 +3495,7 @@ class UnitFinish(NamedTuple):
 
     @property
     def overtaken(self) -> bool:
-        """Whether later runs completed all the unit still had to do, so it is not run again."""
+        """Whether other runs completed all the unit still had to do, so it is not run again."""
         return bool(self.by) and not self.left
 
 
@@ -3476,17 +3509,17 @@ def unit_finish(
     unit_id: str = "",
     kept: Collection[str] = (),
 ) -> UnitFinish:
-    """What runs after the run of `journal` (and after `since`) completed of the unit of `tasks`,
-    of which `landed` reached the wave lane already (`finished_by_later_runs`).
+    """What other runs completed, after the run of `journal` started (and after `since`), of the
+    unit of `tasks`, of which `landed` reached the wave lane already (`finished_since_start`).
 
     `kept` are the tasks on the kept lane of the unit `unit_id`, the unit's to land as well. For
-    one not among `tasks`, the runs after the unit run whose pass put it on the lane count."""
-    by = finished_by_later_runs(runs_dir, journal, tasks, since=since)
+    one not among `tasks`, what completed it after the pass that put it on the lane counts."""
+    by = finished_since_start(runs_dir, journal, tasks, since=since)
     mates = [t for t in kept if t not in tasks]
     for mate in mates:
-        passed = _passing_unit_run(runs_dir, unit_id, mate)
-        if passed is not None:
-            by.update(finished_by_later_runs(runs_dir, passed, [mate]))
+        passing = _passing_unit_run(runs_dir, unit_id, mate)
+        if passing is not None:
+            by.update(finished_since_start(runs_dir, passing, [mate]))
     return UnitFinish(by, [t for t in [*tasks, *mates] if t not in by and t not in landed])
 
 
@@ -3567,7 +3600,7 @@ def landed_on_wave_lane(runs_dir: Path, journal: EventJournal) -> list[str]:
 
 
 class RunHold(NamedTuple):
-    """Why an unfinished run is not continued: the run `run_id` completed its task after it
+    """Why an unfinished run is not continued: the run `run_id` completed its task after it started
     (`overtaken`), or `run_id` is the unfinished wave run it waits for. `note` says which run
     completed which task, for an overtaken run."""
 
@@ -3579,11 +3612,11 @@ class RunHold(NamedTuple):
 def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold | None:
     """Which unfinished run may be continued: why the run of `journal` may not, None when it may.
 
-    A run that a later one overtook (`overtaking_run`) is never continued. With `resume`, as for
+    A run that another one overtook (`overtaking_run`) is never continued. With `resume`, as for
     `dop resume`, which continues wave runs and runs outside a wave in one go, a run outside a wave
     also waits while an unfinished wave run of the same workflow file has a unit run that holds its
     task (`_held_by_unit_run`): that unit run may yet complete it. A unit run is overtaken once
-    later runs completed all its unit had left to do (`unit_run_finish`), and never waits. Wave runs
+    other runs completed all its unit had left to do (`unit_run_finish`), and never waits. Wave runs
     and runs of a single-file workflow are never held."""
     state = journal.reconstruct()
     task = state.only_task

@@ -1265,3 +1265,95 @@ def test_a_completed_unit_run_the_wave_had_not_ended_lands_every_task_with_one_g
     assert (end["run_id"], end["landed_tasks"]) == (unit_run, ["T-1", "T-2", "T-3"]), result.output
     assert end["met_criteria"]["T-1"]["ac"] == [1], result.output
     assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-3": "done"}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_kept_task_passed_again_after_another_run_completed_it_is_still_the_units_to_land(tmp_path: Path) -> None:
+    doc = _doc(tmp_path)
+    doc["units"] = {"by": "parent"}
+    doc["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"if test {{{{task.id}}}} = T-0; then test -e {tmp_path}/zero || exit 75; "
+        f"else test -e {tmp_path}/one && exit 0; test -e {tmp_path}/park && exit 75; exit 1; fi",
+        "park_on_exit": 75,
+    }
+    base, _child, args = _layout(tmp_path, doc, "T-0", "T-1")
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["parent_id"] = "P"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    wave_doc = base.read_text(encoding="utf-8")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # the unit run parks on T-0
+    _complete_outside(tmp_path, base, args, "T-0")
+    (tmp_path / "zero").touch()
+    runner.invoke(app, ["resume", *args])  # it passes T-0 after that run, then fails on T-1
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-0"]}
+    base.write_text(wave_doc, encoding="utf-8")
+    _set_status(tmp_path, "T-0", "in_review")
+    _set_status(tmp_path, "T-1", "ready")
+    (tmp_path / "park").touch()
+    runner.invoke(app, ["run", *args])  # the next unit run of P parks on T-1
+    wave = _run_of(tmp_path, "wave")[-1]
+    unit_run = _run_of(tmp_path, "P")[-1]
+    _complete_outside(tmp_path, base, args, "T-1")
+    _set_status(tmp_path, "T-0", "in_review")
+    (tmp_path / "one").touch()
+
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True)
+    result = runner.invoke(app, ["resume", *args])
+
+    assert hold is None
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert "T-0" in _ends(tmp_path, wave)["P"]["landed_tasks"], result.output
+    assert kept_lane_tasks(tmp_path / "runs") == {}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_unit_run_that_passed_a_task_again_after_another_run_completed_it_still_lands_it(tmp_path: Path) -> None:
+    single = _single_doc(tmp_path)
+    single["tasks"] = {"provider": "yaml", "transitions": {"success": {"to": "in_review"}}}
+    doc = _doc(tmp_path)
+    doc["units"] = {"by": "parent"}
+    doc["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test -e {tmp_path}/ok-{{{{task.id}}}} || exit 75",
+        "park_on_exit": 75,
+    }
+    base, _child, args = _layout(tmp_path, single, "T-0", "T-1")
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["parent_id"] = "P"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    runner.invoke(app, ["run", *args, "--only", "T-0"])  # parks
+    _write(base, doc)
+    _set_ready(tmp_path)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # the unit run of P parks on T-0
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    _write(base, single)
+    (tmp_path / "inside").touch()
+    _set_status(tmp_path, "T-0", "ready")
+    runner.invoke(app, ["run", *args, "--only", "T-0"])  # completes the run that parked first
+    _set_ready(tmp_path)
+    (tmp_path / "ok-T-0").touch()
+    runner.invoke(app, ["resume", *args])  # the unit run passes T-0 again and parks on T-1
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-0"]}
+    _complete_outside(tmp_path, base, args, "T-1")
+    _set_status(tmp_path, "T-0", "in_review")
+    (tmp_path / "ok-T-1").touch()
+
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / unit_run), resume=True)
+    result = runner.invoke(app, ["resume", *args])
+
+    assert hold is None
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert _ends(tmp_path, wave)["P"]["landed_tasks"] == ["T-0", "T-1"], result.output
+    assert kept_lane_tasks(tmp_path / "runs") == {}, result.output

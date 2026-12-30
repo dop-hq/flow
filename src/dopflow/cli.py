@@ -2049,7 +2049,7 @@ def _stopped_softly(runs_dir: Path) -> bool:
 @contextlib.contextmanager
 def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
     """When the block ends, name every unfinished run the workflow file started with `extends` that
-    the block did not continue and no other process runs, unit runs only when later runs completed
+    the block did not continue and no other process runs, unit runs only when other runs completed
     what they had left to do."""
     from dopflow.engine import overtaken_unit_runs, unfinished_extends_runs
     from dopflow.journal import RunStartedEvent, run_hold

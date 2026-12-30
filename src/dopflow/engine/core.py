@@ -56,6 +56,7 @@ from dopflow.journal import (
     ConfigChange,
     EventJournal,
     JournalEvent,
+    LandSkippedEvent,
     MetCriteria,
     NodeCompletedEvent,
     NodeStartedEvent,
@@ -931,6 +932,10 @@ class StepEngine(
             if records and not any(ev.ok for ev in records):
                 board_failed.append((item, f"{item.task_id}: board transition parked failed: {records[-1].error}"))
 
+        if ok and unit is None and land is None and (skipped := self.workflow.scheduler.land) is not None:
+            # the task did not reach the base, so this run overtakes no other one
+            reason = f"--no-land: the land flow '{skipped}' is skipped"
+            journal.append(LandSkippedEvent(flow=skipped, reason=reason))
         # the run's duration sums its segments: the ones before this start come from the journal
         prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
         elapsed_ms = prior_ms + int((time.monotonic() - started_monotonic) * 1000)

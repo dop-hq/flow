@@ -163,13 +163,14 @@ Every `run_started` (the first start and each resume) carries:
 A wave run's `run_started` carries `wave_units`, the units of the wave as the intake admitted them, `wave_unit_tasks`, the task IDs of each unit that is not its own one task, and no task.
 The `run_started` of a wave run, a unit run and any other task run carries `worktree`, the name of the folder the run works in, as the workspace provider gave it.
 A unit run's `run_started` carries its task (the first of a unit of several), `unit_tasks`, the task IDs of a unit of several tasks in the order of their passes, `wave_run`, the id of the wave run that started it, and `wave_outputs`, the outputs of the wave steps that ended before its pool, which it reads as its own.
-The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `titles` (the title of each task by its ID), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run, which later runs did not overtake) or `not_started` (the pool does not run it; a `run_id` then names the unit run that later runs overtook, which stays open unless a person closed it, see [Units that later runs completed](#units-that-later-runs-completed), or the unit run of a unit whose task the board no longer holds), and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
+The wave run journals each pool's units (`pool_started`: `node_id`, `units`, `unit_tasks` (the tasks of each unit that is not its own one task), `titles` (the title of each task by its ID), `items`, `order` (`critical-path` or `board`) and `order_source` (`workflow` or `cli`), for a pool over `wave.units` also `intake` (`fixed` or `live`) and `intake_source` (`workflow`, `cli` or `only`), and `kept_out`, each task its `items` named that the intake kept out, as `task` and `reason`), which unit run carries which unit (`unit_run_started`: `node_id`, `unit`, `run_id`, `lane`), each unit's end (`unit_run_ended`: `node_id`, `unit`, `run_id`, `landed`, `landed_tasks` (the unit's tasks that reached the wave lane), `status` as `ok`, `failed`, `parked` (a task of it parked), `closed` (a person closed its unit run, which other runs did not overtake) or `not_started` (the pool does not run it; a `run_id` then names the unit run that other runs overtook, which stays open unless a person closed it, see [Units that other runs completed](#units-that-other-runs-completed), or the unit run of a unit whose task the board no longer holds), and `error`), `pool_order` (`node_id`, `order`, `order_source`) when a resume takes the order from `--order`, `pool_intake` (`node_id`, `intake`) when a resume takes the mode from `--intake-mode`, and each pool's end (`pool_ended`: `node_id`, `landed`, `not_landed`).
 When a unit run parks on an account limit or through an `exec` module's `park_on_exit`, the wave run journals `unit_run_parked`: `node_id`, `unit`, `run_id`, `account`, `until` (when the account frees up, epoch seconds), `wait_seconds`, `reason` (for a non-quota park) and `waits`.
 `waits: true` means the pool waits for that reset and then continues the unit run, which journals another `unit_run_started` with the same `run_id`.
 `waits: false` with an `account` or `until` means the reset lies beyond `policy.wait_for_reset_up_to_min`, so the pool holds the unit and starts no further one; without both, the pool sets the unit aside and goes on with its other units ([scheduler.md](scheduler.md#waves)).
 A held unit whose reset comes within the wait later journals `unit_run_parked` again, with `waits: true`.
 A parked unit run has not ended: it journals `unit_run_parked` instead of `unit_run_ended`, and `unit_run_ended` once the continued run ends.
 A wave run that skips its land flow, because no unit landed or because of `--no-land`, journals `land_skipped` (`flow`, `reason`).
+A run outside a wave journals it too when it ends ok under `--no-land` and its workflow has a land flow.
 A unit run that leaves commits of other work out of its kept lane journals `lane_commits_left_out` (`lane`, `commits`, `refs`, the refs that keep the lane as it stood) before its first node ([scheduler.md](scheduler.md#kept-unit-lanes)).
 A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`, `met_dod`) for each task of a pass that ended ok, and its `run_completed` lists `landed_tasks`, the tasks the land flow landed.
 A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
@@ -297,7 +298,7 @@ A detached wave run forms its units by every `units.by`, as an attached one does
 It checks the setup before it starts the scheduler: a workflow, policy, task board or sandbox that does not load, `units.by` other than `task` in a workflow without a pool, a `--harness` that is not installed, or another scheduler alive on the runs directory exits 1 without starting one.
 It also refuses a workflow with an interactive step that has `on_detached: fail`, and warns for one with `run` or `skip`.
 For `dop resume --detach`, the runs outside a wave count only if the resume continues them, now or once the wave run they wait for ends: the newest such run of each task that no other process runs, each with the workflow it goes on with.
-An older run of the same task, a run another process has in progress and a run that a later one overtook refuse nothing.
+An older run of the same task, a run another process has in progress and a run that another one overtook refuse nothing.
 Without `--detach`, the scheduler runs in the calling process.
 
 ## Intake filters
@@ -499,22 +500,26 @@ flowchart TB
 The exit code is that of the last part that did not end ok.
 Which runs outside a wave may be continued is decided after the wave run, so a resume continues none the wave run just overtook.
 At its end it names every unfinished run of the file that it did not continue: an overtaken run with `dop close`, a waiting run with the wave run it waits for.
-It names a unit run only when later runs completed what it had left to do ([Units that later runs completed](#units-that-later-runs-completed)).
+It names a unit run only when other runs completed what it had left to do ([Units that other runs completed](#units-that-other-runs-completed)).
 A scheduler runs one run of a task at a time, so with two unfinished runs of one task it continues the latest and names the other.
 
 Two rules hold a run of a workflow with `extends` back:
 
-- A run whose task a later run, started from the same file, completed is not continued.
+- A run whose task another run, started from the same file, completed after it started is overtaken and not continued.
+  When that other run started does not matter: what counts is when it brought the task to the base.
+  A run of a task that was done before and set back to `ready` is therefore not overtaken by the earlier completion.
+  A run outside a wave completes its task when it completes ok, unless it skipped its land flow (`--no-land`, journaled as `land_skipped`), as its work then did not reach the base.
   A unit run, also of `units.by: parent` or `label`, completes each task it landed, also from a kept lane and also when it failed or parked a task afterwards (`land_per: task`).
   Once it completed, it also completes each task whose pass ended ok, so never one its `split` left out.
-  It counts once its wave run completed.
-  A unit run you closed completes the tasks whose pass landed (`land_per: task`), unless its wave run also skipped its land flow (`land_skipped`), as nothing of it then reached the base.
-  So does a unit run its wave left open ([Units that later runs completed](#units-that-later-runs-completed)).
+  A unit run that passed a task itself is overtaken for it only by a completion after that pass, as the newer pass has yet to reach the base.
+  What a unit run completes counts when its wave run completes; a wave run that failed, was closed or skipped its land flow (`land_skipped`) brought nothing to the base.
+  A unit run you closed completes the tasks whose pass landed (`land_per: task`), with those of the kept lane its landings carried along.
+  So does a unit run its wave left open ([Units that other runs completed](#units-that-other-runs-completed)).
   `dop run` starts a new run of the task instead, `dop run --only <task> --run-id <run-id>` refuses the overtaken one, `dop plan` previews no resume of it and `dop resume` takes no settings from it.
 - A unit run of an unfinished wave may yet complete the task of a run outside the wave.
   `dop resume` therefore does not continue that run while an unfinished wave run of the same file has a unit run that holds its task, and takes no settings from it.
-  An open or completed unit run holds the tasks of its unit, without those its `split` left out, and those on its unit's kept lane; a failed or parked one holds what it landed, and a closed one the tasks whose pass landed.
-  A unit run its wave leaves out, as later runs completed its tasks, holds only what it landed.
+  An open or completed unit run holds the tasks of its unit, without those its `split` left out, and those on its unit's kept lane; a failed or parked one holds what it landed, and a closed one the tasks whose pass landed, with those of the kept lane its landings carried along.
+  A unit run its wave leaves out, as other runs completed its tasks, holds only what it landed.
   The run waits until that wave run completes or is closed, and is continued then unless the unit run overtook it.
   This rule is one of `dop resume` alone: while the file declares the name the run started with and no pool, `dop run` continues the run and `dop plan` previews that, also while the wave run is unfinished.
 
@@ -633,7 +638,7 @@ flowchart TB
     E -->|yes| K["skipped, result from the wave journal"]
     E -->|no| R{"its unit run's own journal"}
     R -->|"completed, failed, parked"| K2["skipped, result from that journal"]
-    R -->|"closed or interrupted"| L{"later runs completed all its tasks?"}
+    R -->|"closed or interrupted"| L{"other runs completed all its tasks?"}
     L -->|"no, unit run closed"| C["not landed, task gets failure"]
     R -->|"no unit run started"| L
     L -->|yes| O["left out, not_started"]
@@ -648,8 +653,8 @@ Per unit of a pool that had started:
 
 - A unit with a `unit_run_ended` in the wave journal is skipped with that result.
 - A unit run that ended without it, because the wave stopped first, is read from its own journal: `completed` lands on the wave lane, `failed` and `parked` (its task parked) do not.
-- A unit run you closed with `dop close <unit run id>` counts as not landed, its unit ends with status `closed`, and the task it stopped at gets the `failure` transition, unless later runs completed all its unit had left to do ([Units that later runs completed](#units-that-later-runs-completed)).
-  In a unit of several tasks, a task that a later run completed gets no `failure`.
+- A unit run you closed with `dop close <unit run id>` counts as not landed, its unit ends with status `closed`, and the task it stopped at gets the `failure` transition, unless other runs completed all its unit had left to do ([Units that other runs completed](#units-that-other-runs-completed)).
+  In a unit of several tasks, a task that another run completed gets no `failure`.
   The tasks whose pass it had landed on the wave lane (`land_per: task`) are the unit's `landed_tasks`, with the tasks of the kept lane those landings carried along, and the wave lands them.
   When every task it stopped short of had landed, no task gets `failure`.
   A unit whose task the board no longer holds ends `not_started`, and what its unit run had landed still lands with the wave.
@@ -658,11 +663,11 @@ Per unit of a pool that had started:
 - A unit that had not started starts under the start rule, and a unit whose dependency did not land does not start.
 - A unit run the pool set aside (parked without an account limit) continues after the pool's other units ([scheduler.md](scheduler.md#waves)).
 
-### Units that later runs completed
+### Units that other runs completed
 
-A resume of a wave run of a workflow with `extends` leaves a unit out when later runs, started from the same file, completed all it had left to do, whether its unit run is interrupted, you closed it or it never started one, also in a pool that had not started.
-A later run completes a task as under [Resuming a workflow with `extends`](#resuming-a-workflow-with-extends).
-For an interrupted or closed unit run, the runs since it started count; for a unit without one, the runs since the wave run started, and for a unit the pool took in later (`pool_unit_added`), only the runs since then.
+A resume of a wave run of a workflow with `extends` leaves a unit out when other runs, started from the same file, completed all it had left to do, whether its unit run is interrupted, you closed it or it never started one, also in a pool that had not started.
+Another run completes a task as under [Resuming a workflow with `extends`](#resuming-a-workflow-with-extends).
+For an interrupted or closed unit run, what completed after it started counts; for a unit without one, what completed after the wave run started, and for a unit the pool took in later (`pool_unit_added`), only what completed after that.
 
 - The unit ends `not_started`, and its `error` names each run that completed its tasks.
 - Its interrupted unit run stays open: the `error` names `dop close <unit run id>`, and so does the end of every `dop resume` until you close it.
@@ -672,9 +677,9 @@ For an interrupted or closed unit run, the runs since it started count; for a un
   A unit that depends on a task of the unit that did not land on the wave lane does not start.
 - A pool with `intake: live` does not take the unit back by itself, though the board may admit its tasks; `dop wave refresh` does.
 
-A unit of several tasks is left out only when each task was completed by a later run or had already landed on the wave lane, without those its `split` left out.
+A unit of several tasks is left out only when each task was completed by another run or had already landed on the wave lane, without those its `split` left out.
 With `units.by: parent`, `label` or `chain`, the tasks on the unit's kept lane, passed in an earlier unit run and neither on the base nor on this wave's lane, count among them for a unit without a unit run and for an interrupted unit run its wave can still continue: the unit runs and lands them.
-For such a kept-lane task, the runs since the newest unit run that passed it count, also those before the current unit run or wave run.
+For such a kept-lane task, what completed after the newest pass of it counts, also before the current unit run or wave run started.
 A closed unit run lands nothing more, and neither does one whose wave run is over or has ended its unit, so kept-lane tasks do not count for them.
 Else it runs as before, and the resume warns which runs completed which of its tasks.
 

@@ -135,7 +135,7 @@ def unfinished_extends_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[E
 
 def overtaken_unit_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[EventJournal, RunState]]:
     """The interrupted unit runs started from `workflow_path` with `extends` that no wave continues,
-    as later runs completed what they had left to do (`run_hold`), oldest first. Each stays open
+    as other runs completed what they had left to do (`run_hold`), oldest first. Each stays open
     until `dop close`."""
     target = str(workflow_path.resolve())
     found: list[tuple[EventJournal, RunState]] = []
@@ -215,7 +215,7 @@ def runs_left_to_resume(runs_dir: Path, workflow_path: Path, *, name: str, is_wa
     to `dop resume`, oldest first: the file, which now declares `name` and a pool or not
     (`is_wave`), no longer has the name or mode they started with. A wave run of a file that still
     has a pool is left out, as `dop run` continues it or refuses to start a wave beside it, and so
-    is a run another process runs now or a later run overtook (`run_hold`)."""
+    is a run another process runs now or another run overtook (`run_hold`)."""
     left = [
         journal.run_id
         for journal, state in unfinished_extends_runs(runs_dir, workflow_path)

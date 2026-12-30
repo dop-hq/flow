@@ -34,8 +34,8 @@ evaluates its `items:` again only if it had not, and one with `intake: live` goe
 the intake admits: a unit run that ended is skipped and read from its
 journal, a closed one counts as not landed and the task it stopped at gets `failure`, while the tasks
 its landings brought to the wave lane land with the wave, an interrupted one continues
-with its sessions, and a unit that had not started starts. A unit that later runs completed is left
-out instead, also when its unit run is closed.
+with its sessions, and a unit that had not started starts. A unit that other runs completed since it
+started is left out instead, also when its unit run is closed.
 
 While a wave runs, `<runs-dir>/scheduler.json` names it and its unit runs; `dop status` reads it.
 """
@@ -1139,7 +1139,7 @@ class WaveMixin(EngineHost):
                 end(result)
 
         resume_runs: dict[str, str] = {}  # interrupted unit runs the pool continues, by unit
-        # units left out as later runs of the workflow file completed them: only a refresh takes them back
+        # units left out as other runs of the workflow file completed them: only a refresh takes them back
         overtaken: set[str] = set()
         # when the pool took in each unit added after its start: only runs since then count for it
         added_at = {
@@ -1149,8 +1149,8 @@ class WaveMixin(EngineHost):
         }
 
         def finish_of(unit_id: str, unit_run: str | None) -> UnitFinish:
-            """What later runs completed of the unit: of its unit run `unit_run`, else of a unit
-            that started none, since the wave run started. Both count the tasks on the unit's kept
+            """What other runs completed of the unit: of its unit run `unit_run`, else of a unit
+            that started none, after the wave run started. Both count the tasks on the unit's kept
             lane as the unit's to land."""
             if unit_run is not None:
                 unit_journal = EventJournal(self.runs_dir / unit_run)
@@ -1166,7 +1166,7 @@ class WaveMixin(EngineHost):
             )
 
         def leave_out(unit_id: str, unit_run: str | None, finish: UnitFinish) -> None:
-            """End a unit of a continued wave without running it, as later runs completed it; an
+            """End a unit of a continued wave without running it, as other runs completed it; an
             interrupted unit run stays open until `dop close`, and what it landed on the wave lane
             stays landed."""
             overtaken.add(unit_id)
@@ -1412,7 +1412,7 @@ class WaveMixin(EngineHost):
             ended = {u: unit_tasks.get(u, [u]) for u in units if u in not_landed}
             # a unit that comes back by itself needs a board change since it ended; "" is no task
             waits = {u: "" for u in stopped if source == "intake" and u not in released}
-            if source == "intake":  # the board may still admit what a later run completed
+            if source == "intake":  # the board may still admit what another run completed
                 waits.update(dict.fromkeys(overtaken, ""))
             found = units_to_take_back(
                 ended,
@@ -1686,7 +1686,7 @@ class WaveMixin(EngineHost):
 
     def _unit_end_from_journal(self, run: LiveRun, step: StepSpec, tasks: list[Task], run_id: str) -> UnitEnd | None:
         """How the unit run `run_id` of the unit of `tasks` ended, read from its own journal, or None
-        when the pool decides about it: it is interrupted, or a person closed it and later runs
+        when the pool decides about it: it is interrupted, or a person closed it and other runs
         completed all its unit had left to do (`unit_run_finish`). Any other unit run a person closed
         counts as not landed, and the task it stopped at gets `failure` (`_stopped_at`)."""
         journal = EventJournal(self.runs_dir / run_id)
@@ -1740,7 +1740,7 @@ class WaveMixin(EngineHost):
     @staticmethod
     def _stopped_at(journal: EventJournal, tasks: list[Task], completed: Collection[str]) -> Task:
         """The task a closed unit run was working on: the first whose pass did not end ok, else the
-        last, of the tasks not in `completed`, those later runs completed."""
+        last, of the tasks not in `completed`, those other runs completed."""
         done = set(journal.reconstruct().passed_tasks)
         open_tasks = [t for t in tasks if t.id not in completed] or tasks
         return next((t for t in open_tasks if t.id not in done), open_tasks[-1])
