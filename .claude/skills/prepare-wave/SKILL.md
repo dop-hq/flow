@@ -63,21 +63,22 @@ Do not maintain a separate checklist here; follow the manual's definition and an
    - **Label changes:** apply `security` and `tier:*` updates with `--add-label` and `--remove-label` (never `--label` or `--clear-labels`).
      Every label the skill sets, changes or removes gets a comment on the task naming the label change and its reason so the operator sees every edit and can revert it:
      ```bash
-     BACKLOG_CWD=<board path> backlog task edit <id> --add-label security --comment "Added label security: <reason>" --comment-author prepare-wave
-     BACKLOG_CWD=<board path> backlog task edit <id> --remove-label tier:mechanical --add-label tier:standard --comment "Changed label tier:mechanical -> tier:standard: <reason>" --comment-author prepare-wave
-     BACKLOG_CWD=<board path> backlog task edit <id> --remove-label security --comment "Removed label security: <reason>" --comment-author prepare-wave
+     BACKLOG_CWD=<board path> backlog task edit <id> --add-label security --comment "Added label security: <reason>" --author prepare-wave
+     BACKLOG_CWD=<board path> backlog task edit <id> --remove-label tier:mechanical --add-label tier:standard --comment "Changed label tier:mechanical -> tier:standard: <reason>" --author prepare-wave
+     BACKLOG_CWD=<board path> backlog task edit <id> --remove-label security --comment "Removed label security: <reason>" --author prepare-wave
      ```
      When a task has more than one label change, pass a `--comment` for each label change (or list every label change with its own reason in the comment).
    - **Non-dispatch-ready tasks:** leave dispatch-ready tasks in `Ready`.
      For each task that is not dispatch-ready, move it back to `To Do` and append a comment listing every reason:
      ```bash
-     BACKLOG_CWD=<board path> backlog task edit <id> --status "To Do" --comment "<reasons>" --comment-author prepare-wave
+     BACKLOG_CWD=<board path> backlog task edit <id> --status "To Do" --comment "<reasons>" --author prepare-wave
      ```
    - **Rulings:** record each ruling the operator gives on an open point as a note on that task, starting with `Ruling:` and naming the point, never as a comment:
      ```bash
      BACKLOG_CWD=<board path> backlog task edit <id> --append-notes "Ruling: open point <n> (<topic>): <ruling>"
      ```
    - Avoid standalone `---` lines inside `--comment` (Backlog.md reserves them).
+   - `--author` names the comment's author as of Backlog.md 2.1; a CLI that refuses it as an unknown option takes `--comment-author` instead.
    - Skip board writes only when the operator explicitly asks for a dry run.
 
 5. **Report every Ready task.**

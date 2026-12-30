@@ -108,7 +108,7 @@ Open files fast with Ctrl+K.
         "TASK-0042",
         "--comment",
         "line1\n- - -\nline2",
-        "--comment-author",
+        "--author",
         "dopflow",
     ]
 
@@ -918,3 +918,130 @@ def test_list_done_tasks_reads_completed_and_archived_done_tasks_and_leaves_list
     assert [t.id for t in done.tasks] == ["TASK-2", "TASK-3"]
     assert done.unread == 1
     assert [t.id for t in provider.list_tasks()] == ["TASK-1"]
+
+
+_AUTHOR_OPTIONS = ("--author", "--comment-author")
+
+
+class _AuthorCli:
+    """`backlog task edit` of a CLI that knows one of the two author options: `--author` as of 2.1,
+    `--comment-author` before it."""
+
+    def __init__(self, option: str) -> None:
+        self.option = option
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: Sequence[str], cwd: Path) -> str:
+        self.calls.append(list(args))
+        for other in _AUTHOR_OPTIONS:
+            if other != self.option and other in args:
+                raise BacklogError(
+                    f"backlog task edit TASK-1 failed: error: unknown option '{other}'\nNo changes were applied."
+                )
+        return ""
+
+
+@pytest.mark.parametrize("option", _AUTHOR_OPTIONS)
+def test_add_comment_names_the_author_with_the_option_the_cli_has(tmp_path: Path, option: str) -> None:
+    cli = _AuthorCli(option)
+    provider = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("Ready", [])}), rules=FakeStatusRule(), command=cli)
+
+    provider.add_comment("TASK-1", "a")
+    provider.add_comment("TASK-1", "b")
+
+    accepted = [c for c in cli.calls if option in c]
+    assert accepted == [["task", "edit", "TASK-1", "--comment", body, option, "dopflow"] for body in ("a", "b")]
+    assert len(cli.calls) <= 3  # the refusal is met once, then the option is known
+    assert provider.get_task("TASK-1").meta["comments"] == ["a", "b"]
+
+
+def test_add_comment_follows_a_cli_that_is_replaced_while_the_provider_lives(tmp_path: Path) -> None:
+    cli = _AuthorCli("--comment-author")
+    provider = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("Ready", [])}), rules=FakeStatusRule(), command=cli)
+    provider.add_comment("TASK-1", "a")
+    cli.option = "--author"
+    provider.add_comment("TASK-1", "b")
+    assert cli.calls[-1] == ["task", "edit", "TASK-1", "--comment", "b", "--author", "dopflow"]
+
+
+@pytest.mark.parametrize("option", _AUTHOR_OPTIONS)
+def test_add_comment_raises_another_refusal_with_the_message_of_the_cli(tmp_path: Path, option: str) -> None:
+    cli = _AuthorCli(option)
+
+    def refusing(args: Sequence[str], cwd: Path) -> str:
+        cli(args, cwd)
+        raise BacklogError("backlog task edit TASK-1 failed: the record is locked")
+
+    provider = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("Ready", [])}), rules=FakeStatusRule(), command=refusing)
+    with pytest.raises(BacklogError, match="the record is locked"):
+        provider.add_comment("TASK-1", "a")
+    assert "comments" not in provider.get_task("TASK-1").meta
+
+
+def test_add_comment_raises_when_the_cli_has_neither_author_option(tmp_path: Path) -> None:
+    cli = _AuthorCli("--other")
+    provider = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("Ready", [])}), rules=FakeStatusRule(), command=cli)
+    with pytest.raises(BacklogError, match="unknown option"):
+        provider.add_comment("TASK-1", "a")
+    assert len(cli.calls) == 2
+
+
+_UNMET = (
+    "backlog task edit TASK-1 failed: Unchecked acceptance criteria: 1. "
+    "Check them with --check-ac 1 or use --force to finish anyway.\nNo changes were applied."
+)
+
+
+class _Unmet:
+    """`backlog task edit` on a task with an unchecked criterion: a final status needs `--force`.
+    With a `holder`, the assignment is guarded first."""
+
+    def __init__(self, holder: str | None = None) -> None:
+        self.holder = holder
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: Sequence[str], cwd: Path) -> str:
+        self.calls.append(list(args))
+        if self.holder and "-a" in args and "--take-over" not in args:
+            raise BacklogError(
+                f"backlog task edit TASK-1 failed: TASK-1 is assigned to {self.holder}. "
+                f"Repeat this command with --take-over {_REVISION} to confirm."
+            )
+        if "Done" in args and "--force" not in args:
+            raise BacklogError(_UNMET)
+        return ""
+
+
+def test_set_status_done_forces_past_unmet_criteria_and_checks_none(tmp_path: Path) -> None:
+    cli = _Unmet()
+    provider = BacklogMdProvider(_board(tmp_path, {"TASK-1": ("In Review", [])}), rules=FakeStatusRule(), command=cli)
+
+    provider.set_status("TASK-1", "done", note="landed")
+
+    edit = ["task", "edit", "TASK-1", "-s", "Done", "--append-notes", "landed"]
+    assert cli.calls == [edit, [*edit, "--force"]]
+    assert provider.get_task("TASK-1").status == "done"
+
+
+def test_set_status_done_takes_over_and_forces(tmp_path: Path) -> None:
+    _assigned(tmp_path, "In Review", "@a")
+    cli = _Unmet(holder="@a")
+    provider = BacklogMdProvider(tmp_path, rules=FakeStatusRule(), command=cli)
+
+    provider.set_status("TASK-1", "done", owner="b")
+
+    assert cli.calls[-1][-3:] == ["--take-over", _REVISION, "--force"]
+    assert len(cli.calls) == 3
+
+
+def test_a_refused_final_status_raises_for_a_transition_that_is_not_done(tmp_path: Path) -> None:
+    cli = _Unmet()
+    provider = BacklogMdProvider(
+        _board(tmp_path, {"TASK-1": ("In Progress", [])}),
+        rules=FakeStatusRule(),
+        command=cli,
+        status_map={"in_review": "Done", "done": "Closed"},
+    )
+    with pytest.raises(BacklogError, match="use --force"):
+        provider.set_status("TASK-1", "in_review")
+    assert len(cli.calls) == 1

@@ -121,7 +121,7 @@ def test_prepare_wave_comments_every_label_change_with_reason() -> None:
     _, body = _read_skill()
     lower = body.lower()
     assert "--comment" in body
-    assert "--comment-author prepare-wave" in body
+    assert "--author prepare-wave" in body
     assert "revert" in lower
     assert "set" in lower and "change" in lower and "remove" in lower
     assert re.search(r"every label.*comment|comment.*every label", lower) is not None

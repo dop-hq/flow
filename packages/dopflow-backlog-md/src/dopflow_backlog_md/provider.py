@@ -63,6 +63,12 @@ def _load_yaml(text: str) -> Any:
 _TAKE_OVER = re.compile(r"--take-over (\w+)")
 """The revision Backlog.md names when it guards an existing assignment against `-a`."""
 
+_UNMET_REFUSAL = "use --force to finish"
+"""How Backlog.md refuses a final status while a criterion or definition-of-done item is unchecked."""
+
+_AUTHOR_OPTIONS = ("--author", "--comment-author")
+"""The option that names a comment's author: Backlog.md 2.1 has the first, earlier versions the second."""
+
 
 def _holders(task: Task) -> set[str]:
     """The assignees of `task` without the leading `@`, which a board file may leave out."""
@@ -412,6 +418,8 @@ class BacklogMdProvider:
         self.blocked_label = blocked_label
         self.rules: StatusRule = rules
         self.comment_author = comment_author
+        self._author_option = _AUTHOR_OPTIONS[0]
+        """The one of `_AUTHOR_OPTIONS` the CLI did not refuse last."""
         self.capabilities: set[str] = {"can_create", "can_sync", "can_comment", "can_claim", "can_check_criteria"}
         if not check_criteria:
             # the setting is off: the provider no longer declares the capability, so the engine never asks
@@ -578,19 +586,27 @@ class BacklogMdProvider:
                 f"it is {board.meta['status_raw']!r} and assigned to {holders}"
             ) from refusal
 
-    def _edit(self, task_id: str, *args: str) -> str:
-        """Run `backlog task edit`. Backlog.md 2.0 refuses `-a` on a task that has an assignee and names
-        a revision; the call repeats with it while the task is as dopflow last read it."""
+    def _edit(self, task_id: str, *args: str, force_unmet: bool = False) -> str:
+        """Run `backlog task edit` and repeat it with the confirmation the CLI asks for.
+
+        Backlog.md 2.0 refuses `-a` on a task that has an assignee and names a revision; the call
+        repeats with it while the task is as dopflow last read it. With `force_unmet`, a final status
+        refused for unchecked items repeats with `--force`, which leaves them unchecked."""
         task = self.get_task(task_id)
         call = ["task", "edit", task_id, *args]
-        try:
-            out = self.command(call, self.root)
-        except BacklogError as exc:
-            guard = _TAKE_OVER.search(str(exc))
-            if guard is None or "-a" not in args:
-                raise
-            self._check_unchanged(task, exc)
-            out = self.command([*call, "--take-over", guard.group(1)], self.root)
+        while True:
+            try:
+                out = self.command(call, self.root)
+                break
+            except BacklogError as exc:
+                guard = _TAKE_OVER.search(str(exc))
+                if guard is not None and "-a" in args and "--take-over" not in call:
+                    self._check_unchanged(task, exc)
+                    call += ["--take-over", guard.group(1)]
+                elif force_unmet and _UNMET_REFUSAL in str(exc) and "--force" not in call:
+                    call.append("--force")
+                else:
+                    raise
         self._mark_written(task)
         return out
 
@@ -639,7 +655,8 @@ class BacklogMdProvider:
             note = _takeover_note(note, task.meta.get("assignees") or [], assignee)
         if note:
             args += ["--append-notes", note]
-        self._edit(task.id, *args)
+        # the workflow decides that the task is done, whether or not every item is checked
+        self._edit(task.id, *args, force_unmet=status == "done")
         task.status = status
         if assignee:
             task.meta["assignees"] = [assignee]
@@ -667,7 +684,14 @@ class BacklogMdProvider:
         task = self.get_task(task_id)
         # Backlog reserves standalone `---` lines inside comments.
         safe = "\n".join("- - -" if ln.strip() == "---" else ln for ln in body.splitlines())
-        self._edit(task.id, "--comment", safe, "--comment-author", self.comment_author)
+        try:
+            self._edit(task.id, "--comment", safe, self._author_option, self.comment_author)
+        except BacklogError as exc:
+            if f"unknown option '{self._author_option}'" not in str(exc):
+                raise
+            other = _AUTHOR_OPTIONS[1 - _AUTHOR_OPTIONS.index(self._author_option)]
+            self._edit(task.id, "--comment", safe, other, self.comment_author)
+            self._author_option = other
         task.meta.setdefault("comments", []).append(safe)
 
     def append_note(self, task_id: str, body: str) -> None:

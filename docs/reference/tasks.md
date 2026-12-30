@@ -54,6 +54,7 @@ A provider declares capabilities:
 
 backlog-md reads a task's tier from a `tier:<tier>` label, else from a `Tier: <tier>` line in the implementation plan.
 It reads a task's `paths` from the implementation plan.
+It posts a comment with the author `dopflow`, through `backlog task edit --author`, or `--comment-author` where the CLI refuses `--author` as an unknown option (Backlog.md before 2.1).
 It passes a task's references (the front matter list `references`, written with `backlog task create --ref`) through as `Task.meta['references']`, an empty list without any.
 dopflow reads no key of `meta`: `run_started` journals it whole, and `dop audit` shows it ([runs.md](runs.md#the-journal)).
 Both `yaml` and `backlog-md` store `runs` (the run IDs that ran the task, oldest first) on the task file through `TaskProvider.record_run`, so a new run reads only the latest earlier run's journal.
@@ -96,6 +97,11 @@ backlog-md reads To Do and any board status `status_map` does not name as `todo`
 A task reads `blocked` when its status maps to `blocked`, or when it carries `tasks.blocked_label` and is not `done`.
 `blocked` has no default mapping.
 Writing `blocked` sets the mapped status, else adds the label, else fails naming both settings.
+
+Backlog.md refuses its final status on a task with an unchecked acceptance criterion, and as of 2.1 also with an unchecked definition-of-done item.
+A transition to `done` is the workflow's decision, so backlog-md then repeats the edit with `--force`.
+The task moves and the unmet items stay unchecked.
+A refusal of the final status on a write of any other canonical status fails with the message of the CLI.
 
 ## Intake
 
