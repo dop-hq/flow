@@ -295,6 +295,15 @@ DIFF_OUTPUTS = sorted(k for k in ENGINE_DEFINED_OUTPUTS if k.startswith("diff.")
 """Outputs a node may declare for the `diff` section when the workspace provider has no `diff_stats`."""
 
 
+def _quoted_block(text: str) -> str:
+    """`text` as a Markdown code block it cannot end: its `~` fence is longer than any run of `~`
+    in the text."""
+    longest = max((len(run) for run in re.findall(r"~+", text)), default=0)
+    fence = "~" * max(4, longest + 1)
+    body = text.rstrip("\r\n")
+    return f"{fence}\n{body}\n{fence}"
+
+
 def _delivered(outputs: dict[str, Any]) -> dict[str, Any]:
     """The declared outputs delivered so far, as the context seeds them: without the engine-owned
     keys (`failure.*`, the `diff.*` figures, `task.park`), each deprecated output also under the
@@ -341,7 +350,11 @@ def _task_context(
                 **{m: [] for m in modules},
                 **(journal.snapshots(task.id) if journal and task else {}),
             },
-            "failure": {"node": outputs.get("failure.node", ""), "error": outputs.get("failure.error", "")},
+            "failure": {
+                "node": outputs.get("failure.node", ""),
+                "error": outputs.get("failure.error", ""),
+                "quoted": _quoted_block(outputs.get("failure.error", "")),
+            },
             "diff": {
                 **{k.split(".", 1)[1]: outputs[k] for k in DIFF_OUTPUTS if k in outputs},
                 "touches_tests": bool(outputs.get("diff.touches_tests", False)),

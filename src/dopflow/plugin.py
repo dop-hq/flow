@@ -28,6 +28,9 @@ Each adapter kind and what it implements:
   `notifiers`; it receives `RoundStarted`, `UnitEnded`, `VerifyResults`, `RoundEnded` and `RunLanded`
   (`NotifierEvent`).
 
+`read_only_git(args, cwd)` runs a git command that reads, such as a diff or a log, and starts no program
+the git configuration names: a workspace provider shows a lane through it.
+
 `resolve_runs_dir(repo, policy_path)` is the runs directory `paths.runs` of the policy file sets for
 `repo`: a companion that reads run journals finds them where `dop` writes them. A companion that
 shows runs reads them through `read_wave`, `read_run`, `read_attempt_prompt` and `read_attempt_log`
@@ -54,6 +57,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from dopflow.git_read import read_only_git
 from dopflow.harnesses.base import (
     MAX_ARGUMENT_BYTES,
     TIER_EFFORTS,
@@ -274,6 +278,7 @@ __all__ = [
     "read_events",
     "read_experiments",
     "read_journaled_workflow",
+    "read_only_git",
     "read_report",
     "read_run",
     "read_wave",

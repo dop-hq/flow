@@ -146,8 +146,8 @@ The engine runs a local broker on a private Unix domain socket exposed to each a
 The session looks up what the board already holds before it creates a task or asks a question:
 
 ```bash
-"$DOP_BIN" board search auth schema   # ID, status and title of the matching tasks
-"$DOP_BIN" board show TASK-42         # description, criteria and rulings of one
+"$DOP_BIN" board search auth schema   # ID, status, labels and title of the matching tasks
+"$DOP_BIN" board show TASK-42         # labels, description, criteria, rulings and signed notes of one
 ```
 
 Both are reads: they journal nothing and work from a `read-only` node ([Agent board channel](../reference/tasks.md#agent-board-channel)).

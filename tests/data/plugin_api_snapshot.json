@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.15",
+  "contract_version": "4.16",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -3063,6 +3063,10 @@
     "read_journaled_workflow": {
       "kind": "function",
       "signature": "def (runs_dir: Path, run_id: str, policy_path: Path | None = None) -> WorkflowFileRead | None"
+    },
+    "read_only_git": {
+      "kind": "function",
+      "signature": "def (args: Sequence[str], cwd: Path, *, env: Mapping[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]"
     },
     "read_report": {
       "kind": "function",

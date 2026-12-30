@@ -839,7 +839,7 @@ def test_dopflow_yaml_gates_the_base_checkout_after_the_merge_without_writing_a_
     repair = wf.modules["repair"]
     assert repair.type == "agent" and repair.access == "worktree-write"
     prompt = (REPO / (repair.prompt or "")).read_text(encoding="utf-8")
-    assert "{{failure.error}}" in prompt and "{{repair.findings}}" in prompt
+    assert "{{failure.quoted}}" in prompt and "{{repair.findings}}" in prompt
     # the repair's review sees only the repair and leaves the build review's criteria alone
     repair_review = wf.modules["repair-review"]
     assert repair_review.access == "read-only" and repair_review.outputs == ["repair.findings"]
@@ -1015,7 +1015,7 @@ def test_dopflow_yaml_repairs_a_lane_whose_gate_fails_after_a_clean_rebase() -> 
     assert repair.type == "agent" and repair.access == "worktree-write"
     assert repair.requires == "llm(task:standard)"
     prompt = (REPO / (repair.prompt or "")).read_text(encoding="utf-8")
-    for part in ("{{failure.node}}", "{{failure.error}}"):
+    for part in ("{{failure.node}}", "{{failure.quoted}}"):
         assert part in prompt
     assert "without a textual conflict" in prompt
     assert "git log $(git merge-base {{lane.branch}}@{1} {{base.ref}})..{{base.ref}}" in prompt

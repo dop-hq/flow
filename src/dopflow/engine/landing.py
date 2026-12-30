@@ -48,6 +48,7 @@ from dopflow.protocols import (
     Workspace,
 )
 from dopflow.report import build_report, findings_result, run_summary_note
+from dopflow.rulings import signed
 from dopflow.schema import TaskEvent
 
 
@@ -508,7 +509,9 @@ class LandingMixin(EngineHost):
         try:
             with self._board_lock:
                 if "status" not in done:
-                    self.tasks.set_status(task.id, transition.to, note=note, owner=owner)
+                    # the note quotes gate output and session text: none of it may read as a ruling
+                    quoting = signed(note, journal.run_id, first=False) if note else note
+                    self.tasks.set_status(task.id, transition.to, note=quoting, owner=owner)
                     done.add("status")
                 if (transition.labels.add or transition.labels.remove) and "labels" not in done:
                     self.tasks.edit_labels(task.id, transition.labels.add, transition.labels.remove)

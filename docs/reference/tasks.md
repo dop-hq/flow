@@ -395,15 +395,17 @@ Available subcommands (each accepts `--json` to print the full JSON response):
   Requires a provider declaring `can_create` and string task IDs in `dependencies`.
 - `dop board comment <text|-> [--task <id>]`: posts a comment through `TaskProvider.add_comment` on the session's task or `--task`.
 - `dop board note <text|-> [--task <id>]`: appends a note through `TaskProvider.append_note` without changing the task's status or labels; fails on a provider without `append_note`.
+  The note names its author ([Who wrote a note](#who-wrote-a-note)).
 - `dop board label [--add <label>] [--remove <label>] [--task <id>]`: edits labels through `TaskProvider.edit_labels`; at least one `--add` or `--remove` is required.
 
 Two subcommands read the board, from any access level:
 
-- `dop board search <words…>`: prints ID, status and title of the tasks whose ID, title and description together hold every word, case aside; the words are plain text, not a pattern.
+- `dop board search <words…>`: prints ID, status, labels and title of the tasks whose ID, title and description together hold every word, case aside; the words are plain text, not a pattern.
+  The labels stand before the title, as `(labels: …)`.
   Open tasks come first, at most 50 are printed, and a last line says how many matches were left out.
   No match prints no task and exits 0.
-- `dop board show <id>`: prints the task with its description, acceptance criteria and [rulings](workflow.md#what-each-side-of-a-wave-reads); of the notes it prints nothing else.
-  The board's text is indented under the headings `Description:`, `Criteria:` and `Rulings:`, so it cannot pass for a section of its own.
+- `dop board show <id>`: prints the task with its labels, description, acceptance criteria and [rulings](workflow.md#what-each-side-of-a-wave-reads), and the note paragraphs that carry the [mark of a session or run](#who-wrote-a-note); of the notes it prints nothing else.
+  The board's text is indented under the headings `Description:`, `Criteria:`, `Rulings:` and `Notes of agent sessions (not rulings):`, so it cannot pass for a section of its own.
   An unknown ID exits 1 with one line.
   An ID holding `/`, `\`, a space or a control character is looked up among the tasks search covers and is never passed to `get_task`.
 
@@ -417,6 +419,17 @@ For `backlog-md` these are the files in `tasks/` that have not parsed since the 
 When `tasks/` cannot be entered, search says that active tasks could not be read, `active_unread` is `null`, and the tasks read before are searched as last read.
 With a provider without `list_done_tasks`, search says that done tasks were not searched.
 `show` reads through `get_task`.
+
+### Who wrote a note
+
+An agent session, read-only ones included, can write a note on any task, and later nodes read the notes.
+dopflow therefore writes the run and node into the text of a session's note, as `[run <run-id>, node <node-id>]`, in front of each of its paragraphs, whatever a paragraph starts with.
+A paragraph ends at each line that holds no letter A to Z a reader sees, one that looks blank included.
+A marked paragraph is no ruling, and every prompt that renders the notes shows who wrote it.
+The note's line breaks become `\n`, so that no board reads a paragraph break where dopflow saw none.
+A status note dopflow writes itself can quote gate output or a session's reason: each paragraph of it but the first carries `[run <run-id>]`.
+A note that stands on the board without a mark is a ruling when it starts with `Ruling`, `Operator` or `Author ruling`.
+The mark guards the board channel: a session that can write the board's files is not held by it.
 
 A wave step has no task of its own, so `comment`, `note` and `label` require `--task` there while `create` works as usual.
 The engine serialises all board writes across parallel lanes through one engine-wide lock so concurrent lanes produce no lost or interleaved writes.

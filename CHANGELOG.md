@@ -8,6 +8,11 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dopflow.plugin` exports `read_only_git`, a git call for reading that starts no program the git configuration names, which `git-worktree` uses for `dop diff` and the `diff.*` figures.
+  `CONTRACT_VERSION` is `4.16` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.15` keep loading.
+  Migration: none. With a filter such as Git LFS, `dop diff` and the `diff.*` figures read a changed file as it lies in the lane.
+- `{{failure.quoted}}` gives the error of a failed node as a code block the error cannot end, and the shipped prompts use it.
+  Migration: replace `{{failure.error}}` between fences of a prompt of your own with `{{failure.quoted}}`.
 - `WorkspaceProvider` gains the optional `has_lane(lane)`, which says whether a lane exists, and `git-worktree` implements it: the lane is its branch.
   A wave counts a task as held by a kept unit lane only while that lane exists: for a removed one it journals `kept_lane_gone`, warns with the tasks and leaves their board status as it is.
   `CONTRACT_VERSION` is `4.15` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.14` keep loading.

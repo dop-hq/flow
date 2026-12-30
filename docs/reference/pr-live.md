@@ -61,6 +61,10 @@ The state of the round is kept in `<runs dir>/<run id>/pr-live.json`, so a resum
 - the last verify result, with its criteria and open findings;
 - one row per unit: landed, parked or failed, review rounds, and the reason a unit parked or failed.
 
+The section names paths of the machine that runs the wave, and with them normally the account name.
+The run folder is one, and a reason can hold others, such as a lane that is gone or a prompt file that cannot be read.
+Whoever can read the pull request reads them, which on a public repository is everyone.
+
 ## Unsuccessful round
 
 Only a `RoundEnded` that is not ok (the wave itself failed or was aborted) marks the PR red. A red `VerifyResults` of one unit never does. The notifier does three things through the forge command:

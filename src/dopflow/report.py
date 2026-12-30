@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from dopflow.feedback import FeedbackFile, summarize
+from dopflow.git_read import read_only_git
 from dopflow.harnesses import harness_resumed_usage_since
 from dopflow.journal import (
     BoardTransitionEvent,
@@ -220,6 +221,15 @@ def _ts(iso: str) -> datetime:
     return datetime.fromisoformat(iso)
 
 
+def _git_out(repo: Path, args: list[str]) -> str:
+    """The output of a reading git command in `repo`, or "" when it fails."""
+    try:
+        proc = read_only_git(args, repo, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
+
+
 def _commit_of(repo: Path, task_id: str, start: str, end: str | None) -> dict[str, str] | None:
     """The commit the run's commit node made: the oldest commit naming `task_id` in the node's window.
 
@@ -228,14 +238,11 @@ def _commit_of(repo: Path, task_id: str, start: str, end: str | None) -> dict[st
     start counts. Reads with `git log` only.
     """
     since = (_ts(start) - timedelta(seconds=1)).isoformat()
-    cmd = ["git", "-C", str(repo), "log", "--all", "--reverse", "--fixed-strings", f"--grep={task_id}"]
+    cmd = ["log", "--all", "--reverse", "--fixed-strings", f"--grep={task_id}"]
     cmd += [f"--since={since}", "--format=%H%x00%s"]
     if end is not None:
         cmd.append(f"--until={(_ts(end) + timedelta(seconds=1)).isoformat()}")
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
+    out = _git_out(repo, cmd)
     if not out:
         return None
     sha, _, subject = out.splitlines()[0].partition("\0")
@@ -246,11 +253,7 @@ def _subject_of(repo: Path | None, sha: str) -> str:
     """The subject of commit `sha` (reachable or not), or "" when git cannot read it."""
     if repo is None:
         return ""
-    cmd = ["git", "-C", str(repo), "log", "-1", "--format=%s", sha, "--"]
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    return _git_out(repo, ["log", "-1", "--format=%s", sha, "--"])
 
 
 def _commit(

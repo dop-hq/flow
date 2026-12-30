@@ -5,12 +5,13 @@ Every other module of the `dopflow` package is private and may change in any rel
 The API is provisional while dopflow is at `0.x`: a minor release may change it, and `CHANGELOG.md` says how.
 `dopflow.testing` is the companion test kit: fake providers and runner adapter, and the contract checks for `RunnerAdapter`, `TaskProvider` and `WorkspaceProvider`.
 
-`dopflow.plugin` defines the workflow view a task provider receives and re-exports the rest from four modules, rendered below from their docstrings:
+`dopflow.plugin` defines the workflow view a task provider receives and re-exports the rest from five modules, rendered below from their docstrings:
 
 - `dopflow.protocols`: the adapter protocols (including `StatusRule`), the models they exchange and `CONTRACT_VERSION`.
 - `dopflow.harnesses.base`: what a runner adapter shares with dopflow's own harnesses: the process spawner and the tier-to-effort map.
 - `dopflow.run_read`: read access to run directories and workflows for a companion that shows them, such as a web view of a wave or of a workflow under review.
 - `dopflow.journal`: the event classes `read_events` returns, as far as a companion reads them.
+- `dopflow.git_read`: the git call for reading that starts no program the git configuration names.
 
 Import each of them from `dopflow.plugin`, never from the module that defines it.
 
@@ -122,3 +123,8 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - UnitRunEndedEvent
         - RunCompletedEvent
         - RunClosedEvent
+
+::: dopflow.git_read
+    options:
+      members:
+        - read_only_git

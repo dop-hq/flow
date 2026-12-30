@@ -780,6 +780,8 @@ A prompt or command can also read:
 - `{{<key>}}`: the latest value of any declared output an earlier node in the run delivered, such as `{{review.findings}}` or `{{security.findings}}`.
 - `{{history.<key>}}`: every attempt's value of that output, such as `{{history.review.findings}}` for the findings of every earlier review attempt.
 - `{{failure.node}}` and `{{failure.error}}`: the failed node and its error, for the node an `on_fail` edge leads to; empty otherwise.
+- `{{failure.quoted}}`: `{{failure.error}}` as a Markdown code block between `~` fences, longer than any run of `~` in the error, so the error cannot end the block; an empty block without a failure.
+  A prompt takes this one: `{{failure.error}}` between fences of its own ends them at a line of `~`.
 - `{{diff.files}}`, `{{diff.lines}}` and `{{diff.touches_tests}}`: the lane's diff against its base ([Top-level keys](#top-level-keys)).
 - `{{attempt.previous_findings}}`: the findings output its own node's previous attempt in this run delivered, `[]` on the first attempt.
   A failed attempt that a [wave resume](runs.md#wave-resume) runs again is passed over.

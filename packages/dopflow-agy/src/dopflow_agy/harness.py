@@ -473,7 +473,7 @@ class AgyHarness:
     """`RunnerAdapter` for the Antigravity CLI (solo: no subagents)."""
 
     name = "agy"
-    contract_version = "4.15"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.16"  # dopflow.plugin contract this adapter is built against
     # attempts of a resumed session journaled under an older contract hold the conversation's totals
     resumed_usage_since = "4.14"
     supports_subagents = False

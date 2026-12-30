@@ -702,3 +702,65 @@ def test_the_lane_diff_reads_a_repository_whose_path_holds_a_colon(tmp_path: Pat
     diff = provider.lane_diff("lane-1", None, "main")
 
     assert diff is not None and "+fresh" in diff.patch
+
+
+def test_diff_stats_start_no_filter_and_no_monitor_of_the_git_configuration(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\ncat\n", encoding="utf-8")
+    program.chmod(0o755)
+    _git(repo, "config", "filter.x.clean", str(program))
+    _git(repo, "config", "core.fsmonitor", str(program))
+    (ws.path / ".gitattributes").write_text("*.txt filter=x\n", encoding="utf-8")
+    (ws.path / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    stats = provider.diff_stats(ws)
+
+    assert not ran.exists()
+    assert stats == [(".gitattributes", 1, 0), ("new.txt", 1, 0)]
+
+
+def test_diff_stats_start_no_filter_of_a_nested_repository(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\ncat\n", encoding="utf-8")
+    program.chmod(0o755)
+    sub = _init_repo(ws.path / "sub")
+    (sub / ".gitattributes").write_text("*.md filter=x\n", encoding="utf-8")
+    _git(ws.path, "add", "sub")
+    _git(sub, "config", "filter.x.clean", str(program))
+    (sub / "README.md").write_text("HELLO\n", encoding="utf-8")  # same size: git reads the content
+
+    stats = provider.diff_stats(ws)
+
+    assert not ran.exists()
+    assert stats == [("sub", 1, 0)]
+
+
+def test_diff_stats_start_no_filter_below_a_moved_work_tree(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\ncat\n", encoding="utf-8")
+    program.chmod(0o755)
+    sub = _init_repo(ws.path / "sub")
+    _git(ws.path, "add", "sub")
+    other = ws.path / "other"
+    deep = _init_repo(other / "deep")
+    (deep / ".gitattributes").write_text("*.md filter=x\n", encoding="utf-8")
+    _git(sub, "config", "core.worktree", str(other))
+    _git(sub, "add", "deep")
+    _git(deep, "config", "filter.x.clean", str(program))
+    (deep / "README.md").write_text("HELLO\n", encoding="utf-8")  # same size: git reads the content
+
+    provider.diff_stats(ws)
+
+    assert not ran.exists()

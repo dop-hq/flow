@@ -914,6 +914,29 @@ The diff is outside text: control characters are removed, and each code block's 
 A binary file is listed as `binary` without content.
 The blocks hold at most 3000 lines and 200000 characters, then a line says how many diff lines are not shown; the file list names at most 500 files.
 
+### Programs git would start
+
+Every step of a run can write the git config that all worktrees share and name a program in it.
+`dop diff`, `dop audit`, `dop report` and the `diff.*` figures of a run therefore call git so that it starts none of the programs that config, a lane's `.gitattributes`, `.git/info/attributes` or `core.attributesFile` name:
+
+- no filter (`filter.<name>.clean`, `.smudge`, `.process`);
+- no hook, those of `hook.<name>.command` included, and no file system monitor (`core.fsmonitor`);
+- no external diff and no textconv;
+- no signature check, so `log.showSignature` starts no `gpg.program`;
+- no fetch, so no `uploadpack`, remote helper or ssh command of a promisor remote.
+
+This holds for a repository nested in a lane too, such as a submodule, at any depth: git runs `git status` in one the index holds, under its own config, and dopflow turns off what that config names as well.
+The filters of the operator's own global config are off too.
+A file a filter converts, such as one of Git LFS or git-crypt, that git has to read from the lane shows as it lies there against its stored form: an LFS file as `binary`, against its pointer.
+In a partial clone no missing object is fetched: `dop diff` and `dop audit` of a commit the repository does not hold exit 1, and a diff that needs a missing file content fails with git's message, or leaves the `diff.*` figures out.
+
+What still starts such a program:
+
+- every other git call of dopflow, such as those of a run that check the status, snapshot, check out, commit, rebase or merge a lane: it runs what the shared config names, with the environment of `dop`;
+- a program that a step still running names after dopflow has read the config and before its git call.
+
+Only a [sandbox](policy.md#enforcement) that keeps the steps from the shared `.git` closes both.
+
 ## dop report
 
 `dop report [run-id …]` (default: the latest run) summarizes runs from their journals: outcome, cost, tokens, time, review rounds, loop state per node, checked criteria and commit.
@@ -1023,7 +1046,11 @@ With several run ids or `--since`, a unit run listed with its wave run is report
 Both the report block and the journal lines show each attempt's starting `head` and uncommitted-changes flag (`clean` or `dirty`) and, for `exec` attempts, the rendered `cmd` and `exit_code`.
 Under each `run_started` line that carries a task, a `meta of <task id>:` line shows that task's `meta` as JSON.
 `<rev>` is a sha or any git revision (`HEAD`, a branch); `--repo` names the repo it is in.
-It writes nothing.
+It writes nothing, and git [starts no program](#programs-git-would-start) for it.
+
+The audit prints what the journal holds, unredacted, in the text, the Markdown of a range and `--json` alike: each `cmd`, `error` and finding, the task `meta`, declared outputs and the paths of the workflow and policy files.
+A secret that a step printed, or that stands in its command, is in the output.
+Read an export before you pass it on.
 A commit of a unit run also names the wave run it belongs to: the head line reads `unit run of wave run <id>`, and `--json` holds it as `wave_run` (`null` for any other run).
 
 The task and the run come from the commit's `Dopflow:` trailer, one line `Dopflow: <task id> | <run id> | <anything>`.
@@ -1034,6 +1061,12 @@ A commit found through the journals, or whose trailer names a task of a package,
 A workflow's commit module adds the trailer, for example with `git commit … --trailer "Dopflow: $task | $run"`; dopflow adds no trailer on its own.
 The trailer survives the rebase that landing does, so the landed commit names its run as well.
 A commit without a `Dopflow:` trailer is looked up in the journals: the oldest run with a node that moved the lane's HEAD (commit, rebase) or the base HEAD (merge) to it.
+
+The trailer is taken as written: `dop audit` does not check that the run it names made the commit.
+Whoever writes a commit message can name any run of the runs directory, and the commit is then listed with that run's task, configuration and results.
+`found by trailer lookup` says only where the run id comes from.
+A sha that the run journaled as `head` or `base_head` (`--json`, `events`) is one the run made or landed.
+A missing one proves nothing: a rebase or squash outside the run changes the sha, and of several commits one node made only the last is journaled.
 
 Run journals stay on the machine that ran them.
 A commit whose run is not under `--runs-dir`, or that no run made, exits with code 1 and says which.

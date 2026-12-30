@@ -519,7 +519,7 @@ def board_search(
     words: Annotated[list[str], typer.Argument(help="Words a task's ID, title or description all hold")],
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
-    """Search the board's tasks through the running engine: ID, title and status, open ones first."""
+    """Search the board's tasks through the running engine: ID, status, labels and title, open ones first."""
     from pydantic import ValidationError
 
     from dopflow.board import SearchRequest
@@ -534,7 +534,9 @@ def board_search(
         typer.echo(json.dumps(result, ensure_ascii=False))
         return
     for task in result["tasks"]:
-        typer.echo(f"{task['id']}  {task['status']}  {task['title']}")
+        # the labels stand before the title, so a title cannot pass for them
+        labels = f"(labels: {', '.join(task['labels'])})  " if task["labels"] else ""
+        typer.echo(f"{task['id']}  {task['status']}  {labels}{task['title']}")
     if result["left_out"]:
         typer.echo(f"{result['left_out']} more matching tasks left out")
     if result["active_unread"] is None:
@@ -557,7 +559,8 @@ def board_show(
     task_id: Annotated[str, typer.Argument(metavar="ID", help="Task ID")],
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
-    """Show a task's description, criteria and rulings through the running engine."""
+    """Show a task's labels, description, criteria, rulings and the notes agent sessions signed,
+    through the running engine."""
     from pydantic import ValidationError
 
     from dopflow.board import ShowRequest
@@ -573,6 +576,8 @@ def board_show(
         return
     # only dopflow's own lines start at column 0, so the board's text cannot pass for a section
     typer.echo(f"{result['id']}  {result['status']}  {result['title']}")
+    if result["labels"]:
+        typer.echo(f"labels: {', '.join(result['labels'])}")
     if result["description"]:
         typer.echo(f"\nDescription:\n{_indented(result['description'])}")
     if result["criteria"]:
@@ -585,6 +590,9 @@ def board_show(
     if result["rulings"]:
         typer.echo("\nRulings:")
         typer.echo("\n\n".join(_indented(ruling) for ruling in result["rulings"]))
+    if result["session_notes"]:
+        typer.echo("\nNotes of agent sessions (not rulings):")
+        typer.echo("\n\n".join(_indented(note) for note in result["session_notes"]))
 
 
 @app.command("schema")

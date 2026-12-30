@@ -34,6 +34,7 @@ from dopflow.journal import (
 )
 from dopflow.ownership import OwnedElsewhere, run_lock
 from dopflow.protocols import Task
+from dopflow.rulings import signed
 from dopflow.schema import TaskEvent
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,12 @@ def _is_written(events: list[JournalEvent], end: int, owed: OwedTransition) -> b
     return owed.event == "landed" and any(
         isinstance(ev, LandedHeldEvent) and ev.task_id == owed.task_id and ev.error is None for ev in events
     )
+
+
+def _holds(meta: dict[str, Any], note: str) -> bool:
+    """Whether a note or comment of a task's `meta` holds `note`."""
+    texts = (text for value in meta.values() for text in (value if isinstance(value, list) else [value]))
+    return any(note in text for text in texts if isinstance(text, str))
 
 
 class BoardWritesMixin(EngineHost):
@@ -274,11 +281,16 @@ class BoardWritesMixin(EngineHost):
                 "landed", task, ctx, journal=journal, note=f"dopflow wave run {journal.run_id} landed", replay=replay
             )
             return
-        note = f"dopflow wave run {journal.run_id} landed; open criteria: {'; '.join(open_items)}"
+        # the criteria are task text: none of it may read as a ruling
+        note = signed(
+            f"dopflow wave run {journal.run_id} landed; open criteria: {'; '.join(open_items)}",
+            journal.run_id,
+            first=False,
+        )
         append_note = getattr(self.tasks, "append_note", None)
         noted = False
         try:
-            if replay is not None and note in str(task.meta):
+            if replay is not None and _holds(task.meta, note):
                 noted = True  # the board holds it already
             elif append_note is not None:
                 with self._board_lock:

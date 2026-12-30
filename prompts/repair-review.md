@@ -4,9 +4,9 @@ This is run {{run.id}}. Journals and claude stream logs of this run (`{{run.dir}
 
 # What happened
 
-The base checkout `{{base.dir}}` fast-forwarded onto the lane branch `{{lane.branch}}`. The lane's change is on the base already and was reviewed before it landed; it is not under review here. Then the gate failed in the base checkout. The failure is in the logs of `land/base-gate` under `{{run.dir}}/logs/` (`land_base-gate-<attempt>.log`, the highest attempt is the latest). When the text below is non-empty it is that failure, as node `{{failure.node}}` reported it:
+The base checkout `{{base.dir}}` fast-forwarded onto the lane branch `{{lane.branch}}`. The lane's change is on the base already and was reviewed before it landed; it is not under review here. Then the gate failed in the base checkout. The failure is in the logs of `land/base-gate` under `{{run.dir}}/logs/` (`land_base-gate-<attempt>.log`, the highest attempt is the latest). When the text between the fences below is non-empty it is that failure, as node `{{failure.node}}` reported it:
 
-{{failure.error}}
+{{failure.quoted}}
 
 An agent then repaired the lane. Its repair is the uncommitted change in this worktree: the lane branch is the base commit, so `git status --porcelain` and `git diff` show the whole repair; read new untracked files directly.
 

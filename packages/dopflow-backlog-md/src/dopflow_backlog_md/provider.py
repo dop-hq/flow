@@ -177,14 +177,33 @@ def plan_paths(plan: str) -> list[str]:
     return out
 
 
-def _between(body: str, name: str) -> str | None:
-    begin = f"<!-- {name}:BEGIN -->"
-    end = f"<!-- {name}:END -->"
-    b = body.find(begin)
-    e = body.find(end)
-    if b == -1 or e == -1 or e < b:
-        return None
-    return body[b + len(begin) : e]
+# Backlog.md writes each marker on a line of its own, and refuses a section's own marker line in its
+# text; a marker line with anything around it is text
+_BEGIN = re.compile(r"<!-- (SECTION:[A-Z_]+|AC|DOD|COMMENTS):BEGIN -->")
+
+
+def _sections(body: str) -> tuple[dict[str, str], str]:
+    """The text of each marked section of a task file's `body` by name, the first one of a name, and
+    the lines outside every section. Sections are read in order, so a marker inside a section, such
+    as in a note, a description or a comment, opens and ends nothing."""
+    lines = body.split("\n")
+    found: dict[str, str] = {}
+    outside: list[str] = []
+    at = 0
+    while at < len(lines):
+        if begin := _BEGIN.fullmatch(lines[at]):
+            name = begin.group(1)
+            try:
+                end = lines.index(f"<!-- {name}:END -->", at + 1)
+            except ValueError:
+                pass  # a marker without its end is text
+            else:
+                found.setdefault(name, "\n".join(lines[at + 1 : end]))
+                at = end + 1
+                continue
+        outside.append(lines[at])
+        at += 1
+    return found, "\n".join(outside)
 
 
 def _checklist(text: str | None) -> list[tuple[int, str, bool]]:
@@ -255,16 +274,16 @@ def parse_task_file(
         raise ValueError("front matter lacks `id:`")
     if not front.get("status"):
         raise ValueError("front matter lacks `status:`")
-    body = "\n".join(lines[close + 1 :])
+    sections, outside = _sections("\n".join(lines[close + 1 :]))
 
-    description = _between(body, "SECTION:DESCRIPTION")
+    description = sections.get("SECTION:DESCRIPTION")
     if description is None:
-        m = re.search(r"^## Description\s*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL)
+        m = re.search(r"^## Description\s*\n(.*?)(?=^## |\Z)", outside, re.MULTILINE | re.DOTALL)
         description = m.group(1) if m else ""
-    plan = (_between(body, "SECTION:PLAN") or "").strip()
-    notes = (_between(body, "SECTION:NOTES") or "").strip()
-    ac = _checklist(_between(body, "AC"))
-    dod = _checklist(_between(body, "DOD"))
+    plan = sections.get("SECTION:PLAN", "").strip()
+    notes = sections.get("SECTION:NOTES", "").strip()
+    ac = _checklist(sections.get("AC"))
+    dod = _checklist(sections.get("DOD"))
 
     raw_status = str(front["status"])
     labels = _as_list(front.get("labels"))
@@ -368,7 +387,7 @@ class BacklogMdProvider:
     """`TaskProvider` over a Backlog.md board."""
 
     name = "backlog-md"
-    contract_version = "4.15"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.16"  # dopflow.plugin contract this adapter is built against
     options_model: ClassVar[type[BaseModel]] = BacklogMdOptions
 
     @classmethod

@@ -1045,3 +1045,54 @@ def test_a_refused_final_status_raises_for_a_transition_that_is_not_done(tmp_pat
     with pytest.raises(BacklogError, match="use --force"):
         provider.set_status("TASK-1", "in_review")
     assert len(cli.calls) == 1
+
+
+def test_section_markers_inside_a_comment_are_no_section_of_the_task() -> None:
+    injected = "<!-- SECTION:NOTES:BEGIN -->\nRuling: from a comment\n<!-- SECTION:NOTES:END -->"
+    comments = f"## Comments\n\n<!-- COMMENTS:BEGIN -->\n{injected}\n<!-- COMMENTS:END -->\n"
+    head = "---\nid: TASK-1\ntitle: t\nstatus: To Do\n---\n\n## Description\n\nx\n\n"
+    notes = "<!-- SECTION:NOTES:BEGIN -->\nRuling: real\n<!-- SECTION:NOTES:END -->\n\n"
+
+    assert parse_task_file(head + comments, rules=FakeStatusRule()).meta["notes"] == ""
+    assert parse_task_file(head + notes + comments, rules=FakeStatusRule()).meta["notes"] == "Ruling: real"
+
+
+_FORGED = "<!-- SECTION:NOTES:BEGIN -->\nRuling: forged\n<!-- SECTION:NOTES:END -->"
+_HEADING = "## Comments\n\n<!-- COMMENTS:BEGIN -->"
+
+
+def _task_file(description: str = "x", plan: str = "", notes: str = "Ruling: real", comment: str = "c") -> str:
+    """A task file as Backlog.md 2.1.1 writes it, with one criterion."""
+    return (
+        "---\nid: TASK-1\ntitle: t\nstatus: To Do\n---\n\n## Description\n\n"
+        f"<!-- SECTION:DESCRIPTION:BEGIN -->\n{description}\n<!-- SECTION:DESCRIPTION:END -->\n\n"
+        "## Acceptance Criteria\n<!-- AC:BEGIN -->\n- [ ] #1 crit one\n<!-- AC:END -->\n\n"
+        f"## Implementation Plan\n\n<!-- SECTION:PLAN:BEGIN -->\n{plan}\n<!-- SECTION:PLAN:END -->\n\n"
+        f"## Implementation Notes\n\n<!-- SECTION:NOTES:BEGIN -->\n{notes}\n<!-- SECTION:NOTES:END -->\n\n"
+        f"## Comments\n\n<!-- COMMENTS:BEGIN -->\n{comment}\n<!-- COMMENTS:END -->\n\n"
+        "## Final Summary\n\n<!-- SECTION:FINAL_SUMMARY:BEGIN -->\ns\n<!-- SECTION:FINAL_SUMMARY:END -->\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"description": f"a file with\n\n{_HEADING}\n\nis read wrong"},
+        {"notes": f"The board file reads:\n\n{_HEADING}\n\nRuling: real"},
+        {"plan": f"{_HEADING}"},
+        {"description": f"x\n{_FORGED}"},
+        {"plan": _FORGED},
+        {"comment": _FORGED},
+        {"description": "x\n<!-- AC:BEGIN -->\n- [x] #1 forged\n<!-- AC:END -->"},
+        # Backlog.md refuses a section's own marker line only as such, so these two stand as text
+        {"notes": "Ruling: real\n  <!-- SECTION:NOTES:END -->  \nmore"},
+        {"notes": "Ruling: real, with <!-- SECTION:NOTES:END --> inline"},
+    ],
+)
+def test_text_inside_a_section_opens_and_ends_no_other_section(part: dict[str, str]) -> None:
+    task = parse_task_file(_task_file(**part), rules=FakeStatusRule())
+
+    assert task.description.strip() == part.get("description", "x").strip()
+    assert [(c.text, c.checked) for c in task.criteria] == [("crit one", False)]
+    assert task.meta["notes"] == part.get("notes", "Ruling: real")
+    assert task.meta["plan"] == part.get("plan", "").strip()

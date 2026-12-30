@@ -508,7 +508,7 @@ dop board label [OPTIONS]
 
 ### `dop board search`
 
-Search the board's tasks through the running engine: ID, title and status, open ones first.
+Search the board's tasks through the running engine: ID, status, labels and title, open ones first.
 
 ```text
 dop board search [OPTIONS] {words}...
@@ -519,7 +519,7 @@ dop board search [OPTIONS] {words}...
 
 ### `dop board show`
 
-Show a task's description, criteria and rulings through the running engine.
+Show a task's labels, description, criteria, rulings and the notes agent sessions signed, through the running engine.
 
 ```text
 dop board show [OPTIONS] {ID}

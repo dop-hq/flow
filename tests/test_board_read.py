@@ -95,7 +95,7 @@ def test_search_matches_every_word_without_case_open_first(tmp_path: Path) -> No
         assert (miss.exit_code, miss.stdout) == (0, "done tasks were not searched\n")
         reply = json.loads(dop("search", "settings", "--json").stdout)
         assert reply == {
-            "tasks": [{"id": "TASK-2", "title": "Load settings", "status": "ready"}],
+            "tasks": [{"id": "TASK-2", "title": "Load settings", "status": "ready", "labels": []}],
             "left_out": 0,
             "done_searched": False,
             "done_unread": 0,
@@ -379,3 +379,15 @@ def test_search_says_that_the_active_tasks_could_not_be_read(tmp_path: Path, rea
     assert reply["active_unread"] is None
     # what was read before is searched as last read
     assert ("TASK-1" in {t["id"] for t in reply["tasks"]}) is read_before
+
+
+@pytest.mark.parametrize("command", [("show", "TASK-7"), ("search", "outside")])
+def test_show_and_search_print_the_labels(tmp_path: Path, command: tuple[str, str]) -> None:
+    task = {"id": "TASK-7", "title": "outside text", "status": "ready", "labels": ["untrusted", "a\x1b[2J\nb"]}
+    with _Broker(tmp_path, _board([task])) as dop:
+        text = dop(*command).stdout
+        data = json.loads(dop(*command, "--json").stdout)
+        assert "labels" not in dop("show", "TASK-2").stdout.lower()
+    assert "labels: untrusted, a b" in text
+    found = data["tasks"][0] if command[0] == "search" else data
+    assert found["labels"] == ["untrusted", "a b"]

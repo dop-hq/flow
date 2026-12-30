@@ -6,7 +6,7 @@ This is run {{run.id}}. Journals and claude stream logs of this run (`{{run.dir}
 
 The lane passed its gate, and the base checkout fast-forwarded onto the lane branch `{{lane.branch}}`. Then dopflow ran the same gate in the base checkout `{{base.dir}}`, and it failed. Node `{{failure.node}}` reported:
 
-{{failure.error}}
+{{failure.quoted}}
 
 The lane branch is the base commit now, so the failure is in this worktree's code too. The base checkout differs from the lane in what git does not track: ignored files (`.dopflow/runs/`, caches, a virtualenv) and any uncommitted edits of the operator. A test that passes here and fails there most often reads a path relative to the working directory, or depends on a file only one of the two has.
 

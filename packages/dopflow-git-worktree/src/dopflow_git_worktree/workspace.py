@@ -8,7 +8,9 @@ such a snapshot, for read-only nodes whose writes must not reach the lane.
 
 Invariants:
 - never `git stash` (the stash list is shared across worktrees);
-- showing a diff only reads: a temporary index and object directory take what git has to write;
+- showing a diff only reads: a temporary index and object directory take what git has to write,
+  and the calls go through `read_only_git`, as those of `diff_stats` do, so they start no program the
+  git configuration names;
 - keeping only ever *creates* refs (`git update-ref <ref> <sha> ""` fails on an existing ref);
 - a reset (`reset --hard` + `clean -fd`) happens only after keeping succeeded;
 - a restore changes the lane only after keeping succeeded, as a reset does;
@@ -29,7 +31,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from dopflow.plugin import FileChange, LaneDiff, LaneRelease, Workspace
+from dopflow.plugin import FileChange, LaneDiff, LaneRelease, Workspace, read_only_git
 
 KEEP_PREFIX = "refs/dop/kept"
 _LEGACY_KEEP_PREFIX = "refs/dop/parked"
@@ -89,6 +91,15 @@ def _numstat(out: str) -> list[tuple[str, int, int]]:
     return stats
 
 
+_DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-renames", "--submodule=short")
+"""A diff that runs no diff driver, names no rename and gives a submodule as its commits."""
+
+
+def _worktrees(porcelain: str) -> set[Path]:
+    """The worktrees `git worktree list --porcelain` names."""
+    return {Path(line[len("worktree ") :]).resolve() for line in porcelain.splitlines() if line.startswith("worktree ")}
+
+
 def _safe(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-.") or "unit"
 
@@ -97,7 +108,7 @@ class GitWorktreeProvider:
     """`WorkspaceProvider` creating one git worktree per lane under `<repo>/.dopflow/worktrees/`."""
 
     name = "git-worktree"
-    contract_version = "4.15"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.16"  # dopflow.plugin contract this adapter is built against
 
     def __init__(
         self,
@@ -153,12 +164,7 @@ class GitWorktreeProvider:
         return self._out(["rev-parse", "-q", "--verify", ref], cwd) or None
 
     def _registered_worktrees(self) -> set[Path]:
-        out = self._out(["worktree", "list", "--porcelain"]) or ""
-        return {
-            Path(line[len("worktree ") :]).resolve()
-            for line in out.splitlines()
-            if line.startswith("worktree ")
-        }
+        return _worktrees(self._out(["worktree", "list", "--porcelain"]) or "")
 
     def _checkout_of(self, ref: str) -> Path | None:
         """The worktree that has branch `ref` checked out, or None."""
@@ -395,12 +401,12 @@ class GitWorktreeProvider:
         base = ws.base_name or ws.base_ref
         if not base:
             return None
-        fork = self._out(["merge-base", "HEAD", base], ws.path) or ws.base_ref
+        fork = _read_line(["merge-base", "HEAD", base], ws.path) or ws.base_ref
         if not fork:
             return None
         try:
             tree = self._work_tree(ws)
-            out = self._must(["diff", "--numstat", "--no-renames", "-z", fork, tree], ws.path)
+            out = _read_git(["diff", *_DIFF_FLAGS, "--numstat", "-z", fork, tree], ws.path)
         except GitError:
             return None
         return _numstat(out)
@@ -409,14 +415,15 @@ class GitWorktreeProvider:
         """The lane's commits, uncommitted and new files against the base its run started from
         (the fork from `base_name` after a rebase onto it); None without a worktree of the lane."""
         path = self.lane_path(lane)
-        if not (path.is_dir() and path.resolve() in self._registered_worktrees()):
+        listed = _read_line(["worktree", "list", "--porcelain"], self.repo) or ""
+        if not (path.is_dir() and path.resolve() in _worktrees(listed)):
             return None
-        head = self.rev_parse("HEAD", path)
-        start = self.rev_parse(base_commit, path) if base_commit else None
-        fork = (self._out(["merge-base", "HEAD", base_name], path) if base_name else None) or None
+        head = _read_commit("HEAD", path)
+        start = _read_commit(base_commit, path) if base_commit else None
+        fork = _read_line(["merge-base", "HEAD", base_name], path) if base_name else None
         # a fork that is HEAD says the base holds the whole lane, which tells nothing about its start
         rebased = fork is not None and fork != head and start is not None
-        if rebased and self._run(["merge-base", "--is-ancestor", str(start), str(fork)], path).returncode == 0:
+        if rebased and _git_bytes(["merge-base", "--is-ancestor", str(start), str(fork)], path).returncode == 0:
             start = fork
         base = start or fork
         if base is None:
@@ -441,10 +448,10 @@ class GitWorktreeProvider:
 
     def commit_diff(self, commit: str) -> LaneDiff | None:
         """`commit` against its first parent; None when the repository does not hold it."""
-        sha = self.rev_parse(commit)
+        sha = _read_commit(commit, self.repo)
         if sha is None:
             return None
-        parent = self.rev_parse(f"{sha}^1") or _read_git(["hash-object", "-t", "tree", os.devnull], self.repo).strip()
+        parent = _read_commit(f"{sha}^1", self.repo) or _read_git(["hash-object", "-t", "tree", os.devnull], self.repo).strip()
         subject = _read_git(["log", "-1", "--format=%s", sha, "--"], self.repo).strip()
         return self._diff_of(parent, sha, self.repo, {}, subject=subject)
 
@@ -453,7 +460,7 @@ class GitWorktreeProvider:
     ) -> LaneDiff:
         """`base` against `target`, or against the index of `env` when `target` is None."""
         ends = [base, target] if target else ["--cached", base]
-        flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--submodule=short"]
+        flags = ["--no-color", *_DIFF_FLAGS]
         numstat = _read_git(["diff", *flags, "--numstat", "-z", *ends, "--"], cwd, env)
         files = []
         for record in filter(None, numstat.split("\0")):
@@ -490,14 +497,14 @@ class GitWorktreeProvider:
     def _work_tree(self, ws: Workspace) -> str:
         """Tree of the lane's files, tracked and untracked, built in a copy of its index (which keeps
         the stat data, so unchanged files are not hashed again); no commit object is written."""
-        index = self._index_path(ws)
+        index = Path(_read_git(["rev-parse", "--path-format=absolute", "--git-path", "index"], ws.path).strip())
         with tempfile.TemporaryDirectory(prefix="dop-idx-") as tmp:
             copy = Path(tmp) / "index"
             if index.is_file():
                 shutil.copyfile(index, copy)
             env = {"GIT_INDEX_FILE": str(copy)}
-            self._must(["add", "-A"], ws.path, env)
-            return self._must(["write-tree"], ws.path, env)
+            _read_git(["add", "-A"], ws.path, env)
+            return _read_git(["write-tree"], ws.path, env).strip()
 
     def head(self, ws: Workspace) -> str | None:
         """`git rev-parse HEAD` in `ws.path`; None when it does not resolve."""
@@ -776,20 +783,10 @@ class GitWorktreeProvider:
         return LaneRelease(released=True, reason=f"removed worktree {path} and branch {branch}, merged into {base}")
 
 
-_READ_ONLY = ("core.hooksPath=/dev/null", "core.fsmonitor=false", "core.splitIndex=false", "core.quotePath=false")
-"""Settings under which a reading command runs no hook and no monitor and writes no shared index."""
-
-
 def _git_bytes(args: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
-    """`git args` without optional locks; output as bytes, as a file may hold any."""
-    return subprocess.run(
-        ["git", *(part for setting in _READ_ONLY for part in ("-c", setting)), *args],
-        cwd=str(cwd),
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", **(env or {})},
-        capture_output=True,
-        check=False,
-        start_new_session=True,
-    )
+    """`git args` for reading: it starts no program the git configuration names; output as bytes,
+    as a file may hold any."""
+    return read_only_git(args, cwd, env=env)
 
 
 def _read_git(args: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> str:
@@ -803,6 +800,17 @@ def _read_git(args: Sequence[str], cwd: Path, env: dict[str, str] | None = None)
         tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-5:]
         raise GitError(f"git {' '.join(args)} failed: {' | '.join(tail)}")
     return proc.stdout.decode("utf-8", "replace")
+
+
+def _read_line(args: Sequence[str], cwd: Path) -> str | None:
+    """The stripped output of a reading `git args`, None when it fails or says nothing."""
+    proc = _git_bytes(args, cwd)
+    return (proc.stdout.decode("utf-8", "replace").strip() or None) if proc.returncode == 0 else None
+
+
+def _read_commit(ref: str, cwd: Path) -> str | None:
+    """The commit `ref` names in `cwd`, None when the repository holds none."""
+    return _read_line(["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"], cwd)
 
 
 def _alternate_entry(path: str) -> str:

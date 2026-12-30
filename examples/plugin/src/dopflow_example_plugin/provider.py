@@ -21,7 +21,7 @@ class JsonTaskProvider:
     """
 
     name = "example-json"
-    contract_version = "4.15"  # dopflow.plugin contract this provider is built against
+    contract_version = "4.16"  # dopflow.plugin contract this provider is built against
     capabilities: ClassVar[set[str]] = {"can_sync"}
 
     def __init__(self, path: Path) -> None:
