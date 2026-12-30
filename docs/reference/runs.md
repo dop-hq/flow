@@ -634,8 +634,9 @@ flowchart LR
 The 10 s after a Ctrl-C are for the shell of `cmd` and every process below it at the cancel.
 A background job ignores the Ctrl-C, since a shell without job control starts it with `SIGINT` and `SIGQUIT` ignored and its stdin from `/dev/null` or a pipe.
 dopflow decides once, at the cancel, which processes are background jobs: the ones that ignore both signals and whose stdin is no terminal, is closed or cannot be read.
-`bash` leaves the terminal as stdin of the first process of a `&` pipeline, so a process that ignores both and writes into the pipe a job reads is a job too.
-A process that ignores both and has a child that does not is no job: `system()` (`os.system`) ignores them in its caller and not in the command it runs.
+`bash` leaves the terminal as stdin of the first process of a `&` pipeline, so a sibling that ignores both and writes into a pipeline pipe a job reads, and any process below such a job that still ignores both, count as jobs too.
+A `bash` `&` pipeline whose first stage redirects its own output away from the pipeline pipe, or whose pipe-reading stage has already exited, keeps the full 10 s.
+A non-shell that ignores both, blocks `SIGCHLD` on any thread and has a child that does not ignore both is no job: `system()` (`os.system`) ignores them and blocks `SIGCHLD` in its caller and not in the command it runs, while a shell job whose program installs its own `SIGINT` handler stays a job.
 Once the shell of `cmd` has exited and only those jobs are left, dopflow sends them SIGTERM without waiting further.
 A process that ignores the signals later is no background job, so a clean-up that calls `system()` or runs a shell trap that starts with `trap '' INT QUIT` keeps its 10 s.
 A clean-up whose stdin is no terminal and that runs such a trap before dopflow looks counts as a background job, since the commands of the trap ignore both signals as well.

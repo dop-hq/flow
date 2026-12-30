@@ -662,12 +662,21 @@ _NOT_DUMPABLE = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); ti
         # bash leaves the terminal as stdin of the first process of a `&` pipeline
         ("bash", "sleep 300 | tee server.log >/dev/null"),
         ("bash", "{ cd / && sleep 300; } 2>&1 | cat >/dev/null"),
+        ("bash", "{ cd / && sleep 300 >/dev/null; true; } | cat >/dev/null"),
         # not `sleep`, which opens /dev/null in place of a closed stdin
         ("sh", shlex.join([sys.executable, "-c", "import time; time.sleep(300)"]) + " <&-"),
         # its open files are closed to another process of the same user
         ("sh", shlex.join([sys.executable, "-c", _NOT_DUMPABLE])),
     ],
-    ids=["program", "pipeline", "bash-pipeline", "bash-compound-pipeline", "closed-stdin", "not-dumpable"],
+    ids=[
+        "program",
+        "pipeline",
+        "bash-pipeline",
+        "bash-compound-pipeline",
+        "bash-compound-pipeline-redirected",
+        "closed-stdin",
+        "not-dumpable",
+    ],
 )
 def test_a_background_job_does_not_hold_dop_after_the_command_has_cleaned_up(
     tmp_path: Path, command_pid: Path, shell: str, started: str
@@ -779,19 +788,26 @@ def test_a_clean_up_that_calls_system_finishes_after_its_parent_exited(
 
 @linux_only
 @pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize("on_worker", [False, True], ids=["main-thread", "worker-thread"])
 def test_a_program_in_a_system_call_at_the_ctrl_c_finishes_without_a_terminal(
-    tmp_path: Path, command_pid: Path
+    tmp_path: Path, command_pid: Path, on_worker: bool
 ) -> None:
     log, child = tmp_path / "log", tmp_path / "child.py"
     # system() ignores SIGINT and SIGQUIT in the program, and its shell gets them as they were before
     work = f"trap 'sleep 1; exit' INT; while :; do printf . >> {shlex.quote(str(tmp_path / 'ticks'))}; sleep 0.05; done"
+    body = (
+        f"    await asyncio.to_thread(os.system, {work!r})\n"
+        "    time.sleep(0.5)\n"
+        f"    open({str(log)!r}, 'a').write('cleaned')\n"
+    )
+    run_call = f"async def main():\n{body}asyncio.run(main())\n" if on_worker else (
+        f"os.system({work!r})\ntime.sleep(0.5)\nopen({str(log)!r}, 'a').write('cleaned')\n"
+    )
     child.write_text(
-        "import os, time\n"
+        "import asyncio, os, time\n"
         f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
         f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
-        f"os.system({work!r})\n"
-        "time.sleep(0.5)\n"
-        f"open({str(log)!r}, 'a').write('cleaned')\n",
+        + run_call,
         encoding="utf-8",
     )
     cmd = _launcher(tmp_path, [sys.executable, str(child)], stdin="subprocess.DEVNULL")
@@ -804,20 +820,146 @@ def test_a_program_in_a_system_call_at_the_ctrl_c_finishes_without_a_terminal(
 
 @linux_only
 @pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize(
+    "stdin_arg",
+    ["", "stdin=subprocess.DEVNULL, "],
+    ids=["terminal", "without-a-terminal"],
+)
+def test_a_program_in_a_system_call_piped_to_a_signal_ignoring_sibling_finishes(
+    tmp_path: Path, command_pid: Path, stdin_arg: str
+) -> None:
+    log, child, parent = tmp_path / "log", tmp_path / "child.py", tmp_path / "parent.py"
+    work = f"trap 'sleep 1; exit' INT; while :; do printf . >> {shlex.quote(str(tmp_path / 'ticks'))}; sleep 0.05; done"
+    child.write_text(
+        "import os, time\n"
+        f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
+        f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
+        f"os.system({work!r})\n"
+        "time.sleep(0.5)\n"
+        f"open({str(log)!r}, 'a').write('cleaned')\n",
+        encoding="utf-8",
+    )
+    parent.write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), os._exit(0)))\n"
+        "r, w = os.pipe()\n"
+        "subprocess.Popen(['/bin/sh', '-c', \"trap '' INT QUIT; exec cat >/dev/null\"], stdin=r, close_fds=True)\n"
+        f"subprocess.Popen([sys.executable, {str(child)!r}], {stdin_arg}stdout=w, close_fds=True)\n"
+        "os.close(r)\n"
+        "os.close(w)\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    with _dop_run_on_a_terminal(tmp_path, shlex.join([sys.executable, str(parent)])) as dop:
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert log.read_text() == "cleaned"
+        assert _ended(int(command_pid.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize(
+    ("shell", "shape"),
+    [
+        ("sh", "while :; do {server}; sleep 1; done"),
+        ("bash", "while :; do {server}; sleep 1; done"),
+        (".bash-wrapped", "while :; do {server}; sleep 1; done"),
+        ("bash", "{{ {server}; sleep 300; }}"),
+        ("sh", "{{ {server} & sleep 300; }}"),
+    ],
+    ids=[
+        "sh-restart-loop",
+        "bash-restart-loop",
+        "wrapped-bash-restart-loop",
+        "bash-compound-sequence",
+        "sh-compound-background",
+    ],
+)
+def test_a_shell_background_job_running_a_sigint_handler_does_not_hold_dop(
+    tmp_path: Path, command_pid: Path, shell: str, shape: str
+) -> None:
+    if shell == ".bash-wrapped":
+        bash = shutil.which("bash")
+        assert bash is not None
+        wrapped = tmp_path / ".bash-wrapped"
+        shutil.copy2(bash, wrapped)
+        shell = str(wrapped)
+    server, ready = tmp_path / "server.py", tmp_path / "server.ready"
+    server.write_text(
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.4), os._exit(0)))\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(300)\n",
+        encoding="utf-8",
+    )
+    job, script = tmp_path / "job.pid", tmp_path / "run.sh"
+    started = shape.format(server=shlex.join([sys.executable, str(server)]))
+    script.write_text(
+        f"{started} & echo $! > {job}\n"
+        f"while [ ! -e {shlex.quote(str(ready))} ]; do sleep 0.02; done\n"
+        f"{_cleaning_program(tmp_path, command_pid)}\n",
+        encoding="utf-8",
+    )
+    with _dop_run_on_a_terminal(tmp_path, shlex.join([shell, str(script)]), grace_s=_LONG_GRACE_S) as dop:
+        pressed = time.monotonic()
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert time.monotonic() - pressed < _LONG_GRACE_S / 2
+        assert (tmp_path / "log").read_text() == "sigint cleaned "
+        assert _ended(int(job.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize(
+    "logged",
+    [False, True, "in-child", "fd3"],
+    ids=["plain", "exec-tee", "child-exec-tee", "fd3-exec-tee"],
+)
 def test_a_shell_trap_that_ignores_the_signals_finishes_after_its_parent_exited(
-    tmp_path: Path, command_pid: Path
+    tmp_path: Path, command_pid: Path, logged: bool | str
 ) -> None:
     log, child = tmp_path / "log", tmp_path / "child.sh"
     quoted = {name: shlex.quote(str(path)) for name, path in [("log", log), ("pid", command_pid)]}
+    redirect = f"exec > >(tee {shlex.quote(str(tmp_path / 'out.log'))}) 2>&1\n" if logged == "in-child" else ""
     child.write_text(
-        f"""clean() {{ trap '' INT QUIT; printf 'sigint ' >> {quoted["log"]}; sleep 1.5; """
+        redirect
+        + f"""clean() {{ trap '' INT QUIT; printf 'sigint ' >> {quoted["log"]}; sleep 1.5; """
         f"""printf 'cleaned ' >> {quoted["log"]}; exit; }}\n"""
         "trap clean INT\n"
         f"echo $$ > {quoted['pid']}.tmp; mv {quoted['pid']}.tmp {quoted['pid']}\n"
         f"while :; do printf . >> {shlex.quote(str(tmp_path / 'ticks'))}; sleep 0.05; done\n",
         encoding="utf-8",
     )
-    with _dop_run_on_a_terminal(tmp_path, _launcher(tmp_path, ["/bin/sh", str(child)])) as dop:
+    child_shell = "bash" if logged == "in-child" else "/bin/sh"
+    if logged == "fd3":
+        parent = tmp_path / "parent.py"
+        parent.write_text(
+            "import os, signal, subprocess, time\n"
+            "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), os._exit(0)))\n"
+            f"subprocess.Popen(['/bin/sh', {str(child)!r}], stdout=3, stderr=3)\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        run_sh = tmp_path / "run.sh"
+        out = shlex.quote(str(tmp_path / "out.log"))
+        run_sh.write_text(
+            f"exec 3> >(tee {out} >/dev/null)\nexec {shlex.join([sys.executable, str(parent)])}\n",
+            encoding="utf-8",
+        )
+        cmd = shlex.join(["bash", str(run_sh)])
+    else:
+        cmd = _launcher(tmp_path, [child_shell, str(child)])
+        if logged is True:
+            run_sh = tmp_path / "run.sh"
+            run_sh.write_text(
+                f"exec > >(tee {shlex.quote(str(tmp_path / 'out.log'))}) 2>&1\n{cmd}\n", encoding="utf-8"
+            )
+            cmd = shlex.join(["bash", str(run_sh)])
+    with _dop_run_on_a_terminal(tmp_path, cmd) as dop:
         dop.press_ctrl_c()
         assert dop.exit_status() == 130
         assert log.read_text() == "sigint cleaned "

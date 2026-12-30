@@ -106,13 +106,17 @@ def _root(proc: asyncio.subprocess.Process) -> dict[int, str]:
     return {pid: start for pid, (_, _, start) in table.items() if pid == proc.pid}
 
 
-def _tree(proc: asyncio.subprocess.Process) -> dict[int, str]:
-    """`proc` and every process running below it, start time by pid."""
+def _tree(proc: asyncio.subprocess.Process) -> tuple[dict[int, str], dict[int, int]]:
+    """`proc` and every process running below it (start time by pid), and each descendant's parent
+    pid within that tree."""
     tree = _running(_root(proc))
     table = _process_table() if tree else {}
+    parent_of: dict[int, int] = {}
     while found := _children(tree, table):
+        for pid in found:
+            parent_of[pid] = table[pid][0]
         tree.update(found)
-    return tree
+    return tree, parent_of
 
 
 def _send(pids: Iterable[int], sig: signal.Signals) -> None:
@@ -173,16 +177,74 @@ def _got_ctrl_c() -> bool:
     return cancelled_by == {signal.SIGINT}
 
 
+_SHELLS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "ash",
+        "zsh",
+        "ksh",
+        "mksh",
+        "lksh",
+        "pdksh",
+        "oksh",
+        "yash",
+        "csh",
+        "tcsh",
+        "fish",
+        "busybox",
+    }
+)
+
+
+def _read_signal_mask(status_path: Path, field: str) -> int | None:
+    """The signal bitmask `field` (such as `SigIgn`) in `status_path`; None when unreadable."""
+    try:
+        status = status_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    prefix = f"{field}:"
+    return next((int(line.split()[1], 16) for line in status.splitlines() if line.startswith(prefix)), None)
+
+
 def _ignores_ctrl_c(pid: int) -> bool | None:
     """Whether `pid` ignores SIGINT and SIGQUIT; None where `/proc` cannot tell."""
-    try:
-        status = (_PROC / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    mask = _read_signal_mask(_PROC / str(pid) / "status", "SigIgn")
+    if mask is None:
         return None
     # both: a clean-up that guards itself against a further Ctrl-C ignores SIGINT alone
     both = 1 << (signal.SIGINT - 1) | 1 << (signal.SIGQUIT - 1)
-    masks = (int(line.split()[1], 16) for line in status.splitlines() if line.startswith("SigIgn:"))
-    return next((mask & both == both for mask in masks), None)
+    return mask & both == both
+
+
+def _blocks_sigchld(pid: int) -> bool:
+    """Whether any thread of `pid` blocks SIGCHLD, as `system()` does on its calling thread."""
+    sigchld = 1 << (signal.SIGCHLD - 1)
+    task_dir = _PROC / str(pid) / "task"
+    try:
+        status_files = [task_dir / tid / "status" for tid in os.listdir(task_dir)]
+    except OSError:
+        status_files = []
+    if not status_files:
+        status_files = [_PROC / str(pid) / "status"]
+    for path in status_files:
+        mask = _read_signal_mask(path, "SigBlk")
+        if mask is not None and bool(mask & sigchld):
+            return True
+    return False
+
+
+def _is_shell(pid: int) -> bool:
+    """Whether `/proc` names a shell as the executable of `pid`."""
+    try:
+        exe = os.readlink(_PROC / str(pid) / "exe")
+    except OSError:
+        return False
+    name = Path(exe.removesuffix(" (deleted)")).name.lstrip(".")
+    for suffix in ("-wrapped", "-static"):
+        name = name.removesuffix(suffix)
+    return name in _SHELLS or name.startswith("ksh93")
 
 
 def _open_file(pid: int, fd: int) -> str:
@@ -194,21 +256,62 @@ def _open_file(pid: int, fd: int) -> str:
         return ""
 
 
-def _background_jobs(members: dict[int, str]) -> set[int]:
+def _open_files(pid: int) -> set[str]:
+    """Every open file target `/proc` reports for `pid`; empty when it cannot be read."""
+    fd_dir = _PROC / str(pid) / "fd"
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return set()
+    targets: set[str] = set()
+    for entry in entries:
+        with contextlib.suppress(OSError):
+            targets.add(os.readlink(fd_dir / entry))
+    return targets
+
+
+def _background_jobs(members: dict[int, str], parent_of: dict[int, int]) -> set[int]:
     """The processes of `members` that a shell without job control runs as `&` jobs: they ignore
-    SIGINT and SIGQUIT and read from no terminal, or write into the pipe a job reads (bash leaves the
-    terminal to the first process of a pipeline). `system()` and `trap '' INT QUIT` ignore both too:
-    a process with a child that does not is no job. None where `/proc` cannot tell."""
+    SIGINT and SIGQUIT and read from no terminal, write into a pipeline pipe a sibling job reads
+    (bash leaves the terminal to the first process of a pipeline), or run below one of those with
+    both signals still ignored. `system()` ignores both too and blocks SIGCHLD: a non-shell that
+    blocks SIGCHLD on any thread and has a child that does not ignore both is no job. Empty where
+    `/proc` cannot tell."""
     stdin = {pid: _open_file(pid, 0) for pid in members if _ignores_ctrl_c(pid)}
+    if not stdin:
+        return set()
+    # `system()` blocks SIGCHLD on its calling thread and gives its child the signals as they were;
+    # a shell waiting for a job's program that installed its own SIGINT handler blocks SIGCHLD too
+    # (bash), so shells stay. Listed anew, since `system()` may have spawned its child after `members`
+    # were listed, and removed before `jobs` and `pipes` so neither adds a `system()` caller back.
+    system_callers = {pid for pid in stdin if _blocks_sigchld(pid) and not _is_shell(pid)}
+    if system_callers:
+        for caller in {
+            parent
+            for pid, (parent, _, _) in _process_table().items()
+            if parent in system_callers and _ignores_ctrl_c(pid) is False
+        }:
+            stdin.pop(caller, None)
     jobs = {pid for pid, file in stdin.items() if not file.startswith(("/dev/pts/", "/dev/tty"))}
-    pipes = {stdin[pid] for pid in jobs if stdin[pid].startswith("pipe:")}
-    jobs |= {pid for pid in stdin if _open_file(pid, 1) in pipes}
-    # `system()` gives its child the signals as they were, a job's children inherit them ignored; listed
-    # anew, since it may have spawned that child after `members` were listed
-    parents = {
-        parent for pid, (parent, _, _) in _process_table().items() if parent in jobs and _ignores_ctrl_c(pid) is False
+    # a bash `&` pipeline gives its stages the same parent, which closes both ends of the pipe
+    # (unlike `exec > >(tee log)` or `exec 3> >(tee log)`, where the parent still holds the pipe)
+    pipe_jobs = [
+        (parent, pipe)
+        for pid in jobs
+        if (parent := parent_of.get(pid)) is not None and (pipe := stdin[pid]).startswith("pipe:")
+    ]
+    parent_fds = {parent: _open_files(parent) for parent, _ in pipe_jobs}
+    pipes = {(parent, pipe) for parent, pipe in pipe_jobs if pipe not in parent_fds[parent]}
+    jobs |= {
+        pid
+        for pid in stdin
+        if (parent := parent_of.get(pid)) is not None
+        and ((parent, _open_file(pid, 1)) in pipes or (parent, _open_file(pid, 2)) in pipes)
     }
-    return jobs - parents
+    # a compound first element of a bash `&` pipeline may redirect its children's stdout too
+    while added := {pid for pid in stdin if pid not in jobs and parent_of.get(pid) in jobs}:
+        jobs |= added
+    return jobs
 
 
 async def _end_cancelled(proc: asyncio.subprocess.Process) -> None:
@@ -217,9 +320,9 @@ async def _end_cancelled(proc: asyncio.subprocess.Process) -> None:
     themselves first. SIGTERM or SIGHUP, or a further cancel of this wait, ends that time, and so
     does the exit of `proc` when only background jobs are left."""
     # listed before the wait: a process stays one of these after its parent has exited
-    members = _tree(proc)
+    members, parent_of = _tree(proc)
     # decided here, once: a clean-up may ignore the signals later
-    jobs = _background_jobs(members)
+    jobs = _background_jobs(members, parent_of)
 
     def ends_by_itself() -> bool:
         # the jobs ignore the Ctrl-C, and with `proc` gone nothing is left to end them
