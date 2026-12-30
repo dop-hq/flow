@@ -1053,6 +1053,10 @@ A unit run listed with its wave run counts once, and a wave run's own steps are 
 An experiment known to neither the policy nor the runs exits with code 1.
 
 The runs are those under `--runs-dir`, the ones that started after `--after <run-id>`, and of these the last `--last <n>`.
+A run's start is the time its id names, and among runs whose ids name the same minute the time of their first journal event.
+`--after` therefore takes a run whose journal, with that first event, is under one of the `--runs-dir` directories.
+For any other id `dop compare` exits with code 2 and names the id and the directories it looked in, as it does for an argument that is no run id.
+The `--after` and `--until` bounds of the [`evaluate-wave` collector](https://github.com/dop-hq/flow/blob/main/.claude/skills/evaluate-wave/SKILL.md) follow the same rule in its runs directory: `--after` excludes its run, `--until` includes it, and the runs are listed oldest first.
 `--runs-dir` can be given more than once, and a run found in two directories counts once, from the first that holds it, so the saved runs of earlier waves sit beside the current ones without unpacking them into one folder.
 `--policy` names the policy.yaml as for `dop run`; `--feedback` names the feedback file as for `dop report`.
 

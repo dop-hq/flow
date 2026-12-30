@@ -4184,12 +4184,16 @@ def compare_command(
         compare as compare_runs,
     )
     from dopflow.compare_html import render_html
-    from dopflow.journal import run_order_key
+    from dopflow.journal import bound_order_key, journal_order_key
     dirs = runs_dir or [_default_runs_dir(None, repo=repo, policy=policy)]
     journals = merge_journals(dirs)
     if after is not None:
-        _require_run_id("--after", after)
-        journals = [j for j in journals if run_order_key(j.run_id) > run_order_key(after)]
+        try:
+            bound = bound_order_key("--after", after, dirs)
+        except ValueError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}", soft_wrap=True)
+            raise typer.Exit(code=2) from None
+        journals = [j for j in journals if journal_order_key(j.run_dir) > bound]
     if last is not None:
         journals = journals[-last:]
     try:

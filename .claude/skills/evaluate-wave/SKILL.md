@@ -24,7 +24,7 @@ Read `CLAUDE.md` and `docs/adr/0001-architecture.md` first. Proposals are scored
 ## Steps
 
 1. **Fix the scope and the baseline.**
-   - **Scope:** a run range (`--after <last run of the previous set>`, plus `--until` if needed), or explicit run ids.
+   - **Scope:** a run range (`--after <last run of the previous set>`, plus `--until` if needed), or explicit run ids. A bound is a run whose journal is under the runs directory the collector reads; it refuses any other with exit code 2.
    - **Places:** run `dop paths --json` and read `evaluations` (reports and raw data), `feedback` (human verdicts), `expectations` and `runs` from it. They are set by `paths` in the policy; do not assume `docs/evaluations`.
    - **Baseline:** the newest matching `*.md` in the evaluations directory. Its `.json` holds the measured numbers.
    - For a **benchmark** of workflow variants, read [`references/benchmark.md`](references/benchmark.md) now.

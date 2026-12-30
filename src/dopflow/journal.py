@@ -3034,6 +3034,18 @@ def journal_order_key(run_dir: Path) -> tuple[datetime, str, str]:
     return (time, _first_event_ts(run_dir / "events.jsonl"), run_id)
 
 
+def bound_order_key(option: str, run_id: str, runs_dirs: list[Path]) -> tuple[datetime, str, str]:
+    """`journal_order_key` of the run `run_id` that bounds a selection of runs by start time, from
+    the first of `runs_dirs` that holds its journal with a first event. Raises `ValueError` when
+    `run_id` is no run id or none of them does: the id alone names only the minute."""
+    check_run_id(run_id, option)
+    for directory in runs_dirs:
+        if _first_event_ts(directory / run_id / "events.jsonl"):
+            return journal_order_key(directory / run_id)
+    searched = ", ".join(str(d) for d in runs_dirs)
+    raise ValueError(f"{option} {run_id}: no journal of this run under {searched}")
+
+
 def find_latest_run(runs_dir: Path) -> EventJournal | None:
     """The journal of the run that started last (`list_run_journals` order)."""
     journals = list_run_journals(runs_dir)
