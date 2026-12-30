@@ -649,14 +649,35 @@ def test_a_command_cleans_up_after_the_second_ctrl_c(tmp_path: Path, command_pid
         assert _ended(int(command_pid.read_text()))
 
 
+_NOT_DUMPABLE = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(300)"
+
+
 @linux_only
 @pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize(
+    ("shell", "started"),
+    [
+        ("sh", "sleep 300"),
+        ("sh", "sleep 300 | sleep 300"),
+        # bash leaves the terminal as stdin of the first process of a `&` pipeline
+        ("bash", "sleep 300 | tee server.log >/dev/null"),
+        ("bash", "{ cd / && sleep 300; } 2>&1 | cat >/dev/null"),
+        # not `sleep`, which opens /dev/null in place of a closed stdin
+        ("sh", shlex.join([sys.executable, "-c", "import time; time.sleep(300)"]) + " <&-"),
+        # its open files are closed to another process of the same user
+        ("sh", shlex.join([sys.executable, "-c", _NOT_DUMPABLE])),
+    ],
+    ids=["program", "pipeline", "bash-pipeline", "bash-compound-pipeline", "closed-stdin", "not-dumpable"],
+)
 def test_a_background_job_does_not_hold_dop_after_the_command_has_cleaned_up(
-    tmp_path: Path, command_pid: Path
+    tmp_path: Path, command_pid: Path, shell: str, started: str
 ) -> None:
-    job = tmp_path / "job.pid"
-    cmd = f"sleep 300 & echo $! > {job}; {_cleaning_program(tmp_path, command_pid)}"
-    with _dop_run_on_a_terminal(tmp_path, cmd, grace_s=_LONG_GRACE_S) as dop:
+    job, script = tmp_path / "job.pid", tmp_path / "run.sh"
+    # the sleep lets the job set itself up before the Ctrl-C
+    script.write_text(
+        f"{started} & echo $! > {job}\nsleep 0.3\n{_cleaning_program(tmp_path, command_pid)}\n", encoding="utf-8"
+    )
+    with _dop_run_on_a_terminal(tmp_path, shlex.join([shell, str(script)]), grace_s=_LONG_GRACE_S) as dop:
         pressed = time.monotonic()
         dop.press_ctrl_c()
         assert dop.exit_status() == 130
@@ -698,6 +719,105 @@ def test_a_clean_up_that_ignores_further_ctrl_cs_finishes_after_its_parent_exite
         encoding="utf-8",
     )
     with _dop_run_on_a_terminal(tmp_path, shlex.join([sys.executable, str(parent)])) as dop:
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert log.read_text() == "sigint cleaned "
+        assert _ended(int(command_pid.read_text()))
+
+
+def _launcher(tmp_path: Path, child: list[str], *, stdin: str = "None") -> str:
+    """The command line of a program that starts `child` and exits 0.5 s after a Ctrl-C, without
+    waiting for it, and the command's shell with it."""
+    path = tmp_path / "parent.py"
+    path.write_text(
+        "import signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit()))\n"
+        f"subprocess.Popen({child!r}, stdin={stdin})\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    return shlex.join([sys.executable, str(path)])
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize(
+    ("delay_s", "stdin"),
+    [(0, "None"), (0.5, "None"), (0, "subprocess.DEVNULL"), (0.5, "subprocess.DEVNULL")],
+    ids=["at-once", "later", "at-once-without-a-terminal", "later-without-a-terminal"],
+)
+def test_a_clean_up_that_calls_system_finishes_after_its_parent_exited(
+    tmp_path: Path, command_pid: Path, delay_s: float, stdin: str
+) -> None:
+    log, child = tmp_path / "log", tmp_path / "child.py"
+    child.write_text(
+        "import os, signal, sys, time\n"
+        f"def log(word): open({str(log)!r}, 'a').write(word + ' ')\n"
+        "def clean(*_):\n"
+        "    log('sigint')\n"
+        f"    time.sleep({delay_s})\n"
+        # system() ignores SIGINT and SIGQUIT in the caller while the command runs
+        "    os.system('sleep 1.5')\n"
+        "    log('cleaned')\n"
+        "    sys.exit()\n"
+        "signal.signal(signal.SIGINT, clean)\n"
+        f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
+        f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
+        "while True:\n"
+        f"    open({str(tmp_path / 'ticks')!r}, 'a').write('.')\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    cmd = _launcher(tmp_path, [sys.executable, str(child)], stdin=stdin)
+    with _dop_run_on_a_terminal(tmp_path, cmd) as dop:
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert log.read_text() == "sigint cleaned "
+        assert _ended(int(command_pid.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+def test_a_program_in_a_system_call_at_the_ctrl_c_finishes_without_a_terminal(
+    tmp_path: Path, command_pid: Path
+) -> None:
+    log, child = tmp_path / "log", tmp_path / "child.py"
+    # system() ignores SIGINT and SIGQUIT in the program, and its shell gets them as they were before
+    work = f"trap 'sleep 1; exit' INT; while :; do printf . >> {shlex.quote(str(tmp_path / 'ticks'))}; sleep 0.05; done"
+    child.write_text(
+        "import os, time\n"
+        f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
+        f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
+        f"os.system({work!r})\n"
+        "time.sleep(0.5)\n"
+        f"open({str(log)!r}, 'a').write('cleaned')\n",
+        encoding="utf-8",
+    )
+    cmd = _launcher(tmp_path, [sys.executable, str(child)], stdin="subprocess.DEVNULL")
+    with _dop_run_on_a_terminal(tmp_path, cmd) as dop:
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert log.read_text() == "cleaned"
+        assert _ended(int(command_pid.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+def test_a_shell_trap_that_ignores_the_signals_finishes_after_its_parent_exited(
+    tmp_path: Path, command_pid: Path
+) -> None:
+    log, child = tmp_path / "log", tmp_path / "child.sh"
+    quoted = {name: shlex.quote(str(path)) for name, path in [("log", log), ("pid", command_pid)]}
+    child.write_text(
+        f"""clean() {{ trap '' INT QUIT; printf 'sigint ' >> {quoted["log"]}; sleep 1.5; """
+        f"""printf 'cleaned ' >> {quoted["log"]}; exit; }}\n"""
+        "trap clean INT\n"
+        f"echo $$ > {quoted['pid']}.tmp; mv {quoted['pid']}.tmp {quoted['pid']}\n"
+        f"while :; do printf . >> {shlex.quote(str(tmp_path / 'ticks'))}; sleep 0.05; done\n",
+        encoding="utf-8",
+    )
+    with _dop_run_on_a_terminal(tmp_path, _launcher(tmp_path, ["/bin/sh", str(child)])) as dop:
         dop.press_ctrl_c()
         assert dop.exit_status() == 130
         assert log.read_text() == "sigint cleaned "

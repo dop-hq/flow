@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import logging
 import os
 import signal
@@ -174,23 +173,42 @@ def _got_ctrl_c() -> bool:
     return cancelled_by == {signal.SIGINT}
 
 
-def _is_background_job(pid: int) -> bool:
-    """Whether `pid` ignores SIGINT and SIGQUIT, as a shell without job control starts a `&` job;
-    False where `/proc` cannot tell."""
+def _ignores_ctrl_c(pid: int) -> bool | None:
+    """Whether `pid` ignores SIGINT and SIGQUIT; None where `/proc` cannot tell."""
     try:
         status = (_PROC / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
+        return None
     # both: a clean-up that guards itself against a further Ctrl-C ignores SIGINT alone
     both = 1 << (signal.SIGINT - 1) | 1 << (signal.SIGQUIT - 1)
-    return any(int(line.split()[1], 16) & both == both for line in status.splitlines() if line.startswith("SigIgn:"))
+    masks = (int(line.split()[1], 16) for line in status.splitlines() if line.startswith("SigIgn:"))
+    return next((mask & both == both for mask in masks), None)
 
 
-def _ends_by_itself(proc: asyncio.subprocess.Process, members: dict[int, str]) -> bool:
-    """Whether to wait on for `proc` and `members` to end without a signal from dopflow: only a Ctrl-C
-    cancels, and `proc` runs or a process of `members` does that is no background job. Those ignore the
-    Ctrl-C, and with `proc` gone nothing is left to end them."""
-    return _got_ctrl_c() and (proc.returncode is None or not all(map(_is_background_job, _running(members))))
+def _open_file(pid: int, fd: int) -> str:
+    """What `/proc` says `fd` of `pid` is, such as `/dev/null` or `pipe:[7]`; empty when it is closed
+    or cannot be read."""
+    try:
+        return os.readlink(_PROC / str(pid) / "fd" / str(fd))
+    except OSError:
+        return ""
+
+
+def _background_jobs(members: dict[int, str]) -> set[int]:
+    """The processes of `members` that a shell without job control runs as `&` jobs: they ignore
+    SIGINT and SIGQUIT and read from no terminal, or write into the pipe a job reads (bash leaves the
+    terminal to the first process of a pipeline). `system()` and `trap '' INT QUIT` ignore both too:
+    a process with a child that does not is no job. None where `/proc` cannot tell."""
+    stdin = {pid: _open_file(pid, 0) for pid in members if _ignores_ctrl_c(pid)}
+    jobs = {pid for pid, file in stdin.items() if not file.startswith(("/dev/pts/", "/dev/tty"))}
+    pipes = {stdin[pid] for pid in jobs if stdin[pid].startswith("pipe:")}
+    jobs |= {pid for pid in stdin if _open_file(pid, 1) in pipes}
+    # `system()` gives its child the signals as they were, a job's children inherit them ignored; listed
+    # anew, since it may have spawned that child after `members` were listed
+    parents = {
+        parent for pid, (parent, _, _) in _process_table().items() if parent in jobs and _ignores_ctrl_c(pid) is False
+    }
+    return jobs - parents
 
 
 async def _end_cancelled(proc: asyncio.subprocess.Process) -> None:
@@ -200,10 +218,16 @@ async def _end_cancelled(proc: asyncio.subprocess.Process) -> None:
     does the exit of `proc` when only background jobs are left."""
     # listed before the wait: a process stays one of these after its parent has exited
     members = _tree(proc)
+    # decided here, once: a clean-up may ignore the signals later
+    jobs = _background_jobs(members)
+
+    def ends_by_itself() -> bool:
+        # the jobs ignore the Ctrl-C, and with `proc` gone nothing is left to end them
+        return _got_ctrl_c() and (proc.returncode is None or bool(_running(members).keys() - jobs))
+
     try:
         with contextlib.suppress(TimeoutError):
-            waiting = functools.partial(_ends_by_itself, proc, members)
-            await asyncio.wait_for(_wait_for_tree(proc, members, while_=waiting), timeout=GRACE_S)
+            await asyncio.wait_for(_wait_for_tree(proc, members, while_=ends_by_itself), timeout=GRACE_S)
     finally:
         await end_process(proc, members=members)
 

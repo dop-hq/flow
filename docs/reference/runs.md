@@ -626,10 +626,16 @@ flowchart LR
 - A process that still runs 10 s after SIGTERM gets SIGKILL.
 
 The 10 s after a Ctrl-C are for the shell of `cmd` and every process below it at the cancel.
-A background job ignores the Ctrl-C, since a shell without job control starts it with `SIGINT` and `SIGQUIT` ignored.
-Once the shell of `cmd` has exited and only processes that ignore both are left, dopflow sends them SIGTERM without waiting further.
+A background job ignores the Ctrl-C, since a shell without job control starts it with `SIGINT` and `SIGQUIT` ignored and its stdin from `/dev/null` or a pipe.
+dopflow decides once, at the cancel, which processes are background jobs: the ones that ignore both signals and whose stdin is no terminal, is closed or cannot be read.
+`bash` leaves the terminal as stdin of the first process of a `&` pipeline, so a process that ignores both and writes into the pipe a job reads is a job too.
+A process that ignores both and has a child that does not is no job: `system()` (`os.system`) ignores them in its caller and not in the command it runs.
+Once the shell of `cmd` has exited and only those jobs are left, dopflow sends them SIGTERM without waiting further.
+A process that ignores the signals later is no background job, so a clean-up that calls `system()` or runs a shell trap that starts with `trap '' INT QUIT` keeps its 10 s.
+A clean-up whose stdin is no terminal and that runs such a trap before dopflow looks counts as a background job, since the commands of the trap ignore both signals as well.
+A job started with stdin from the terminal (`server < /dev/tty &`) does not count as one.
 A clean-up that ignores only `SIGINT`, to guard itself against a further Ctrl-C, keeps its 10 s.
-Without `/proc` dopflow cannot tell what a process ignores, so a background job below the command makes it wait the full 10 s.
+Without `/proc` dopflow cannot tell what a process ignores or reads from, so a background job below the command makes it wait the full 10 s.
 A shell that dies from the Ctrl-C while its program still runs, as one does while it `wait`s for a `&` job, leaves that program without its parent, so it runs on.
 A cancel that arrives while the command starts takes effect once it has started.
 A process whose parent exited before the cancel is no longer below the command and runs on, as it does after the command's own exit: `sh -c 'server &'` leaves `server` running.
