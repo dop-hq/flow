@@ -12,6 +12,7 @@ from dopflow.engine.locks import Hold
 from dopflow.journal import (
     EventJournal,
     ExecutionRecord,
+    LoopEndedEvent,
     MetCriteria,
     ReplayLog,
     RunBase,
@@ -164,6 +165,9 @@ class LiveRun:
     """Cumulative edges taken per `<node key>:<edge kind>`. Counts start from the task's carried
     rounds (seeded on fresh and resumed passes alike), and a resume re-takes the journaled edges on
     top of them so `max` holds across resumes and across runs."""
+    walk_ends: dict[str, LoopEndedEvent] = field(default_factory=dict)
+    """Per node key, the loop end of the findings attempt the walk passed last, until it is settled
+    against the journal; none for an attempt whose findings sent the task back."""
     live_sessions: dict[str, str] = field(default_factory=dict)
     """Per node key, the latest session on the node's route, bound since the node's last start of a new
     session."""

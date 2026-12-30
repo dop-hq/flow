@@ -835,6 +835,7 @@ class StepEngine(
                 ok = False
                 task_park = exc.park
                 stopped_members = members
+            self._settle_loop_ends(run)
             if parked is not None or not ok or last:
                 break
             # a pass that ended ok: its tasks move on before the next pass starts
@@ -1432,6 +1433,12 @@ class StepEngine(
             # Check `on_findings`
             findings_key = _findings_key(self.workflow.modules.get(step.use or ""))
             findings = node_outputs.get(findings_key)
+            run.walk_ends.pop(nkey, None)  # an earlier attempt's decision is no longer the node's last
+            if findings == [] and step.on_findings is not None:
+                run.walk_ends[nkey] = self._loop_end(
+                    run, flow_name=flow_name, step=step, nid=nid, attempt=run.cursors.get(nkey, 1),
+                    reason="no_blocking", outcome="pass", findings=[],
+                )
             if isinstance(findings, list) and findings and step.on_findings is not None:
                 edge = step.on_findings
                 if self._edge_holds(

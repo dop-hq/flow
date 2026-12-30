@@ -6,9 +6,11 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
+from dopflow.audit import _render_results
 from dopflow.cli import app
 from dopflow.journal import (
     EventJournal,
+    LoopEndedEvent,
     NodeCompletedEvent,
     NodeStartedEvent,
     RunCompletedEvent,
@@ -246,3 +248,21 @@ def test_audit_of_an_unknown_attempt_exits_1(tmp_path: Path) -> None:
     _attempt_journal(runs, ok=True)
     result = runner.invoke(app, ["audit", f"{RUN}/T-1/review#7", "--runs-dir", str(runs)])
     assert result.exit_code == 1
+
+
+def test_audit_names_the_attempt_of_each_loop_end() -> None:
+    ends = [
+        LoopEndedEvent(
+            node_id="build/review", task_id="T-1", flow="build", step_id="review", attempt=n,
+            reason="max", outcome="pass",
+        )
+        for n in (3, 4, 3)
+    ]
+
+    lines = _render_results(list(ends))
+
+    assert [line.split(" for ")[0] for line in lines] == [
+        "- `build/review` attempt 3",
+        "- `build/review` attempt 4",
+        "- `build/review` attempt 3",
+    ]

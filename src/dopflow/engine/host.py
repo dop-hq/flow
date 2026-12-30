@@ -205,6 +205,8 @@ class EngineHost:
             fail_when_blocked: bool = False,
         ) -> StickyRoute: ...
 
+        def _settle_loop_ends(self, run: LiveRun) -> None: ...
+
         async def _execute_module(
             self,
             run: LiveRun,

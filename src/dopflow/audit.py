@@ -391,7 +391,7 @@ def _render_results(events: list[JournalEvent]) -> list[str]:
             continue
         if isinstance(ev, LoopEndedEvent):
             lines.append(
-                f"{node}{task}: loop ended ({_quoted(ev.reason)} -> {_quoted(ev.outcome)}), "
+                f"{node} attempt {ev.attempt}{task}: loop ended ({_quoted(ev.reason)} -> {_quoted(ev.outcome)}), "
                 f"{len(ev.open_findings)} open findings"
             )
             continue

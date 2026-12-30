@@ -1961,8 +1961,13 @@ def _add_record_cost(rec: NodeRecord, cost: float | None, estimated: float | Non
 
 
 def without_stale_loop_ends(events: list[JournalEvent]) -> list[JournalEvent]:
-    """`events` without each `loop_ended` of an attempt older than the last finished attempt of its
-    node: the later attempt's findings stand, so such an event says nothing about what is open."""
+    """`events` without each stale `loop_ended`: one of an attempt older than the last finished
+    attempt of its node says nothing about what is open, as the later attempt's findings stand. It
+    counts when the attempt's own `on_findings` edge was taken before it: the event then revises
+    that decision (a resume under an edited workflow ends the loop there). From such a revision on,
+    the ends of the node's later attempts count too: a later resume may end the loop on one of them."""
+    sent: set[tuple[str, int]] = set()
+    revised: dict[str, int] = {}  # per node, the oldest attempt whose stale end counts
     started: dict[str, int] = {}
     finished: dict[str, int] = {}
     kept: list[JournalEvent] = []
@@ -1972,10 +1977,40 @@ def without_stale_loop_ends(events: list[JournalEvent]) -> list[JournalEvent]:
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
             key = node_key(ev.node_id, ev.task_id)
             finished[key] = started.get(key, 0)
-        elif isinstance(ev, LoopEndedEvent) and ev.attempt < finished.get(node_key(ev.node_id, ev.task_id), 0):
-            continue
+        elif isinstance(ev, EdgeTakenEvent) and ev.edge == "on_findings":
+            key = node_key(ev.node_id, ev.task_id)
+            sent.add((key, started.get(key, 0)))
+        elif isinstance(ev, LoopEndedEvent):
+            key = node_key(ev.node_id, ev.task_id)
+            if ev.attempt < finished.get(key, 0):
+                if (key, ev.attempt) in sent:
+                    revised[key] = min(ev.attempt, revised.get(key, ev.attempt))
+                elif ev.attempt <= revised.get(key, ev.attempt):
+                    continue
         kept.append(ev)
     return kept
+
+
+def standing_loop_end(
+    events: list[JournalEvent], node_id: str, task_id: str | None
+) -> tuple[LoopEndedEvent | None, int]:
+    """The `loop_ended` of node `node_id` whose findings and setting `reconstruct_state` holds (the
+    last one that is not stale, unless an attempt of the node delivered findings after it), and the
+    last attempt of the node that delivered findings (0: none)."""
+    standing: LoopEndedEvent | None = None
+    started = delivered = 0
+    for ev in without_stale_loop_ends(events):
+        if not isinstance(ev, NodeStartedEvent | NodeCompletedEvent | NodeFailedEvent | LoopEndedEvent):
+            continue
+        if (ev.node_id, ev.task_id) != (node_id, task_id):
+            continue
+        if isinstance(ev, LoopEndedEvent):
+            standing = ev
+        elif isinstance(ev, NodeStartedEvent):
+            started = ev.attempt
+        elif any(k.endswith(".findings") for k in ev.outputs):
+            standing, delivered = None, started
+    return standing, delivered
 
 
 def reconstruct_state(events: list[JournalEvent]) -> RunState:
@@ -2220,6 +2255,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.open_findings_by_node[node_key(ev.node_id, ev.task_id)] = list(ev.open_findings)
             if ev.residual == "note":
                 state.residual_by_node[node_key(ev.node_id, ev.task_id)] = list(ev.open_findings)
+            else:
+                state.residual_by_node.pop(node_key(ev.node_id, ev.task_id), None)
 
         elif isinstance(ev, ResidualNotePostedEvent):
             state.residual_note_posted = True

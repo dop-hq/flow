@@ -1211,6 +1211,7 @@ Residual detection follows the journal semantics:
 
 - Review nodes with an `on_findings` loop supply their residual set through `loop_ended.open_findings`, cleared whenever the node starts again on resume.
 - A `loop_ended` of an attempt older than the last finished attempt of its node changes no open findings, here, in `dop report` and in the run's residual findings note.
+  The exception is one whose attempt's own `on_findings` edge was taken before it: a resume under an edited workflow ended the loop at that attempt, so it counts, and so do the ends of the node's later attempts journaled after it.
 - Non-loop review nodes and aborted runs that never reached `loop_ended` fall back to the node's latest `*.findings` output across completed and failed attempts, excluding findings answered with `verdict: "fixed"` in a later `*.verdicts` output.
 - Deduplication hashes the normalized `(file, line, body)` into `dedup_key` (`sha256:...`) and derives a stable short `id` (`f_...`).
   Re-occurrences record their `(run_id, found_at)` sighting and update `last_seen` (`run_id`, `found_at`, `count`) without altering existing `triage` fields.

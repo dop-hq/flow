@@ -15,6 +15,8 @@ from dopflow.journal import (
     NodeStartedEvent,
     NodeWaitingEvent,
     node_key,
+    standing_loop_end,
+    without_stale_loop_ends,
 )
 from dopflow.outputs import is_findings_key
 from dopflow.protocols import SEVERITY_RANK
@@ -82,12 +84,9 @@ def _sent_back(events: list[JournalEvent], nid: str, task_id: str | None, attemp
     return False
 
 
-def _loop_end_journaled(events: list[JournalEvent], nid: str, task_id: str | None, attempt: int) -> bool:
-    """Whether the journal holds the `loop_ended` of attempt `attempt` of node `nid`."""
-    return any(
-        isinstance(ev, LoopEndedEvent) and (ev.node_id, ev.task_id, ev.attempt) == (nid, task_id, attempt)
-        for ev in events
-    )
+def _decision(end: LoopEndedEvent) -> tuple[int, str, str, str]:
+    """What a loop end says: its attempt, reason, outcome and residual setting."""
+    return end.attempt, end.reason, end.outcome, end.residual
 
 
 class EdgeMixin(EngineHost):
@@ -114,8 +113,10 @@ class EdgeMixin(EngineHost):
         judged against an attempt before whose findings this edge sent back) or an edge already taken `max` times ends the loop with the `exhausted` outcome (upgraded
         to `fail` when `fail_severity` is set and an actionable finding at or above it remains
         open); otherwise the edge is taken (True). A loop that ends journals its reason and open
-        findings, once per attempt: a resume that comes to the attempt again journals nothing when
-        the journal holds its loop end. With outcome `fail` it then fails the flow as exhausted.
+        findings. A resume that comes to the attempt again journals them only when the journal's
+        last `loop_ended` of the attempt differs in reason, outcome or residual setting, or is
+        missing; `_settle_loop_ends` sees to the end that stands. With outcome `fail` it then fails
+        the flow as exhausted.
         """
         task, journal = run.task, run.journal
         blocking = _blocking(findings, edge.min_severity)
@@ -144,6 +145,7 @@ class EdgeMixin(EngineHost):
                     f"(on_findings max={edge.max} exhausted)"
                 )
         if reason is None:
+            run.walk_ends.pop(nkey, None)
             return True
         outcome: Literal["pass", "fail"] = "pass" if reason == "no_blocking" else edge.exhausted
         if (
@@ -154,23 +156,67 @@ class EdgeMixin(EngineHost):
         ):
             outcome = "fail"
             detail = f"{detail}; actionable findings at or above fail_severity={edge.fail_severity} remain open"
-        if not _loop_end_journaled(journal.journaled(), nid, task.id, attempt):
-            journal.append(
-                LoopEndedEvent(
-                    node_id=nid,
-                    task_id=task.id,
-                    flow=flow_name,
-                    step_id=step.step_id,
-                    attempt=attempt,
-                    reason=reason,
-                    outcome=outcome,
-                    open_findings=findings,
-                    residual=self._residual_setting(step),
-                )
-            )
+        end = self._loop_end(
+            run, flow_name=flow_name, step=step, nid=nid, attempt=attempt, reason=reason, outcome=outcome,
+            findings=findings,
+        )
+        run.walk_ends[nkey] = end
+        last = next(
+            (
+                ev
+                for ev in reversed(journal.journaled())
+                if isinstance(ev, LoopEndedEvent) and (ev.node_id, ev.task_id, ev.attempt) == (nid, task.id, attempt)
+            ),
+            None,
+        )
+        if last is None or _decision(last) != _decision(end):
+            journal.append(end)
         if outcome == "fail":
             raise _FlowFailure(detail, exhausted=True, findings=findings)
         return False
+
+    def _loop_end(
+        self,
+        run: LiveRun,
+        *,
+        flow_name: str,
+        step: StepSpec,
+        nid: str,
+        attempt: int,
+        reason: Literal["no_blocking", "stagnation", "max"],
+        outcome: Literal["pass", "fail"],
+        findings: list[Any],
+    ) -> LoopEndedEvent:
+        return LoopEndedEvent(
+            node_id=nid,
+            task_id=run.task.id,
+            flow=flow_name,
+            step_id=step.step_id,
+            attempt=attempt,
+            reason=reason,
+            outcome=outcome,
+            open_findings=findings,
+            residual=self._residual_setting(step),
+        )
+
+    def _settle_loop_ends(self, run: LiveRun) -> None:
+        """Journal the loop end the walk decided last, per node, when the journal shows another
+        one, or a later attempt the walk did not reach. Called where the walk has passed every attempt it replays: before it runs a node
+        live, and at its end. A resume under an edited workflow can decide an earlier or a later
+        attempt than the standing end names; its last decision is the one that counts.
+
+        An end that would read as stale is not journaled."""
+        for end in run.walk_ends.values():
+            events = run.journal.journaled()
+            standing, delivered = standing_loop_end(events, end.node_id, end.task_id)
+            if standing is None:
+                if delivered <= end.attempt:
+                    continue
+            elif _decision(standing) == _decision(end):
+                continue
+            if without_stale_loop_ends([*events, end])[-1] is end:
+                run.journal.append(end)
+        run.walk_ends.clear()
 
     def _residual_setting(self, step: StepSpec) -> Literal["note", "ignore"]:
         mod = self.workflow.modules.get(step.use or "")

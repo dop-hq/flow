@@ -827,6 +827,7 @@ class WaveMixin(EngineHost):
             raise
         finally:
             refresher.cancel()
+        self._settle_loop_ends(run)
         if parked is not None:
             state_file.write(stopped=True, stop_reason=str(parked))
             return WaveOutcome(

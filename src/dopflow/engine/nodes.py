@@ -318,6 +318,7 @@ class NodeMixin(EngineHost):
             # an attempt interrupted before any session of it started runs like one never started
             interrupted_rec = rec if rec.route is not None else None
 
+        self._settle_loop_ends(run)  # the node runs live: the walk is past what it replays
         if run.land_hold is not None:
             run.land_hold.at(nid)
         lock_name = lock or mod.lock
