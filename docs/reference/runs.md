@@ -180,10 +180,15 @@ The pass of a unit run reaches the base once it landed on a wave lane and that w
 A wave run that failed, was closed or skipped its land flow brought nothing there, and neither has one that has not ended.
 A task that a run outside a wave landed is on the base too.
 A lane the engine released (`lane_release` with `released: true`) holds no task, and a unit run you closed keeps on the lane only the passes it landed on a wave lane.
+A lane somebody removed holds no pass from before.
+The wave run that finds it gone journals `kept_lane_gone` (`node_id`, `unit`, `lane`, `tasks`, the tasks whose passes went with the lane, and `on_wave_lane`, those the wave lane of this wave run holds) before a unit run of the unit starts or continues, or when its pool starts for a unit it does not take ([scheduler.md](scheduler.md#a-removed-lane)).
+The tasks in `on_wave_lane` are off the unit lane while that wave run can still bring them to the base, or has.
+Once it is given up, a unit lane cut anew from its wave lane holds them again.
 The unit run that lands a kept lane lists the tasks the lane holds from earlier unit runs in `landed_tasks`, beside its own passes, and the wave applies `landed` to them with the criteria their latest pass met.
 A task that unit run was given again is listed only when it passed in that run.
 A unit run that you closed or its wave left open names the passes it landed only in `pass_ended` (`landed`).
 Each such landing also carried the tasks the unit's kept lane held then, which dopflow reads from the journals.
+A task a landing carried stays among the unit run's `landed_tasks`, with its met criteria, when the unit lane is removed afterwards.
 A unit run of several tasks whose pool names a `split` module journals `unit_planned` before its first pass: `source` (`split`), `node_id` (the split node, `<pool flow>/split`), `packages` (each `tasks` in pass order, lead first, and `reason`) and `left_out` (each `task`, `reason`, `kind`).
 A resumed unit run reads its packages from that event and runs no split again; a unit run without a `split` journals none and runs one package per task ([workflow.md](workflow.md#packages)).
 The nodes of a package carry the lead's `task_id`, and each task of the package has its own `board_transition` and `pass_ended` events.
@@ -916,7 +921,7 @@ Each task has an outcome of its own, from its own events:
 
 A task carries the run's `error` when its outcome is the run's, and `criteria_checked` only when it is `completed`.
 A wave run's `Wave steps` entry and the tasks its journal names that did not land have the wave run's outcome.
-A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`, `landed_dirty`, `lane_commits_left_out`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
+A run's warnings (`workflow_changed`, `policy_changed`, `resume_config_changed`, `work_discarded`, `node_skipped`, `route_fallback`, `landed_dirty`, `lane_commits_left_out`, `kept_lane_gone`) print as `warning:` lines under its head line, and `--json` holds them as `warnings`.
 Each task's `attempts`, `review_rounds`, `loop_decisions` and `agents` carry `run_id` beside the attempt, and the plain-text report names `(run <run-id>)` beside each attempt and review round.
 Each attempt in `duration_ms.attempts` carries `head`, `dirty`, `cmd` and `exit_code` when journaled, and the plain-text report prints `head <sha12> (clean|dirty)` and, for `exec` attempts, `exit <code>` and `cmd <command>` on the attempt's line.
 Each task's `commit` carries `size`, the `commit_size` its commit node journaled (`files`, `added`, `deleted`), or `null` when the journal holds none; the plain-text report appends `· <files> files +<added> -<deleted>` to the commit line.

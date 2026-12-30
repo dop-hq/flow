@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.14"
+CONTRACT_VERSION = "4.15"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -480,7 +480,12 @@ class WorkspaceProvider(Protocol):
     plus its other commits, its uncommitted work in place, and returns the kept refs; it raises,
     leaving the lane unchanged, when it cannot. Before a unit run's first node the engine drops the
     commits an earlier wave lane brought onto its lane, and fails the unit when that raises; a
-    provider without them takes a kept lane over as it is. `landing_branch(base_name)` and
+    provider without them takes a kept lane over as it is. `has_lane(lane)` (optional) returns
+    whether the lane `lane` exists, so that `acquire` would continue it rather than create it anew,
+    or None when the provider cannot tell; with commits, the lane is its branch, whether or not a
+    worktree of it stands. A pool asks it before it counts on the passes earlier unit runs left on a
+    unit lane; without it, or on None, the run journals alone decide what a lane holds. It only
+    reads. `landing_branch(base_name)` and
     `landing_checkout(branch)` (optional, together) keep a landing on its target:
     `landing_branch` returns the branch of the base checkout a landing on `base_name` writes
     (`base_name` when it is a branch, else the branch the base checkout is on, None when detached),

@@ -464,6 +464,31 @@ class LaneCommitsLeftOutEvent(_BaseEvent):
         )
 
 
+class KeptLaneGoneEvent(_BaseEvent):
+    """A wave run's pool `node_id` found no lane `lane` for the unit `unit`, though earlier unit
+    runs left passes on it: the workspace provider says the lane was removed. `tasks` are those
+    whose work went with it, which the unit lane holds no more. `on_wave_lane` are those the wave
+    lane of this run holds: they land with it, and are off the unit lane for as long as this run can
+    still bring them to the base or has done so."""
+
+    event: Literal["kept_lane_gone"] = "kept_lane_gone"
+    node_id: str
+    unit: str
+    lane: str
+    tasks: list[str]
+    on_wave_lane: list[str] = Field(default_factory=list)
+
+    @property
+    def warning(self) -> str:
+        if not self.tasks:
+            held = ", ".join(self.on_wave_lane)
+            return f"lane '{self.lane}' is gone; the wave lane holds {held}, which lands with the wave"
+        return (
+            f"lane '{self.lane}' is gone, and with it the passes of {', '.join(self.tasks)}, which have not reached "
+            "the base; the board keeps their status, so set a task back to ready to run it again"
+        )
+
+
 class PoolEndedEvent(_BaseEvent):
     """A wave run's pool step ended: the units that landed on the wave lane and those that did not,
     delivered as `<pool id>.landed` and `<pool id>.not_landed`."""
@@ -1272,6 +1297,7 @@ WarningEvent = (
     | RouteFallbackEvent
     | LandedDirtyEvent
     | LaneCommitsLeftOutEvent
+    | KeptLaneGoneEvent
 )
 
 
@@ -1329,6 +1355,7 @@ JournalEvent = Annotated[
     | PoolEndedEvent
     | LandSkippedEvent
     | LaneCommitsLeftOutEvent
+    | KeptLaneGoneEvent
     | PolicyChangedEvent
     | ResumeConfigChangedEvent
     | ResumeChangesAcceptedEvent,
@@ -1602,7 +1629,7 @@ def format_event(
             what += " · written" if ev.ok else f" · write failed: {ev.error}"
         case SnapshotTakenEvent():
             what = f"{ev.node_id} attempt {ev.attempt} -> {ev.ref}"
-        case LandedDirtyEvent() | LaneCommitsLeftOutEvent():
+        case LandedDirtyEvent() | LaneCommitsLeftOutEvent() | KeptLaneGoneEvent():
             what = ev.warning
         case LandSkippedEvent():
             what = f"{ev.flow} skipped · {ev.reason}"
@@ -2129,7 +2156,7 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.warning_events = [
                 w
                 for w in state.warning_events
-                if isinstance(w, NodeSkippedEvent | RouteFallbackEvent | LaneCommitsLeftOutEvent)
+                if isinstance(w, NodeSkippedEvent | RouteFallbackEvent | LaneCommitsLeftOutEvent | KeptLaneGoneEvent)
             ]
 
         elif isinstance(ev, WarningEvent):
@@ -2981,25 +3008,27 @@ def kept_lane_tasks(runs_dir: Path, *, exclude_run: str | None = None) -> dict[s
     return {unit: list(passes) for unit, passes in lanes.items() if passes}
 
 
-def kept_lane_met_criteria(
-    runs_dir: Path, unit_id: str, kept_tasks: list[str], *, exclude_run: str | None = None
-) -> dict[str, MetCriteria]:
-    """Per task in `kept_tasks` that the kept lane of `unit_id` holds, the agent criteria its latest
-    pass there met; a task whose pass met none is left out."""
-    if not kept_tasks:
-        return {}
-    passes = _unit_lanes(runs_dir, exclude_run=exclude_run).get(unit_id, {})
-    return {t: met for t in kept_tasks if (met := passes.get(t)) is not None and (met.ac or met.dod)}
+def lane_is_gone(workspace: object, unit_id: str) -> bool:
+    """Whether the workspace provider `workspace` says the unit lane of `unit_id` is removed. A
+    provider without `has_lane`, or one that cannot tell, leaves it to the journals."""
+    has_lane = getattr(workspace, "has_lane", None)
+    return has_lane is not None and has_lane(f"lane-{unit_id}") is False
+
+
+def existing_lane_tasks(runs_dir: Path, workspace: object) -> dict[str, list[str]]:
+    """`kept_lane_tasks` without the units whose lane is gone (`lane_is_gone`): what a reader sees
+    before a wave has journaled `kept_lane_gone` for them."""
+    return {u: tasks for u, tasks in kept_lane_tasks(runs_dir).items() if not lane_is_gone(workspace, u)}
 
 
 class _LaneChange(NamedTuple):
     """What a journal event does to the unit lanes: a `pass` puts `task` on the lane of `unit`, a
     `base` takes `task` off every lane as its change reached the base, a `release` empties the
-    lane of `unit`, and a `carry` is a landed pass of the unit run `run` of `unit`, which takes
+    lane of `unit`, a `gone` takes `task` off the lane of `unit`, which was removed, and a `carry` is a landed pass of the unit run `run` of `unit`, which takes
     every task on that lane along, apart from its `own`; with `brought` they reach the base."""
 
     at: datetime
-    kind: Literal["pass", "base", "release", "carry"]
+    kind: Literal["pass", "base", "release", "gone", "carry"]
     unit: str = ""
     task: str = ""
     met: MetCriteria = MetCriteria()
@@ -3009,7 +3038,7 @@ class _LaneChange(NamedTuple):
 
 
 def _unit_lanes(
-    runs_dir: Path, *, exclude_run: str | None = None, carried: dict[str, dict[str, None]] | None = None
+    runs_dir: Path, *, exclude_run: str | None = None, carried: dict[str, dict[str, MetCriteria]] | None = None
 ) -> dict[str, dict[str, MetCriteria]]:
     """Per unit, the passes on its lane that have not reached the base, each task with the criteria
     of its latest one, replayed from all run journals in the order of their events.
@@ -3018,7 +3047,13 @@ def _unit_lanes(
     wave run brought it there (`_reached_base`). A lane the engine released holds nothing. A closed
     unit run keeps only the passes it landed on a wave lane.
 
-    `carried` collects, per unit run, the tasks of earlier unit runs its landed passes took along."""
+    A lane somebody removed holds none of the `tasks` its `kept_lane_gone` names. Those it names
+    `on_wave_lane` are off it as long as the wave run that journaled it brought them to the base or
+    still can (`awaits_resume`); once that run is given up, a lane cut anew from its wave lane
+    carries them again.
+
+    `carried` collects, per unit run, the tasks of earlier unit runs its landed passes took along,
+    each with the criteria its latest pass had met then."""
     reached = functools.cache(lambda wave_run: _reached_base(runs_dir, wave_run))
     changes: list[_LaneChange] = []
     for journal in list_run_journals(runs_dir):
@@ -3045,6 +3080,10 @@ def _unit_lanes(
                 changes.extend(_LaneChange(at, "base", task=t) for t in ev.landed_tasks)
             elif isinstance(ev, LaneReleaseEvent) and ev.released and unit is not None:
                 changes.append(_LaneChange(at, "release", unit))
+            elif isinstance(ev, KeptLaneGoneEvent):
+                holds = reached(journal.run_id) is not None or awaits_resume(state)
+                off = [*ev.tasks, *(ev.on_wave_lane if holds else [])]
+                changes.extend(_LaneChange(at, "gone", ev.unit, t) for t in off)
     lanes: dict[str, dict[str, MetCriteria]] = {}
     for change in sorted(changes, key=lambda c: c.at):
         if change.kind == "pass":
@@ -3052,10 +3091,13 @@ def _unit_lanes(
         elif change.kind == "base":
             for passes in lanes.values():
                 passes.pop(change.task, None)
+        elif change.kind == "gone":
+            lanes.get(change.unit, {}).pop(change.task, None)
         elif change.kind == "carry":
-            mates = [t for t in lanes.get(change.unit, {}) if t not in change.own]
+            on_lane = lanes.get(change.unit, {})
+            mates = [t for t in on_lane if t not in change.own]
             if carried is not None:
-                carried.setdefault(change.run, {}).update(dict.fromkeys(mates))
+                carried.setdefault(change.run, {}).update({t: on_lane[t] for t in mates})
             if change.brought:
                 for passes in lanes.values():
                     for task in mates:
@@ -3681,13 +3723,19 @@ def landed_passes(journal: EventJournal) -> list[str]:
 def landed_on_wave_lane(runs_dir: Path, journal: EventJournal) -> list[str]:
     """The tasks the landings of the unit run of `journal` brought to the wave lane, read from the
     journals, also when it wrote no `run_completed`: those whose pass it landed (`landed_passes`),
-    then those of earlier unit runs its unit's kept lane carried along."""
-    landed = landed_passes(journal)
-    if not landed:
-        return []
-    carried: dict[str, dict[str, None]] = {}
+    then those of earlier unit runs its unit's kept lane carried along (`carried_to_wave_lane`)."""
+    return [*landed_passes(journal), *carried_to_wave_lane(runs_dir, journal)]
+
+
+def carried_to_wave_lane(runs_dir: Path, journal: EventJournal) -> dict[str, MetCriteria]:
+    """The tasks of earlier unit runs that the landings of the unit run of `journal` took along from
+    its unit's kept lane, each with the agent criteria its latest pass had met. They are read as of
+    each landing, so they stay when that lane is released or removed afterwards."""
+    if not landed_passes(journal):
+        return {}
+    carried: dict[str, dict[str, MetCriteria]] = {}
     _unit_lanes(runs_dir, carried=carried)
-    return [*landed, *carried.get(journal.run_id, {})]
+    return carried.get(journal.run_id, {})
 
 
 class RunHold(NamedTuple):
@@ -3763,8 +3811,9 @@ def _held_by_unit_run(
 ) -> bool:
     """Whether the unit run of `journal`, in state `unit`, of the wave of `wave_events` holds `task`.
 
-    Open or completed, it holds the tasks of its unit without those its `split` left out, and the
-    ones its unit's kept lane carries, which `kept` (`kept_lane_tasks`) lists. Failed or parked
+    Open or completed, it holds the tasks of its unit without those its `split` left out, the ones
+    its unit's kept lane carries, which `kept` (`kept_lane_tasks`) lists, and what its landings
+    brought to the wave lane. Failed or parked
     (`task.park`), it holds what it landed; closed, what its landings brought to the wave lane."""
     unit_id = unit.only_task
     if unit_id is None:
@@ -3779,7 +3828,7 @@ def _held_by_unit_run(
         return True
     if task in _unit_run_tasks(wave_events, journal, unit) and task not in {entry.task for entry in unit.left_out}:
         return True
-    return task in kept().get(unit_id, [])
+    return task in kept().get(unit_id, []) or task in landed_on_wave_lane(journal.run_dir.parent, journal)
 
 
 def resumable_runs(

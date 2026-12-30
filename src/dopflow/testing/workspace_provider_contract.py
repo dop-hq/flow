@@ -1,5 +1,5 @@
 """Contract kit for `WorkspaceProvider`s: checks of the behaviour `dopflow.plugin.WorkspaceProvider`
-promises, including optional `release`, `checkout_copy`/`remove_copy` and `diff_stats`.
+promises, including optional `release`, `checkout_copy`/`remove_copy`, `has_lane` and `diff_stats`.
 
 A provider package describes its provider in a `WorkspaceProviderContractCase` and runs every check,
 for example with pytest:
@@ -160,6 +160,18 @@ def check_drops_commits_only_as_a_pair_when_supported(case: WorkspaceProviderCon
     assert provider.head(ws) == head
 
 
+def check_has_lane_follows_the_lane_when_supported(case: WorkspaceProviderContractCase, tmp_path: Path) -> None:
+    """Optional `has_lane` never says a lane exists that was not acquired, nor that an acquired one
+    is gone; None says it cannot tell."""
+    provider, base_ref = case.make_provider(_fresh(tmp_path, "has-lane"))
+    has_lane = getattr(provider, "has_lane", None)
+    if has_lane is None:
+        return
+    assert has_lane("lane-contract") in (False, None), "a lane nobody acquired does not exist"
+    provider.acquire("lane-contract", base_ref)
+    assert has_lane("lane-contract") in (True, None), "an acquired lane exists"
+
+
 def check_landing_checkout_has_the_landing_branch_when_supported(
     case: WorkspaceProviderContractCase, tmp_path: Path
 ) -> None:
@@ -248,6 +260,7 @@ WORKSPACE_PROVIDER_CONTRACT_CHECKS: list[Callable[[WorkspaceProviderContractCase
     check_keeps_and_resets_without_losing_work,
     check_restore_returns_to_a_snapshot_when_supported,
     check_drops_commits_only_as_a_pair_when_supported,
+    check_has_lane_follows_the_lane_when_supported,
     check_landing_checkout_has_the_landing_branch_when_supported,
     check_release_reports_a_lane_release_when_supported,
     check_disposable_copy_isolates_writes_when_supported,

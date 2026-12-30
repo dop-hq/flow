@@ -1,0 +1,437 @@
+"""A unit lane somebody removed by hand holds nothing: a unit run that starts on a new lane names no
+task of earlier unit runs, no dependency counts as met through it, and the wave run says once which
+tasks went with it. A lane whose worktree alone is gone is still the lane."""
+
+import shutil
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_wave import FakeHarness, _data, _engine, _events, _git, _repo, _tasks, _transitions, _wave
+from test_wave_isolation import _git_engine
+from test_wave_units import CriteriaExecs, _criteria_board, _criteria_workflow
+
+from dopflow.cli import _log_printer
+from dopflow.engine import ExecResult, WaveOutcome
+from dopflow.journal import (
+    EventJournal,
+    KeptLaneGoneEvent,
+    UnitRunStartedEvent,
+    _held_by_unit_run,
+    close_run,
+    kept_lane_tasks,
+)
+from dopflow.schema import WorkflowSpec
+from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
+
+pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
+
+
+def _workflow(flags: Path, repo: Path, *, land_per: str) -> WorkflowSpec:
+    """Each pass commits a line to the file of its task; it parks while `flags/park-<task>` exists
+    and fails while `flags/fail-<task>` does, and the wave fails while `flags/fail-wave` does. A pass
+    of a task with `flags/remove-<task>` removes the lane of the unit P first."""
+    data = _data()
+    data["units"] = {"by": "parent"}
+    data["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    remove = (
+        f"git -C {repo} worktree remove --force {repo}/.dopflow/worktrees/lane-P && "
+        f"git -C {repo} branch -qD dop/lane-P"
+    )
+    data["modules"] = {
+        "impl": {
+            "type": "exec",
+            "park_on_exit": 75,
+            "cmd": f"if test -e {flags}/remove-{{{{task.id}}}}; then {remove}; fi; "
+            f"test ! -e {flags}/park-{{{{task.id}}}} || exit 75; "
+            f"echo {{{{task.id}}}} >> {{{{task.id}}}}.txt && git add -A && git commit -qm {{{{task.id}}}} && "
+            f"test ! -e {flags}/fail-{{{{task.id}}}}",
+        },
+        "finish": {"type": "exec", "cmd": f"test ! -e {flags}/fail-wave"},
+        "merge": {
+            "type": "exec",
+            "access": "base-write",
+            "lock": "base",
+            "cmd": "git -C {{base.dir}} merge -q --ff-only {{lane.branch}}",
+        },
+    }
+    data["flows"] = {
+        "build": [
+            {"id": "lanes", "type": "pool", "concurrency": 1, "items": "wave.units", "run": "unit", "land_per": land_per},
+            {"use": "finish"},
+        ],
+        "unit": [{"use": "impl"}],
+        "land": [{"use": "merge"}],
+    }
+    return WorkflowSpec.model_validate(data)
+
+
+class Setup:
+    """A repo and a board of T-1 and T-2, both of the unit P, after a wave in which T-1 passed, T-2
+    failed and the wave's own step failed: the kept lane of P holds T-1."""
+
+    def __init__(self, tmp_path: Path, *, land_per: str, close: bool = True, depends: bool = False) -> None:
+        self.tmp_path = tmp_path
+        self.flags = tmp_path / "flags"
+        self.flags.mkdir()
+        self.repo = _repo(tmp_path)
+        self.tasks: FakeTaskProvider = _tasks(
+            tmp_path / "tasks.yaml",
+            {"id": "T-1", "parent_id": "P"},
+            {"id": "T-2", "parent_id": "P", **({"dependencies": ["T-1"]} if depends else {})},
+        )
+        self.wf = _workflow(self.flags, self.repo, land_per=land_per)
+        self.flag("fail-T-2", "fail-wave")
+        self.first = self.wave()
+        assert not self.first.ok
+        assert kept_lane_tasks(self.runs) == {"P": ["T-1"]}
+        if close:
+            close_run(self.runs, self.first.run_id, reason="given up")
+        self.unflag("fail-T-2", "fail-wave")
+        self.tasks.set_status("T-2", "ready")
+        self.status_of_t1 = self.status("T-1")
+        assert self.status_of_t1 != "done"
+
+    @property
+    def runs(self) -> Path:
+        return self.tmp_path / "runs"
+
+    def flag(self, *names: str) -> None:
+        for name in names:
+            (self.flags / name).write_text("", encoding="utf-8")
+
+    def unflag(self, *names: str) -> None:
+        for name in names:
+            (self.flags / name).unlink()
+
+    def wave(self) -> WaveOutcome:
+        return _wave(_git_engine(self.wf, self.tmp_path, self.repo, self.tasks))
+
+    def status(self, task_id: str) -> str:
+        return self.tasks.get_task(task_id).status
+
+    def lane(self) -> Path:
+        return self.repo / ".dopflow" / "worktrees" / "lane-P"
+
+    def remove_lane(self) -> None:
+        _git(self.repo, "worktree", "remove", "--force", str(self.lane()))
+        _git(self.repo, "branch", "-D", "dop/lane-P")
+
+    def commits_on_main(self) -> list[str]:
+        return _git(self.repo, "log", "--format=%s", "main").splitlines()
+
+
+def _gone(outcome: WaveOutcome) -> list[KeptLaneGoneEvent]:
+    return [e for e in _events(outcome.events_path) if isinstance(e, KeptLaneGoneEvent)]
+
+
+def _landed_tasks(outcome: WaveOutcome) -> list[str]:
+    (unit,) = outcome.units
+    return unit.landed_tasks
+
+
+@pytest.mark.parametrize("land_per", ["task", "unit"])
+def test_a_unit_run_on_a_new_lane_names_no_task_of_earlier_unit_runs(
+    tmp_path: Path, land_per: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup = Setup(tmp_path, land_per=land_per)
+    setup.remove_lane()
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert setup.commits_on_main() == ["T-2", "base"]
+    assert _landed_tasks(outcome) == ["T-2"]
+    assert _transitions(_events(outcome.events_path)) == [("T-2", "landed")]
+    assert setup.status("T-1") == setup.status_of_t1 and setup.status("T-2") == "done"
+    assert kept_lane_tasks(setup.runs) == {}
+
+    (event,) = _gone(outcome)
+    assert (event.unit, event.lane, event.tasks) == ("P", "lane-P", ["T-1"])
+    _log_printer(setup.runs, log=False, full=False, prefix_task=False)(event)
+    warned = " ".join(capsys.readouterr().err.split())
+    assert "warning:" in warned and "lane-P" in warned and "T-1" in warned
+
+
+@pytest.mark.parametrize("land_per", ["task", "unit"])
+def test_a_dependency_on_a_task_of_a_removed_lane_is_not_met(tmp_path: Path, land_per: str) -> None:
+    setup = Setup(tmp_path, land_per=land_per, depends=True)
+    setup.remove_lane()
+
+    outcome = setup.wave()
+
+    (unit,) = outcome.units
+    assert unit.status == "not_started" and "T-1" in (unit.error or ""), unit.error
+    assert setup.commits_on_main() == ["base"]
+    assert setup.status("T-2") == "ready"
+    assert [e.tasks for e in _gone(outcome)] == [["T-1"]]
+
+
+def test_the_wave_runs_warn_of_a_removed_lane_once(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, land_per="task")
+    setup.remove_lane()
+    setup.flag("fail-T-2")
+    second = setup.wave()
+    assert [e.tasks for e in _gone(second)] == [["T-1"]]
+    setup.unflag("fail-T-2")
+    setup.tasks.set_status("T-2", "ready")
+
+    third = setup.wave()
+
+    assert third.ok and third.landed, third.error
+    assert _gone(third) == [] and _landed_tasks(third) == ["T-2"]
+
+
+@pytest.mark.parametrize("land_per", ["task", "unit"])
+@pytest.mark.parametrize("removal", ["nothing", "worktree remove", "directory deleted"])
+def test_a_lane_that_still_exists_lands_its_kept_tasks(tmp_path: Path, land_per: str, removal: str) -> None:
+    setup = Setup(tmp_path, land_per=land_per, depends=True)
+    if removal == "worktree remove":
+        _git(setup.repo, "worktree", "remove", "--force", str(setup.lane()))
+    elif removal == "directory deleted":
+        shutil.rmtree(setup.lane())
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert _landed_tasks(outcome) == ["T-2", "T-1"]
+    assert "T-1" in setup.commits_on_main()
+    assert setup.status("T-1") == "done"
+    assert _gone(outcome) == []
+
+
+def test_a_continued_unit_run_on_a_removed_lane_names_no_task_of_earlier_unit_runs(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, land_per="unit")
+    setup.flag("park-T-2")
+    parked = setup.wave()
+    assert parked.parked, parked.error
+    setup.remove_lane()
+    setup.unflag("park-T-2")
+
+    outcome = setup.wave()
+
+    assert outcome.run_id == parked.run_id and outcome.ok and outcome.landed, outcome.error
+    assert _landed_tasks(outcome) == ["T-2"]
+    assert setup.status("T-1") == setup.status_of_t1
+    assert [e.tasks for e in _gone(outcome)] == [["T-1"]]
+
+
+def test_a_lane_removed_while_the_wave_runs_is_seen_before_its_unit_starts(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, land_per="task")
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "A-1"},
+        {"id": "T-1", "parent_id": "P", "status": setup.status_of_t1},
+        {"id": "T-2", "parent_id": "P"},
+    )
+    setup.flag("remove-A-1")
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert {u.unit_id: u.landed_tasks for u in outcome.units} == {"A-1": ["A-1"], "P": ["T-2"]}
+    assert setup.status("T-1") == setup.status_of_t1
+    assert [e.tasks for e in _gone(outcome)] == [["T-1"]]
+
+
+def test_what_the_wave_lane_holds_of_a_removed_lane_lands_with_its_wave(tmp_path: Path) -> None:
+    """The unit P landed on the wave lane and kept its unit lane, then its wave parked on Z."""
+    setup = Setup(tmp_path, land_per="task")
+    setup.wf.scheduler.release_landed = False
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": setup.status_of_t1},
+        {"id": "T-2", "parent_id": "P"},
+        {"id": "Z-1"},
+    )
+    setup.flag("park-Z-1")
+    parked = setup.wave()
+    assert parked.parked, parked.error
+    assert _git(setup.repo, "branch", "--list", "dop/lane-P"), "the unit lane of P stays"
+    setup.remove_lane()
+    setup.unflag("park-Z-1")
+
+    outcome = setup.wave()
+
+    assert outcome.run_id == parked.run_id and outcome.ok and outcome.landed, outcome.error
+    assert "T-1" in setup.commits_on_main() and setup.status("T-1") == "done"
+    assert [(e.tasks, e.on_wave_lane) for e in _gone(outcome)] == [([], ["T-1", "T-2"])]
+    assert kept_lane_tasks(setup.runs) == {}
+
+
+class VanishingLanes(FakeWorkspaceProvider):
+    """Says the lane of the unit P is gone while `gone()` holds."""
+
+    def __init__(self, root: Path, gone: Callable[[], object] = lambda: False) -> None:
+        super().__init__(root, shared=False)
+        self.gone = gone
+
+    def has_lane(self, lane: str) -> bool:
+        return not (lane == "lane-P" and self.gone())
+
+
+class ParkingExecs(CriteriaExecs):
+    """`commit T-3` parks while `park` is set and exits 1 while `broken` is."""
+
+    park = False
+    broken = False
+
+    async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+        if cmd.startswith("commit T-3 ") and (self.park or self.broken):
+            self.calls.append((cmd, cwd))
+            return ExecResult(75 if self.park else 1, stderr="T-3 cannot commit")
+        return await super().__call__(cmd, cwd, env, **kw)
+
+
+@pytest.mark.parametrize("then", ["resumed", "resumed and fails", "closed"])
+def test_a_task_a_landing_carried_lands_though_the_lane_is_removed_afterwards(tmp_path: Path, then: str) -> None:
+    """T-2 of a `land_per: task` unit run lands on the wave lane and takes T-1 of an earlier unit
+    run along; the run parks on T-3, and the unit lane is removed."""
+    tasks = _criteria_board(tmp_path, ("T-1", "ready"), ("T-2", "todo"), ("T-3", "todo"))
+    wf = _criteria_workflow(land_per="task")
+    wf.modules["commit"].park_on_exit = 75
+    lanes = VanishingLanes(tmp_path / "lanes")
+    execs = ParkingExecs()
+
+    def wave() -> WaveOutcome:
+        return _wave(_engine(wf, tmp_path, tasks, FakeHarness(), execs, workspace=lanes))
+
+    execs.finish_fails = True
+    close_run(tmp_path / "runs", wave().run_id, reason="given up")
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}
+    execs.finish_fails = False
+    # the board shows the criterion open, so only what the landing wave knows as met counts for it
+    for item in tasks.get_task("T-1").criteria:
+        item.checked = False
+    tasks.set_status("T-2", "ready")
+    tasks.set_status("T-3", "ready")
+    execs.park = True
+    parked = wave()
+    assert parked.parked, parked.error
+    (started,) = [e for e in _events(parked.events_path) if isinstance(e, UnitRunStartedEvent)]
+    unit_run = EventJournal(tmp_path / "runs" / str(started.run_id))
+
+    if then == "closed":
+        close_run(tmp_path / "runs", unit_run.run_id, reason="given up")
+    lanes.gone = lambda: True
+    if then != "closed":
+        again = wave()
+        assert again.parked, again.error
+        assert [(e.tasks, e.on_wave_lane) for e in _gone(again)] == [([], ["T-1"])]
+        assert _held_by_unit_run(
+            "T-1", _events(again.events_path), unit_run, unit_run.reconstruct(), dict
+        ), "the wave lane holds it"
+    execs.park = False
+    execs.broken = then == "resumed and fails"
+    outcome = wave()
+
+    assert outcome.run_id == parked.run_id and outcome.landed, outcome.error
+    landed = {"resumed": ["T-2", "T-3", "T-1"]}.get(then, ["T-2", "T-1"])
+    assert _landed_tasks(outcome) == landed
+    assert outcome.units[0].met_criteria["T-1"].ac == [1]
+    # `landed` applies only when the wave knows the criterion of T-1 as met, else T-1 stays blocked
+    assert tasks.get_task("T-1").status == "done"
+    # a closed unit run holds its own passes no more than an earlier one does
+    assert [e.on_wave_lane for e in _gone(outcome)] == [["T-1", "T-2"] if then == "closed" else ["T-1"]], "once"
+
+
+def test_a_carried_task_stays_on_a_lane_cut_anew_from_a_wave_lane_that_never_reached_the_base(tmp_path: Path) -> None:
+    """T-2 of the second wave takes T-1 to its wave lane; the unit lane is removed, the continued
+    unit run cuts it anew from that wave lane, and the wave is given up."""
+    flags = tmp_path / "flags"
+    flags.mkdir()
+    repo = _repo(tmp_path)
+    tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P"},
+        {"id": "T-2", "parent_id": "P"},
+        {"id": "T-3", "parent_id": "P", "status": "todo"},
+    )
+    wf = _workflow(flags, repo, land_per="task")
+    wf.tasks.transitions.failure = None
+    runs = tmp_path / "runs"
+
+    def wave(*names: str) -> WaveOutcome:
+        for flag in flags.iterdir():
+            flag.unlink()
+        for name in names:
+            (flags / name).write_text("", encoding="utf-8")
+        return _wave(_git_engine(wf, tmp_path, repo, tasks))
+
+    close_run(runs, wave("fail-T-2", "fail-wave").run_id, reason="given up")
+    tasks.set_status("T-2", "ready")
+    tasks.set_status("T-3", "ready")
+    assert wave("park-T-3").parked
+    _git(repo, "worktree", "remove", "--force", str(repo / ".dopflow" / "worktrees" / "lane-P"))
+    _git(repo, "branch", "-D", "dop/lane-P")
+    close_run(runs, wave("fail-T-3", "fail-wave").run_id, reason="given up")
+    assert "T-1" in kept_lane_tasks(runs)["P"]
+    tasks.set_status("T-3", "ready")
+
+    outcome = wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert "T-1" in _git(repo, "log", "--format=%s", "main").splitlines()
+    assert "T-1" in _landed_tasks(outcome) and tasks.get_task("T-1").status == "done"
+
+
+def test_what_a_given_up_wave_lane_held_of_a_removed_lane_is_named_by_the_next_wave(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, land_per="task")
+    setup.wf.scheduler.release_landed = False
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": setup.status_of_t1},
+        {"id": "T-2", "parent_id": "P"},
+        {"id": "T-3", "parent_id": "P", "status": "todo"},
+        {"id": "Z-1"},
+    )
+    setup.flag("park-Z-1")
+    assert setup.wave().parked
+    setup.remove_lane()
+    still_parked = setup.wave()
+    assert [(e.tasks, e.on_wave_lane) for e in _gone(still_parked)] == [([], ["T-1", "T-2"])]
+    third = setup.wave()
+    assert third.run_id == still_parked.run_id and third.parked
+    assert [(e.tasks, e.on_wave_lane) for e in _gone(third)] == [([], ["T-1", "T-2"])], "once"
+    close_run(setup.runs, third.run_id, reason="given up")
+    setup.unflag("park-Z-1")
+    setup.tasks.set_status("T-3", "ready")
+
+    outcome = setup.wave()
+
+    assert [(e.tasks, e.on_wave_lane) for e in _gone(outcome)] == [(["T-1", "T-2"], [])]
+    assert outcome.ok and outcome.landed, outcome.error
+    assert "T-1" not in setup.commits_on_main() and "T-2" not in setup.commits_on_main()
+    assert setup.status("T-1") != "done" and setup.status("T-2") != "done"
+
+
+def test_a_wave_names_a_removed_lane_of_a_unit_it_does_not_take(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, land_per="task")
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": "in_review"},
+        {"id": "T-2", "parent_id": "P", "status": "blocked"},
+        {"id": "Q-1", "parent_id": "Q"},
+    )
+    setup.remove_lane()
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert [(e.unit, e.tasks) for e in _gone(outcome)] == [("P", ["T-1"])]
+    assert kept_lane_tasks(setup.runs) == {}
+    assert setup.status("T-1") == "in_review"
+
+
+def test_a_wave_leaves_a_kept_lane_of_tasks_its_board_does_not_hold(tmp_path: Path) -> None:
+    """A runs directory two repositories share: the lane of P is another repository's."""
+    setup = Setup(tmp_path, land_per="task")
+    setup.tasks = _tasks(tmp_path / "tasks.yaml", {"id": "Q-1", "parent_id": "Q"})
+    setup.remove_lane()
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert _gone(outcome) == []
+    assert kept_lane_tasks(setup.runs) == {"P": ["T-1"]}

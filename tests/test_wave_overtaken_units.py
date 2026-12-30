@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import yaml
+from test_wave_lane_gone import VanishingLanes
 from test_workflow_extends import (
     _events_of,
     _layout,
@@ -25,6 +26,7 @@ from dopflow.cli import app
 from dopflow.engine import StepEngine
 from dopflow.journal import (
     EventJournal,
+    KeptLaneGoneEvent,
     RunCompletedEvent,
     RunStartedEvent,
     UnitRunEndedEvent,
@@ -1357,3 +1359,54 @@ def test_a_unit_run_that_passed_a_task_again_after_another_run_completed_it_stil
     assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
     assert _ends(tmp_path, wave)["P"]["landed_tasks"] == ["T-0", "T-1"], result.output
     assert kept_lane_tasks(tmp_path / "runs") == {}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_removed_lane_leaves_an_overtaken_unit_run_nothing_that_stops_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt = tmp_path / "root" / "inside.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("prompt v1\n", encoding="utf-8")
+    doc = _doc(tmp_path)
+    doc["units"] = {"by": "parent"}
+    doc["resume"] = {"on_change": "stop"}
+    doc["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    doc["modules"]["inside"] = {
+        "type": "exec",
+        "cmd": f"test {{{{task.id}}}} = T-0 || test -e {tmp_path}/inside && exit 0; "
+        f"test -e {tmp_path}/park && exit 75; exit 1",
+        "park_on_exit": 75,
+        "prompt": str(prompt),
+    }
+    base, _child, args = _layout(tmp_path, doc, "T-0", "T-1")
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["parent_id"] = "P"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    lanes = VanishingLanes(tmp_path / "lanes")
+    monkeypatch.setattr("dopflow.cli._workspace_provider", lambda repo, policy: lanes)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-0 passes on the lane of P, T-1 fails
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-0"]}
+    _set_status(tmp_path, "T-1", "ready")
+    (tmp_path / "park").touch()
+    parked = runner.invoke(app, ["run", *args])  # the unit run parks on T-1
+    statuses = [EventJournal(tmp_path / "runs" / r).reconstruct().status for r in _run_of(tmp_path, "P")]
+    assert statuses.count("interrupted") == 1, parked.output
+    _complete_outside(tmp_path, base, args, "T-1")
+    _set_status(tmp_path, "T-0", "in_review")
+    lanes.gone = lambda: True
+    _write(base, doc)
+    prompt.write_text("prompt v2\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    wave = _run_of(tmp_path, "wave")[-1]
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert _ends(tmp_path, wave)["P"]["status"] == "not_started"
+    (gone,) = [e for e in EventJournal(tmp_path / "runs" / wave).read_events() if isinstance(e, KeptLaneGoneEvent)]
+    assert gone.tasks == ["T-0"]

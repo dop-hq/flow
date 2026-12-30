@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -77,6 +78,7 @@ from dopflow.journal import (
     ConfigChange,
     EventJournal,
     JournalEvent,
+    KeptLaneGoneEvent,
     KeptOut,
     LandSkippedEvent,
     MetCriteria,
@@ -99,12 +101,13 @@ from dopflow.journal import (
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
+    carried_to_wave_lane,
+    existing_lane_tasks,
     extends_run_file,
     finished_note,
-    kept_lane_met_criteria,
     kept_lane_tasks,
     landed_on_wave_lane,
-    landed_passes,
+    lane_is_gone,
     list_run_journals,
     new_run_id,
     open_unit_runs,
@@ -533,7 +536,9 @@ class WaveMixin(EngineHost):
                     unit_events = unit_journal.read_events()
                     if unit_journal.reconstruct().status != "interrupted":
                         continue
-                    if unit_run_finish(self.runs_dir, unit_journal, wave_events).overtaken:
+                    # the pool journals a removed lane only once it runs: ask the provider here
+                    lanes = functools.partial(existing_lane_tasks, self.runs_dir, self.workspace)
+                    if unit_run_finish(self.runs_dir, unit_journal, wave_events, kept=lanes).overtaken:
                         continue  # the pool does not continue it
                     first_task_id = (prior.unit_tasks.get(unit_id) or [unit_id])[0]
                     task: Task | None = None
@@ -918,6 +923,57 @@ class WaveMixin(EngineHost):
 
     # -------------------------------------------------------------- pools
 
+    def _forget_gone_lane(self, run: LiveRun, nid: str, unit_id: str, kept: dict[str, list[str]]) -> None:
+        """When the workspace provider says the lane of `unit_id` is gone, journal `kept_lane_gone`
+        for what earlier unit runs left on it, and take that out of `kept`. A provider without
+        `has_lane`, or one that cannot tell, leaves it to the journals.
+
+        The passes of a unit run of this wave that is still to be continued stay: they are its own."""
+        lane = f"lane-{unit_id}"
+        if unit_id not in kept or not lane_is_gone(self.workspace, unit_id):
+            return
+        events = run.journal.read_events()
+        ends = [e for e in events if isinstance(e, UnitRunEndedEvent)]
+        ended = {e.run_id for e in ends}
+        on_wave = {t for e in ends if e.unit == unit_id for t in e.landed_tasks}
+        own: set[str] = set()
+        for ev in events:
+            if not isinstance(ev, UnitRunStartedEvent) or ev.unit != unit_id:
+                continue
+            if ev.run_id is None or ev.run_id in ended:
+                continue
+            journal = EventJournal(self.runs_dir / ev.run_id)
+            on_wave.update(landed_on_wave_lane(self.runs_dir, journal))
+            state = journal.reconstruct()
+            if state.status == "interrupted":
+                own.update(state.passed_tasks)
+        gone = [t for t in kept[unit_id] if t not in own]
+        if not gone:
+            return
+        kept[unit_id] = [t for t in kept[unit_id] if t in own]
+        if not kept[unit_id]:
+            del kept[unit_id]
+        run.journal.append(
+            KeptLaneGoneEvent(
+                node_id=nid,
+                unit=unit_id,
+                lane=lane,
+                tasks=[t for t in gone if t not in on_wave],
+                on_wave_lane=[t for t in gone if t in on_wave],
+            )
+        )
+
+    def _lanes_to_check(self, units: Iterable[str], kept: dict[str, list[str]], *, over_wave: bool) -> list[str]:
+        """The units whose lane a pool looks for: `units`, and in a wave over every unit the intake
+        admits also each other one whose kept lane holds a task of this board, so that a removed
+        lane is named though the pool takes nothing of its unit. A runs directory other boards
+        share keeps lanes this one says nothing about."""
+        checked = list(units)
+        if over_wave and not self._wave_only and self.tasks is not None and kept:
+            on_board = {t.id for t in self.tasks.list_tasks()}
+            checked += [u for u, held in kept.items() if on_board.intersection(held)]
+        return list(dict.fromkeys(checked))
+
     def _pool_concurrency(self, step: StepSpec) -> int:
         """How many unit runs a pool runs at once: `--concurrency`, else its `concurrency`, else 1,
         capped by the accounts' combined `max_concurrent`."""
@@ -1012,6 +1068,8 @@ class WaveMixin(EngineHost):
         seed = {k: v for k, v in run.outputs.items() if k not in _FAILURE_KEYS}
         # the tasks each unit's kept lane holds from earlier unit runs, read once for the pool
         kept = kept_lane_tasks(self.runs_dir) if self.workflow.units.by != "task" else {}
+        for unit_id in self._lanes_to_check(units, kept, over_wave=over_wave):
+            self._forget_gone_lane(run, nid, unit_id, kept)
         limit = self._pool_concurrency(step)
         state = self._wave_state
         if state is not None:
@@ -1181,7 +1239,7 @@ class WaveMixin(EngineHost):
                 why = f"unit run {unit_run} is not continued: {note}"
                 if state.status != "closed":
                     why += _close_advice(unit_run)
-                landed_tasks, met = self._landed_by(unit_id, unit_journal)
+                landed_tasks, met = self._landed_by(unit_journal)
             end(
                 UnitEnd(
                     unit_id=unit_id,
@@ -1227,7 +1285,7 @@ class WaveMixin(EngineHost):
                         journal = EventJournal(self.runs_dir / unit_run)
                         state_of = journal.reconstruct()
                         if state_of.status in ("closed", "interrupted"):
-                            gone.landed_tasks, gone.met_criteria = self._landed_by(unit_id, journal)
+                            gone.landed_tasks, gone.met_criteria = self._landed_by(journal)
                         else:  # its `run_completed` names what it landed
                             gone.landed_tasks = list(state_of.landed_tasks)
                             gone.met_criteria = dict(state_of.met_criteria)
@@ -1409,6 +1467,9 @@ class WaveMixin(EngineHost):
             released.update(u for u in not_landed if u in stopped and stopped[u] not in by_id)
             if self.workflow.units.by != "task":
                 kept = kept_lane_tasks(self.runs_dir)
+                for unit_id in self._lanes_to_check([*units, *formed], kept, over_wave=over_wave):
+                    if unit_id not in running.values():
+                        self._forget_gone_lane(run, nid, unit_id, kept)
             ended = {u: unit_tasks.get(u, [u]) for u in units if u in not_landed}
             # a unit that comes back by itself needs a board change since it ended; "" is no task
             waits = {u: "" for u in stopped if source == "intake" and u not in released}
@@ -1570,6 +1631,7 @@ class WaveMixin(EngineHost):
                     if stopping and unit_id not in resume_runs:
                         waits[unit_id] = "dop stop: the wave starts no further unit"
                         continue
+                    self._forget_gone_lane(run, nid, unit_id, kept)  # it may have been removed since
                     unit_moved = unit_id in moved or any(t.id in moved for t in tasks[unit_id])
                     # a unit run that started is continued whatever the start rule says now
                     why, final = (None, False) if unit_id in resume_runs else self._unit_waits(
@@ -1717,7 +1779,7 @@ class WaveMixin(EngineHost):
                 if finish.overtaken:
                     return None
                 # no `run_completed` names them: what it landed stays on the wave lane
-                end.landed_tasks, end.met_criteria = self._landed_by(unit_id, journal)
+                end.landed_tasks, end.met_criteria = self._landed_by(journal)
                 reason = f": {state.closed_reason}" if state.closed_reason else ""
                 end.status, end.error = "closed", f"unit run {run_id} was closed{reason}"
                 stopped = self._stopped_at(journal, tasks, finish.by)
@@ -1727,14 +1789,13 @@ class WaveMixin(EngineHost):
                 return None
         return end
 
-    def _landed_by(self, unit_id: str, journal: EventJournal) -> tuple[list[str], dict[str, MetCriteria]]:
-        """What the unit run of `journal` of the unit `unit_id` brought to the wave lane, with the
+    def _landed_by(self, journal: EventJournal) -> tuple[list[str], dict[str, MetCriteria]]:
+        """What the unit run of `journal` brought to the wave lane, with the
         met criteria of the latest pass of each task, read from the journals."""
         landed = landed_on_wave_lane(self.runs_dir, journal)
         own = journal.reconstruct().met_criteria
-        passes = set(landed_passes(journal))  # its own, also the ones that met no criterion
-        carried = [t for t in landed if t not in passes]
-        met = kept_lane_met_criteria(self.runs_dir, unit_id, carried, exclude_run=journal.run_id)
+        carried = carried_to_wave_lane(self.runs_dir, journal)
+        met = {t: m for t, m in carried.items() if m.ac or m.dod}
         return landed, met | {t: m for t, m in own.items() if t in landed}
 
     @staticmethod
@@ -1928,6 +1989,9 @@ class WaveMixin(EngineHost):
         assert run.wave is not None
         if wait_s > 0:
             await self.sleep_fn(float(wait_s))
+        # the lane may have been removed while the unit run was held or waited
+        if resume is not None and self.workflow.units.by != "task":
+            self._forget_gone_lane(run, nid, unit_id, kept_lane_tasks(self.runs_dir))
         started: dict[str, str] = {}
         state = self._wave_state
         # each task's pass walks the pool's flow, or the flow of the arm an experiment picks for it

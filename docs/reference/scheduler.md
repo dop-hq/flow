@@ -131,6 +131,29 @@ Before the first node of a unit run, the engine leaves those commits out, so the
 - When a commit of the unit does not apply without those left out, the unit has a merge commit on the lane, or uncommitted work is in the way, the lane stays as it is and the unit run fails, naming the foreign commits.
 - A workspace provider without `commits_beyond_base` and `drop_commits` takes a kept lane over as it is.
 
+#### A removed lane
+
+The lane is its branch.
+With the worktree of a kept lane removed and its branch left, the next unit run checks the branch out again and lands the tasks the lane holds.
+Removing the branch as well (`git worktree remove --force <path>`, `git branch -D dop/lane-<unit id>`) gives up the work on the lane.
+
+A pool asks the workspace provider whether a kept lane still exists (`has_lane`) before it counts on it: as the pool starts, as it reads the board for new units, and before it starts or continues a unit run, also one it held or waited with for a quota reset.
+`dop wave refresh`, and `dop resume` as it compares the configuration, ask it too.
+A pool over `wave.units` also asks for a unit it does not take, when the board holds one of the tasks that unit's kept lane held.
+With `--only` it asks only for its own units, and so does a continued wave that started with `--only`.
+For a lane that is gone:
+
+- The wave run journals `kept_lane_gone`, and `dop run` and `dop resume` warn with the tasks whose passes went with the lane, once.
+- A unit run on the new lane names none of them in `landed_tasks`, so the wave applies no `landed` to them.
+- A dependency on one of them does not count as met by the kept lane.
+- Their board status stays as it is: set a task back to `ready` to run it again.
+- A task that the wave lane of this wave run holds already lands with the wave, also one that a landing of an unfinished unit run carried there.
+
+Such a task depends on that wave run: once you close it instead, a unit lane cut anew from its wave lane carries the task on, and without one the next wave names it among those whose passes went with the lane.
+An intake that admits no task starts no wave, so nothing asks for a removed lane until a wave starts.
+An interrupted unit run that its wave continues keeps its own passes and names them when it lands, though the new lane lacks those that had not landed on the wave lane, so close such a unit run (`dop close <unit run id>`) before you remove its lane.
+A workspace provider without `has_lane`, or one that cannot tell, leaves this to the run journals, which count the tasks as held.
+
 ## Lanes and concurrency
 
 The scheduler first continues interrupted runs of the workflow, oldest first.

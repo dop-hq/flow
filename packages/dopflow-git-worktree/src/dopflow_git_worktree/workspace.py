@@ -97,7 +97,7 @@ class GitWorktreeProvider:
     """`WorkspaceProvider` creating one git worktree per lane under `<repo>/.dopflow/worktrees/`."""
 
     name = "git-worktree"
-    contract_version = "4.14"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.15"  # dopflow.plugin contract this adapter is built against
 
     def __init__(
         self,
@@ -246,6 +246,12 @@ class GitWorktreeProvider:
             base_dir=self.repo,
             env=self._workspace_env(path),
         )
+
+    def has_lane(self, lane: str) -> bool | None:
+        """Whether the lane's branch exists, with or without a worktree of it; None when git cannot
+        tell."""
+        res = self._run(["show-ref", "--verify", "--quiet", f"refs/heads/{self.lane_branch(lane)}"])
+        return {0: True, 1: False}.get(res.returncode)
 
     def check_branch_target(self, branch: str) -> None:
         """Raise `GitError` when `branch` is checked out in the base checkout (`self.repo`)."""

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import yaml
 from test_wave import Execs, _data, _engine, _events
+from test_wave_lane_gone import VanishingLanes
 from typer.testing import CliRunner
 from waits import BOUND_S, BoardReads, journaled, until
 
@@ -843,6 +844,56 @@ def test_wave_refresh_takes_back_units_that_did_not_land_and_their_dependents(tm
     assert sorted((u.unit_id, u.status) for u in outcome.units) == [("T-1", "ok"), ("T-2", "ok"), ("T-3", "ok")]
     view = build_wave_view(eng.runs_dir, EventJournal(outcome.events_path.parent))
     assert {u["id"]: u["status"] for u in view["pools"][0]["units"]} == {"T-1": "ok", "T-2": "ok", "T-3": "ok"}
+
+
+def test_wave_refresh_counts_no_dependency_as_met_by_a_removed_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _data()
+    data["units"] = {"by": "parent"}
+    data["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    data["flows"]["build"][1]["concurrency"] = 2
+    wf_path = _wf_file(tmp_path, data)
+    tasks_path = tmp_path / "tasks.yaml"
+    provider = _tasks(
+        tasks_path,
+        {"id": "T-1", "parent_id": "P"},
+        {"id": "T-2", "parent_id": "P", "dependencies": ["T-1"]},
+        {"id": "Z-1"},
+    )
+
+    class FailOnce(GatedHarness):
+        async def run(self, req: SessionRequest, *, on_event: EventCallback | None = None) -> SessionResult:
+            if req.env["DOP_TASK_ID"] == "T-2" and "T-2" not in self.order:
+                self.order.append("T-2")
+                return SessionResult(ok=False, end_kind="error", error="impl of T-2 failed")
+            return await super().run(req, on_event=on_event)
+
+    harness = FailOnce()
+    z_started, z_release = harness.gate("Z-1")
+    lanes = VanishingLanes(tmp_path / "lanes")
+    monkeypatch.setattr("dopflow.cli._workspace_provider", lambda repo, policy: lanes)
+    eng = _wave_engine(data, tmp_path, provider, harness, wf_path=wf_path)
+    eng.workspace = lanes
+    args = ("wave", "refresh", "--workflow", str(wf_path), "--tasks", str(tasks_path), "--runs-dir", str(eng.runs_dir))
+
+    async def run() -> Any:
+        wave_task = asyncio.create_task(eng.run_wave())
+        await asyncio.wait_for(z_started.wait(), timeout=BOUND_S)
+        await until(lambda: journaled(eng.runs_dir, UnitRunEndedEvent, unit="P"), "P ended")
+        provider.set_status("T-2", "ready")
+        lanes.gone = lambda: True
+        refused = _invoke(*args)
+        assert refused.exit_code == 1, refused.output
+        assert "the intake admits no new unit" in " ".join(refused.output.split())
+        lanes.gone = lambda: False
+        taken = _invoke(*args)
+        assert taken.exit_code == 0 and "P back: T-2" in taken.output, taken.output
+        z_release.set()
+        return await asyncio.wait_for(wave_task, timeout=BOUND_S)
+
+    outcome = asyncio.run(run())
+    assert outcome.ok, outcome.error
 
 
 @pytest.mark.order_free

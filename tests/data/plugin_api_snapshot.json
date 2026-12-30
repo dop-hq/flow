@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.14",
+  "contract_version": "4.15",
   "exports": {
     "AccessLevel": {
       "kind": "alias",

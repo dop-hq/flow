@@ -467,7 +467,7 @@ def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_p
 def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
     tmp_path: Path, wave_end: str, closed: bool
 ) -> None:
-    from dopflow.journal import EventJournal, LandSkippedEvent, kept_lane_met_criteria
+    from dopflow.journal import EventJournal, LandSkippedEvent, _unit_lanes
     from dopflow.journal import RunStartedEvent as Started
 
     runs = tmp_path / "runs"
@@ -487,7 +487,7 @@ def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
         close_run(runs, unit.run_id, reason="gone")
 
     kept = kept_lane_tasks(runs)
-    met = kept_lane_met_criteria(runs, "P", ["T-1", "T-2"])
+    met = _unit_lanes(runs).get("P", {})
 
     unlanded = [] if wave_end == "landed" else ["T-1"]
     # a closed unit run keeps only what it landed on a wave lane that has not reached the base
@@ -499,7 +499,7 @@ def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
 @pytest.mark.order_free
 @pytest.mark.parametrize("later", ["released lane", "run outside a wave", "newer pass", "older run passes last"])
 def test_the_kept_lane_follows_the_latest_pass_of_a_task(tmp_path: Path, later: str) -> None:
-    from dopflow.journal import EventJournal, LaneReleaseEvent, kept_lane_met_criteria
+    from dopflow.journal import EventJournal, LaneReleaseEvent, _unit_lanes
     from dopflow.journal import RunStartedEvent as Started
 
     runs = tmp_path / "runs"
@@ -534,5 +534,5 @@ def test_the_kept_lane_follows_the_latest_pass_of_a_task(tmp_path: Path, later: 
         expected = {"P": ["T-1"]}
 
     assert kept_lane_tasks(runs) == expected
-    met = kept_lane_met_criteria(runs, "P", ["T-1"])
+    met = _unit_lanes(runs).get("P", {})
     assert {t: v.ac for t, v in met.items()} == ({"T-1": [2 if later == "newer pass" else 1]} if expected else {})

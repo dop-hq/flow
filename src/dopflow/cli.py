@@ -1861,6 +1861,7 @@ def _log_printer(
     file are warned about without it too."""
     from dopflow.journal import (
         DeprecatedTermEvent,
+        KeptLaneGoneEvent,
         LandedDirtyEvent,
         LaneCommitsLeftOutEvent,
         NodeSkippedEvent,
@@ -1892,7 +1893,8 @@ def _log_printer(
             | NodeSkippedEvent
             | RouteFallbackEvent
             | LandedDirtyEvent
-            | LaneCommitsLeftOutEvent,
+            | LaneCommitsLeftOutEvent
+            | KeptLaneGoneEvent,
         ):
             err_console.print(f"[yellow]warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
 
@@ -3194,6 +3196,16 @@ def _running_unit_run(pool: PoolPass, sched: dict[str, Any], unit_id: str) -> st
     return None
 
 
+def _wave_policy(journal: EventJournal) -> Path | None:
+    """The policy file the wave run last started with, None when it named none that is still there."""
+    from dopflow.journal import RunStartedEvent
+    for ev in reversed(journal.read_events()):
+        if isinstance(ev, RunStartedEvent):
+            path = Path(ev.policy_file.path) if ev.policy_file is not None else None
+            return path if path is not None and path.is_file() else None
+    return None
+
+
 def _wave_workflow(journal: EventJournal, workflow: Path | None) -> tuple[Path, WorkflowSpec]:
     """`workflow`, else the workflow file the wave run last started from, loaded. For the file the
     wave started from, a workflow with `extends` is the merged one the wave runs."""
@@ -3298,7 +3310,7 @@ def wave_refresh(
     """Take what the intake admits now into the running pool: new units, new tasks of landed units,
     and parked or otherwise not landed units whose task passes the intake again."""
     from dopflow.engine.wave import WAVE_UNITS
-    from dopflow.journal import kept_lane_tasks
+    from dopflow.journal import existing_lane_tasks
     from dopflow.plugins import build_task_provider
     from dopflow.rules import select_tasks
     from dopflow.wave_commands import (
@@ -3341,7 +3353,9 @@ def wave_refresh(
             }
             if loads
             else None,
-            kept=kept_lane_tasks(runs_dir) if loads and wf.units.by != "task" else None,
+            kept=existing_lane_tasks(runs_dir, _workspace_provider(repo, _wave_policy(journal)))
+            if loads and wf.units.by != "task"
+            else None,
         )
         new = (
             units_to_load(formed, pool.units, pool.landed_units(), pool.held_tasks())

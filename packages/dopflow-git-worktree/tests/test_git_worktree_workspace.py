@@ -283,6 +283,22 @@ def test_release_keeps_dirty_or_unmerged_lanes_and_removes_clean_merged_lanes(tm
     assert not _git(repo, "branch", "--list", ws.branch or "")
 
 
+def test_has_lane_follows_the_branch_and_not_the_worktree(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    assert provider.has_lane("lane-h") is False
+    ws = provider.acquire("lane-h", "main")
+    assert provider.has_lane("lane-h") is True
+    _git(repo, "worktree", "remove", "--force", str(ws.path))
+    assert provider.has_lane("lane-h") is True
+    _git(repo, "branch", "-D", ws.branch or "")
+    assert provider.has_lane("lane-h") is False
+
+
+def test_has_lane_cannot_tell_when_git_fails(tmp_path: Path) -> None:
+    assert GitWorktreeProvider(tmp_path).has_lane("lane-h") is None
+
+
 def test_release_deletes_branch_where_base_is_checked_out(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     _git(repo, "branch", "release-base")

@@ -213,6 +213,7 @@ flowchart LR
   A dependency of such a task on a task the kept lane holds counts as met: the lane carries its change, though the board shows that task as `in_review`, or as `blocked` after a wave that failed.
   When that unit run lands, the tasks the kept lane holds from earlier unit runs land with it, and the wave applies `landed` to them as well.
 - The kept lane holds a task until its latest pass has reached the base ([runs.md](runs.md#the-journal)), so a task that is reopened and passes again is on it anew.
+- A lane whose branch you removed holds no task: its tasks keep their board status, and a warning names them ([scheduler.md](scheduler.md#a-removed-lane)).
 
 ```mermaid
 stateDiagram-v2
@@ -223,6 +224,7 @@ stateDiagram-v2
     held --> held: the wave run fails, is closed or skips its land flow
     held --> base: the lane lands and its wave run completes
     held --> released: the engine releases the lane
+    held --> released: somebody removes the lane's branch
     base --> held: the reopened task passes again
 ```
 

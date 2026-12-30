@@ -74,8 +74,8 @@ from dopflow.journal import (
     UnitPlannedEvent,
     WhenEvaluatedEvent,
     WorkDiscardedEvent,
+    carried_to_wave_lane,
     find_resumable_run,
-    kept_lane_met_criteria,
     kept_lane_tasks,
     new_run_id,
     node_key,
@@ -971,11 +971,10 @@ class StepEngine(
         )
         self._release_lane(task, ws, journal, ok=ok, landed=landed, parked=task_park is not None)
         met_criteria = dict(final_state.met_criteria)
-        kept_landed = [t for t in landed_tasks if t not in task_ids and t not in met_criteria]
-        if kept_landed and unit is not None and self.workflow.units.by != "task":
-            met_criteria.update(
-                kept_lane_met_criteria(self.runs_dir, only_task, kept_landed, exclude_run=journal.run_id)
-            )
+        if unit is not None and self.workflow.units.by != "task":
+            for tid, met in carried_to_wave_lane(self.runs_dir, journal).items():
+                if tid in landed_tasks and (met.ac or met.dod):
+                    met_criteria.setdefault(tid, met)
         return RunOutcome(
             run_id=journal.run_id,
             ok=ok,
@@ -1101,12 +1100,14 @@ class StepEngine(
     def _kept_on_lane(
         self, unit_id: str, journal: EventJournal, unit: UnitLink | None, task_ids: list[str], known: list[str]
     ) -> list[str]:
-        """The tasks of earlier unit runs of the unit `unit_id` whose change sits on the kept lane a
-        landing now carries, which `known` does not name yet."""
+        """The tasks of earlier unit runs of the unit `unit_id` whose change a landing of this run
+        carries and `known` does not name yet: those on the kept lane, and those an earlier landing
+        of this run took to the wave lane, which it holds though the unit lane was removed since."""
         if unit is None or self.workflow.units.by == "task":  # a unit of one task keeps no mates
             return []
         kept = kept_lane_tasks(self.runs_dir, exclude_run=journal.run_id).get(unit_id, [])
-        return [t for t in kept if t not in known and t not in task_ids]
+        carried = carried_to_wave_lane(self.runs_dir, journal)
+        return [t for t in dict.fromkeys([*kept, *carried]) if t not in known and t not in task_ids]
 
     def _read_task(self, task_id: str) -> Task:
         """The task `task_id` as the board holds it now; a stand-in without a board."""

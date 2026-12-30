@@ -59,7 +59,7 @@ class PmNotifier:
     """
 
     name: str = "pm"
-    contract_version: str = "4.14"  # dopflow.plugin contract this notifier is built against
+    contract_version: str = "4.15"  # dopflow.plugin contract this notifier is built against
 
     def __init__(
         self,
