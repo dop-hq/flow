@@ -567,6 +567,7 @@ class ContextMixin(EngineHost):
         attempt: tuple[str, int] | None = None,
         node: tuple[str, ModuleSpec] | None = None,
         reruns: Sequence[int] = (),
+        lane_ws: Workspace | None = None,
     ) -> dict[str, Any]:
         """The template context of `task`, with `wave` in a wave run and its unit runs (a wave
         step's `task` is empty); with `attempt` (the step's name and attempt number) it
@@ -577,7 +578,8 @@ class ContextMixin(EngineHost):
         `attempt.start_head`: the lane's HEAD when the node first started since it last completed, so
         an attempt that repeats an unfinished or failed one reads the HEAD from before it.
         `reruns` are the failed attempts this one runs again: the previous attempt is the one
-        before them."""
+        before them. `lane_ws` is the lane when `ws` is a disposable copy of it: `diff` is read
+        from the lane."""
         extra = _lane_context(ws) if ws is not None else {}
         if attempt is not None:
             step_id, number = attempt
@@ -609,8 +611,8 @@ class ContextMixin(EngineHost):
             unit=self._unit_by_run.get(journal.run_id),
         )
         if ws is not None:
-            workspace, paths = self.workspace, self.workflow.diff.test_paths
-            ctx["diff"] = _LazyDiff(ctx.get("diff", {}), lambda: _diff_figures(workspace, ws, paths))
+            workspace, paths, at = self.workspace, self.workflow.diff.test_paths, lane_ws or ws
+            ctx["diff"] = _LazyDiff(ctx.get("diff", {}), lambda: _diff_figures(workspace, at, paths))
         members = self._unit_members_by_run.get(journal.run_id)
         package = self._package_by_run.get(journal.run_id)
         if package and package[0].id != task.id:

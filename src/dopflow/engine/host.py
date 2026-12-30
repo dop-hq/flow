@@ -128,6 +128,7 @@ class EngineHost:
             attempt: tuple[str, int] | None = None,
             node: tuple[str, ModuleSpec] | None = None,
             reruns: Sequence[int] = (),
+            lane_ws: Workspace | None = None,
         ) -> dict[str, Any]: ...
 
         def _pass_task_ids(self, journal: EventJournal, task: Task) -> str: ...

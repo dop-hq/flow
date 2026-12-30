@@ -20,7 +20,7 @@ class DirWorkspaceProvider:
     a directory has no HEAD, so its workspaces carry no `base_ref` (no commit), only `base_name`."""
 
     name = "dir"
-    contract_version = "4.16"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.17"  # dopflow.plugin contract this adapter is built against
 
     def __init__(self, root: Path, *, shared: bool = True) -> None:
         self.root = root.resolve()

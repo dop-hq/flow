@@ -41,3 +41,13 @@ def test_a_nested_folder_git_cannot_be_started_in_is_skipped(
     monkeypatch.setattr(git_read, "_git", vanishing)
 
     assert read_only_git(["ls-files"], tmp_path).stdout == b"sub\n"
+
+
+def test_the_configuration_is_listed_as_it_is(tmp_path: Path) -> None:
+    """Listing starts no program, and the last value of a setting is the one git uses."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "filter.x.clean", "cat"], check=True)
+
+    records = read_only_git(["config", "--list", "-z"], tmp_path).stdout.split(b"\0")
+
+    assert [r for r in records if r.startswith(b"filter.x.")] == [b"filter.x.clean\ncat"]

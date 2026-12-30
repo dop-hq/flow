@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.16",
+  "contract_version": "4.17",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -584,6 +584,11 @@
           "default_factory": "list",
           "required": false,
           "type": "list[dopflow.protocols.FileChange]"
+        },
+        "not_compared": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[str]"
         },
         "patch": {
           "default": "''",

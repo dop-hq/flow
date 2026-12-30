@@ -244,3 +244,25 @@ def test_dop_plan_shows_the_option(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "read_only=disposable-checkout" in res.output
     row = next(line for line in res.output.splitlines() if " review " in line)
     assert "read-only: disposable checkout" in row
+
+
+@pytest.mark.parametrize("kind", ["exec", "agent"])
+def test_the_diff_figures_of_a_node_in_a_copy_are_those_of_the_lane(tmp_path: Path, kind: str) -> None:
+    """A copy need not tell what the lane tells: its index lacks the stat data of the lane's."""
+    seen = tmp_path / "seen"
+
+    def act(req: SessionRequest) -> SessionResult:
+        seen.write_text(req.prompt.split()[-1], encoding="utf-8")
+        return SessionResult(ok=True, session_id="s", text="done")
+
+    review = (
+        {"type": "exec", "cmd": f"echo {{{{diff.files}}}} > {seen}"}
+        if kind == "exec"
+        else {"type": "agent", "prompt": "files {{diff.files}}"}
+    )
+    engine, ws = _engine(tmp_path, review, act)
+    ws.diff_stats = lambda at: [("a.py", 1, 0)] if at.path == ws.lane_path("lane-TASK-1") else []
+    events, _ = _events(engine)
+
+    assert _review_end(events)["event"] == "node_completed"
+    assert seen.read_text(encoding="utf-8").strip() == "1"

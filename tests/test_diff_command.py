@@ -309,7 +309,9 @@ def test_lane_diff_starts_no_filter(repo: Repo, tmp_path: Path, how: str) -> Non
 
     assert result.exit_code == 0, result.output
     assert traps.ran() == []
-    assert "+THREE" in result.output and "+fresh" in result.output
+    for name in ("base.txt", "new.txt"):
+        assert f"- `{name}` filtered, not compared" in result.output
+    assert "THREE" not in result.output and "+fresh" not in result.output
 
 
 def test_lane_diff_starts_no_monitor_and_no_hook(repo: Repo, tmp_path: Path) -> None:

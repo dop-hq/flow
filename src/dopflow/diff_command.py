@@ -145,9 +145,18 @@ def _cut(patch: str) -> tuple[list[str], int, int]:
     return blocks, total - lines, total
 
 
+_NOT_COMPARED = "filtered, not compared"
+
+
 def _file_line(path: str, added: int | None, deleted: int | None) -> str:
     counts = "binary" if added is None or deleted is None else f"+{added} −{deleted}"
     return f"- {code_span(path)} {counts}"
+
+
+def _capped(lines: list[str]) -> list[str]:
+    """The first `MAX_FILES` lines of a file list, then how many more there are."""
+    more = len(lines) - MAX_FILES
+    return [*lines[:MAX_FILES], f"- … and {more} more files"] if more > 0 else lines
 
 
 def render(heading: str, diff: LaneDiff) -> str:
@@ -156,14 +165,24 @@ def render(heading: str, diff: LaneDiff) -> str:
     out = [heading, ""]
     if diff.problem:
         out += ["Some files could not be read and are missing:", "", fenced(_printable(diff.problem)), ""]
-    if not diff.files:
-        return "\n".join([*out, "No change."]) + "\n"
-    added = sum(f.added or 0 for f in diff.files)
-    deleted = sum(f.deleted or 0 for f in diff.files)
-    out += [f"**Files** {len(diff.files)} · +{added} −{deleted}", ""]
-    out += [_file_line(f.path, f.added, f.deleted) for f in diff.files[:MAX_FILES]]
-    if len(diff.files) > MAX_FILES:
-        out.append(f"- … and {len(diff.files) - MAX_FILES} more files")
+    listed = {f.path for f in diff.files}
+    not_compared = set(diff.not_compared)
+    unknown = [code_span(path) for path in diff.not_compared if path not in listed]
+    if diff.files:
+        added = sum(f.added or 0 for f in diff.files)
+        deleted = sum(f.deleted or 0 for f in diff.files)
+        out += [f"**Files** {len(diff.files)} · +{added} −{deleted}", ""]
+        out += _capped(
+            [
+                f"- {code_span(f.path)} {_NOT_COMPARED}" if f.path in not_compared else _file_line(f.path, f.added, f.deleted)
+                for f in diff.files
+            ]
+        )
+    else:
+        out.append("No other change." if unknown else "No change.")
+    if unknown:
+        out += ["", "Filtered, not compared: a filter converts these files and `dop diff` starts none, so whether they changed is open.", ""]
+        out += _capped([f"- {path}" for path in unknown])
     blocks, missing, total = _cut(diff.patch)
     for block in blocks:
         out += ["", block]

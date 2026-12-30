@@ -920,10 +920,11 @@ The landed commit is the one the base stood on after the run's last landing, sho
 
 `<run_id>` names a run of the runs directory, never a path.
 The command only reads, so an agent may be working in the lane: it builds the diff in a temporary index and object directory and takes no lock.
+The `diff.*` figures of a run are built the same way, so neither writes an object into the repository.
 `--repo` names the repository (default: the current directory), and its workspace provider reads the lane; `dir` has no diff.
 
 The diff is outside text: control characters are removed, and each code block's fence is longer than any run of backticks in it.
-A binary file is listed as `binary` without content.
+A binary file is listed as `binary` without content, and a file that git cannot compare without its filter as [`filtered, not compared`](#files-a-filter-converts).
 The blocks hold at most 3000 lines and 200000 characters, then a line says how many diff lines are not shown; the file list names at most 500 files.
 
 ### Programs git would start
@@ -939,7 +940,7 @@ Every step of a run can write the git config that all worktrees share and name a
 
 This holds for a repository nested in a lane too, such as a submodule, at any depth: git runs `git status` in one the index holds, under its own config, and dopflow turns off what that config names as well.
 The filters of the operator's own global config are off too.
-A file a filter converts, such as one of Git LFS or git-crypt, that git has to read from the lane shows as it lies there against its stored form: an LFS file as `binary`, against its pointer.
+So git cannot compare a [file a filter converts](#files-a-filter-converts) as it lies in a lane.
 In a partial clone no missing object is fetched: `dop diff` and `dop audit` of a commit the repository does not hold exit 1, and a diff that needs a missing file content fails with git's message, or leaves the `diff.*` figures out.
 
 What still starts such a program:
@@ -948,6 +949,35 @@ What still starts such a program:
 - a program that a step still running names after dopflow has read the config and before its git call.
 
 Only a [sandbox](policy.md#enforcement) that keeps the steps from the shared `.git` closes both.
+
+### Files a filter converts
+
+A file is filtered when its `filter` attribute (`git check-attr filter`) names a filter that the git config, the global one included, gives a `clean`, `smudge` or `process` program, as for Git LFS and git-crypt.
+As in git, the last value of a setting holds, so an empty one in the repository switches a global filter off.
+Such a file lies in a lane in another form than the repository stores, and only its filter turns one into the other.
+`dop diff` and the `diff.*` figures therefore never add it and compare what git can tell without the filter: the stored forms, and the size, mtime and inode of the file against those of its index entry.
+The ctime does not count, so a change of permissions or a new hard link leaves a file untouched, and so does an edit in place that keeps the size and puts the mtime back.
+
+| The filtered file in the lane | `diff.files`, `diff.touches_tests` | `diff.lines` | `dop diff` |
+|---|---|---|---|
+| has the size, mtime and inode of its index entry, which holds what the base holds | not counted | none | not shown |
+| has the size, mtime and inode of its index entry, which holds a committed or staged change | counted | the lines of the stored forms | the stored forms: an LFS pointer, `binary` for git-crypt |
+| is new against the base, committed or not | counted | none | listed as `filtered, not compared` |
+| has another size or mode than its index entry, or is in a merge conflict | counted | none | listed as `filtered, not compared` |
+| has the size of its index entry and another mtime or inode, or the entry has no stat data | counted only for a committed or staged change | none | named as `filtered, not compared` |
+| is deleted, or a folder or link took its place | counted | the lines git counts | as any file |
+
+The last but one row is a file that may or may not have changed: an edit that keeps the size, not yet added, is in no figure.
+An index entry of size 0 (an empty file, an entry without stat data, or one git marked after it found a change within the second the file was written) has no size to compare once the mtime or inode differ, so it falls in that row too.
+Where the mtime and inode do match and the file is not empty, its size differs from the entry's, and the file counts as changed.
+A file that `git update-index --assume-unchanged` or `--skip-worktree` marks is not looked at, as by git: its index entry stands for it.
+`git reset`, `git stash pop` and `git read-tree` can leave an index entry without stat data, also for an edited file, which then is in no figure.
+A node taken back to its start (`--on-harness-switch restart`) leaves the index without stat data.
+From then on `dop diff` can name a filtered file of the lane's HEAD as `filtered, not compared`, also an untouched one, and the figures leave out an uncommitted edit of it, one from before the restart included.
+`git status` in the lane, with the filter at work, writes the stat data of the untouched files again.
+The patch of a file listed as `filtered, not compared` holds its committed or staged stored forms only, never the file as it lies in the lane.
+A step that writes the git config and the attributes can make any file filtered: `dop diff` then names it without its content.
+A landed commit is compared in its stored forms throughout.
 
 ## dop report
 

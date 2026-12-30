@@ -597,6 +597,7 @@ class NodeMixin(EngineHost):
             attempt=(step_id, attempt),
             node=(nid, mod),
             reruns=run.replay.rerun_attempts(node_key(nid, task.id), attempt),
+            lane_ws=lane_ws,
         )
         assert mod.cmd is not None
         rendered = cmd = render_template(mod.cmd, ctx, quote=shlex.quote)

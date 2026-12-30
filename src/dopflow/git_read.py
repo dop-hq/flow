@@ -22,7 +22,7 @@ _SETTINGS = (
 _FILTER_OFF = {"clean": "", "smudge": "", "process": "", "required": "false"}
 _LIST_CONFIG = ("config", "--list", "--name-only", "-z")
 # commands that enter no nested repository
-_ENTERS_NONE = frozenset({"cat-file", "hash-object", "log", "merge-base", "rev-list", "rev-parse"})
+_ENTERS_NONE = frozenset({"cat-file", "check-attr", "hash-object", "log", "merge-base", "rev-list", "rev-parse"})
 # what points git at one repository, which it drops before it enters a nested one
 _OF_ONE_REPOSITORY = frozenset(
     {
@@ -51,6 +51,9 @@ def read_only_git(
     not hold is missing. The configuration is read once before the call: a program named in between
     is not turned off.
 
+    `git config --list` starts no program and lists the configuration as it is, without the settings
+    that turn programs off.
+
     Diff drivers are not covered: pass `--no-ext-diff --no-textconv` to a command that shows a diff.
 
     Args:
@@ -70,6 +73,8 @@ def read_only_git(
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_ALLOW_PROTOCOL": "",  # no transport at all, for a git without GIT_NO_LAZY_FETCH
     }
+    if list(args[:2]) == ["config", "--list"]:
+        return _git(args, cwd, environ, timeout)
     listed = _git(_LIST_CONFIG, cwd, environ, timeout)
     if listed.returncode != 0:
         return listed

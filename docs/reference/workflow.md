@@ -28,6 +28,7 @@ A key the format does not declare fails validation, and the error names it with 
 - `tasks`, `intake`, `units`: the board and which tasks run ([tasks.md](tasks.md)).
 - `diff`: `test_paths`, glob patterns (`**` crosses directories) of the paths that count as tests.
   Every node's context holds `diff.files`, `diff.lines` (added plus deleted) and `diff.touches_tests` for the lane against its base, computed by the engine from the workspace provider's `diff_stats`.
+  With `git-worktree`, a [file a filter converts](runs.md#files-a-filter-converts), such as one of Git LFS, counts no lines while git cannot compare it, and is left out when git cannot tell that it changed.
   A provider without it leaves them to a node's outputs.
 - `scheduler`: lanes, concurrency and landing ([scheduler.md](scheduler.md)).
 - `journal`: what the run journals beyond itself.

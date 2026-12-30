@@ -126,6 +126,7 @@ class AgentMixin(EngineHost):
             attempt=(step_id, attempt),
             node=(nid, mod),
             reruns=reruns,
+            lane_ws=lane_ws,
         )
         # a prompt that cannot be read or written fails the node once its start is journaled: see
         # `setting_up`

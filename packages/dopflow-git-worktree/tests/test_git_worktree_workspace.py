@@ -509,6 +509,23 @@ def test_restore_brings_back_head_and_uncommitted_work_of_a_snapshot(tmp_path: P
     assert kept, "what the lane held beyond the snapshot stays on keep refs"
 
 
+def test_restore_keeps_an_ignored_file_whose_rule_head_lacks(tmp_path: Path) -> None:
+    """Neither the snapshot nor a keep ref holds an ignored file, so a restore must not delete it."""
+    provider, repo = _lane(tmp_path)
+    (repo / ".gitignore").write_text("*.o\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore objects")
+    ws = provider.acquire("lane", "main")
+    (ws.path / ".gitignore").write_text("*.o\n.env\n", encoding="utf-8")
+    (ws.path / ".env").write_text("local\n", encoding="utf-8")
+    snap = provider.snapshot(ws, "run/T/start")
+    assert snap is not None
+
+    provider.restore(ws, snap, "run-lane-T")
+
+    assert (ws.path / ".env").read_text(encoding="utf-8") == "local\n"
+
+
 def _conflicting_rebase(provider: GitWorktreeProvider, repo: Path) -> Workspace:
     """A lane stopped in a rebase with `README.md` in conflict."""
     ws = provider.acquire("lane", "main")
@@ -720,7 +737,7 @@ def test_diff_stats_start_no_filter_and_no_monitor_of_the_git_configuration(tmp_
     stats = provider.diff_stats(ws)
 
     assert not ran.exists()
-    assert stats == [(".gitattributes", 1, 0), ("new.txt", 1, 0)]
+    assert stats == [(".gitattributes", 1, 0), ("new.txt", 0, 0)]  # filtered: no lines
 
 
 def test_diff_stats_start_no_filter_of_a_nested_repository(tmp_path: Path) -> None:

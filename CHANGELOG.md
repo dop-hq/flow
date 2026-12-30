@@ -8,9 +8,15 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `LaneDiff` gains `not_compared`, the files that a filter converts and the provider cannot compare without it, which `dop diff` names as `filtered, not compared`.
+  With `git-worktree` and a filter such as Git LFS or git-crypt, `dop diff` and the `diff.*` figures never add such a file: an untouched one is no change, a new or differing one counts in `diff.files` and `diff.touches_tests` without lines, and one that git cannot tell about, such as after an mtime change, is left out of the figures.
+  The `diff.*` figures write no object into the repository, and in a disposable checkout they are those of the lane.
+  A node taken back to its start (`--on-harness-switch restart`) leaves the index without stat data, so `dop diff` can name a filtered file there as not compared, and the figures leave out an uncommitted edit of it.
+  `CONTRACT_VERSION` is `4.17` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.16` keep loading.
+  Migration: none. A workflow that branches on `diff.lines` sees none from a filtered file that is new or not committed or staged.
 - `dopflow.plugin` exports `read_only_git`, a git call for reading that starts no program the git configuration names, which `git-worktree` uses for `dop diff` and the `diff.*` figures.
   `CONTRACT_VERSION` is `4.16` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.15` keep loading.
-  Migration: none. With a filter such as Git LFS, `dop diff` and the `diff.*` figures read a changed file as it lies in the lane.
+  Migration: none.
 - `{{failure.quoted}}` gives the error of a failed node as a code block the error cannot end, and the shipped prompts use it.
   Migration: replace `{{failure.error}}` between fences of a prompt of your own with `{{failure.quoted}}`.
 - `WorkspaceProvider` gains the optional `has_lane(lane)`, which says whether a lane exists, and `git-worktree` implements it: the lane is its branch.
