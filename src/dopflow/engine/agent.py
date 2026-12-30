@@ -312,6 +312,12 @@ class AgentMixin(EngineHost):
                     attempt=attempt,
                     account=route.account,
                     harness=route.harness,
+                    # a node that fails on a blocked account builds no adapter
+                    adapter_contract=(
+                        None
+                        if blocked is not None
+                        else getattr(self._get_harness(route.harness), "contract_version", None)
+                    ),
                     model=route.model,
                     effort=route.effort,
                     experiment=route.experiment,
@@ -651,6 +657,7 @@ class AgentMixin(EngineHost):
                 cached_tokens=res.cached_tokens,
                 cost_usd=cost_usd,
                 cost_usd_estimated=cost_usd_estimated,
+                usage=res.usage,
                 duration_ms=elapsed_ms,
                 denials=res.denials,
                 model=res.model,

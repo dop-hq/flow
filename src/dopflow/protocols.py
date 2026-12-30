@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.13"
+CONTRACT_VERSION = "4.14"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -521,6 +521,11 @@ class RunnerAdapter(Protocol):
     ends `end_kind="limit"`; one whose runner was stopped by SIGINT or SIGTERM ends `"cancelled"`;
     a `run` cancelled by the engine raises `asyncio.CancelledError`, after closing its session log.
     `dopflow.testing.runner_contract` checks these points against recorded runner output.
+
+    An adapter that booked session-cumulative totals as an attempt's own figures before it
+    subtracted them sets `resumed_usage_since` to the first `contract_version` it is built against
+    that subtracts them. `dop report` and `dop compare` mark as counted too high every attempt of
+    a resumed session that a journal holds from an older contract of this adapter.
 
     An adapter that writes its session log (`SessionRequest.log_path`) in a format of its own may
     implement `LogDecoder`; `dop tail` then shows that log through it, else as raw lines. With

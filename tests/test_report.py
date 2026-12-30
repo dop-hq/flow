@@ -323,7 +323,7 @@ def test_several_runs_and_since_print_a_total_row(tmp_path: Path) -> None:
     data = json.loads(named.output)
     assert [r["run_id"] for r in data["runs"]] == ["20260101T000000Z-aaaaaaaa", "20260102T000000Z-bbbbbbbb"]
     assert data["total"] == {
-        "runs": 2, "tasks": 2, "failed": 0, "parked": 0, "cost_usd": 1.0, "cost_usd_estimated": 0, "cost_unknown_nodes": 0, "duration_ms": 4000, "review_rounds": 2, "open_findings": 2,
+        "runs": 2, "tasks": 2, "failed": 0, "parked": 0, "cost_usd": 1.0, "cost_usd_estimated": 0, "cost_unknown_nodes": 0, "overcounted_attempts": 0, "duration_ms": 4000, "review_rounds": 2, "open_findings": 2,
         "agent_cost_usd": 1.0, "agent_cost_usd_estimated": 0, "runners": NO_RUNNERS,
         "tokens": {"total": 400, "cached": 200, "cache_share": 0.5},
     }

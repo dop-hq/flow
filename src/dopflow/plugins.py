@@ -66,6 +66,12 @@ def contract_compatible(declared: str) -> bool:
     return adapter is not None and adapter[0] == core[0] and adapter[1] <= core[1]
 
 
+def contract_older(declared: str | None, since: str) -> bool:
+    """Whether contract `declared` is older than contract `since`; True for none or a malformed one."""
+    version, bound = _parse_version(declared or ""), _parse_version(since)
+    return version is None or (bound is not None and version < bound)
+
+
 def check_contract(kind: str, name: str, adapter: object) -> str:
     """The contract version `adapter` (a class or factory) declares as `contract_version`;
     raises ContractMismatch, naming the adapter and both versions, when it declares none or one

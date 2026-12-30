@@ -893,6 +893,15 @@ A session with measured and estimated parts counts each part in its own total, s
 In the report, a cost that is estimated as a whole shows as the estimate alone, `~$0.1000 est.`.
 A session cut off before any attempt of it ended (no result, so no cost reported) shows as `unknown`, like a session whose runner reports no dollar cost and whose model has no price; one cut off in a later attempt shows the cost of its ended attempts.
 A session log would not know more: the cut-off attempt wrote no result event there either.
+agy reports a conversation's tokens cumulatively, so its adapter subtracts the session's journaled tokens and token split the same way, and the estimate follows from what is left.
+An agy attempt holds at least what its own steps used, and one that ends without a result event holds exactly that.
+Where the journaled token split misses some of the journaled tokens, the attempt's split is the sum of its steps.
+A journal can hold resumed agy attempts that booked the conversation's totals again.
+Each `node_started` with a harness records the adapter's contract version as `adapter_contract`, and an adapter declares as `resumed_usage_since` the contract version from which it books a resumed attempt's own figures.
+The report marks every resumed attempt that ran under an older contract, or under none, as counted too high.
+It lists them per task (`overcounted`: `node`, `attempts`, where a number repeats for each pass of the run that has it), counts them per run, wave sum and total (`overcounted_attempts`), and leaves the journaled tokens and costs as they are.
+The mark needs the adapter installed where the report runs.
+It also covers a resumed attempt that ended without a result event and so holds its own figures: the journal does not tell the two apart.
 A run recorded before 2026-12-09 13:14 UTC journaled the cumulative cost of a resumed session in each attempt, so the report counts such a session's earlier attempts again.
 A run's outcome is `completed`, `failed`, `parked` or `interrupted`, and the total row counts failed and parked runs apart.
 A segment of a run goes from a start (the first or a resume) to its `run_completed`, or else to the last event before the next start or `run_closed`.
@@ -1110,6 +1119,8 @@ Each arm holds:
 - `findings`: `fixed` and `rejected`, the findings of the review nodes by the latest verdict the fixing node gave.
 - `feedback`, with a feedback file: `judged`, `defect_tasks`, the `outcomes` and `causes` of the current verdicts, and `escaped_defect_rate` over the judged samples (`null` without one).
 
+`overcounted_attempts`, on the comparison, on each arm and on each wave point, counts the resumed attempts `dop report` marks as counted too high ([dop report](#dop-report)); the token and cost figures that hold them are too high by the sessions' earlier attempts.
+The plain-text output marks the head line and each such arm, and `--html` adds a note and a table row.
 `hotspots` holds the nodes with the most attempts beyond the first (`retries`), the most failed attempts (`failures`) and the most quota waits (`quota_waits`), and the most frequent `causes` of the current verdicts other than `ok`.
 The plain-text output prints one line per arm and the hotspots below.
 

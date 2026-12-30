@@ -31,6 +31,10 @@ or that was cut off before any attempt of it ended, has an unknown cost: its nod
 Runner cost is what the commands of `exec` nodes reported (`dopflow.engine.exec_meta`). It is part
 of the totals above, its estimated part among the estimated costs, and `runners` shows it apart
 from the agent cost (`agent_cost_usd`), with the remote runs of each target.
+
+A resumed attempt that an adapter older than its `resumed_usage_since` ran holds the session's totals
+as its own figures; such attempts are listed per task under `overcounted` and counted in
+`overcounted_attempts`, and their figures stay as journaled.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from dopflow.feedback import FeedbackFile, summarize
+from dopflow.harnesses import harness_resumed_usage_since
 from dopflow.journal import (
     BoardTransitionEvent,
     EdgeTakenEvent,
@@ -76,6 +81,7 @@ from dopflow.journal import (
     without_stale_loop_ends,
 )
 from dopflow.outputs import PARK_KEY, is_findings_key, is_verdicts_key
+from dopflow.plugins import contract_older
 from dopflow.protocols import TaskPark
 from dopflow.schema import EXPERIMENT_PREFIX
 from dopflow.terminal import printable
@@ -167,6 +173,47 @@ def _event_runners(measured: float | None, estimated: float | None, runs: list[R
         "untargeted": {k: max(0.0, round(cost[k] - sum(t[k] for t in targets.values()), 6)) for k in _COSTS},
         "by_target": targets,
     }
+
+
+def _overcounted_attempts(events: list[JournalEvent]) -> dict[str, list[int]]:
+    """Node key -> the attempts whose tokens and cost count their session's earlier attempts again:
+    they continue a session that already booked tokens, and the adapter that ran them is older than
+    its `resumed_usage_since`. Each pass of the run numbers its attempts anew, so a number appears
+    once for every pass that has such an attempt."""
+    started: dict[str, NodeStartedEvent] = {}
+    session: dict[str, str] = {}
+    booked: set[str] = set()
+    found: dict[str, list[int]] = {}
+    counted: set[tuple[str, int, int]] = set()  # node key, pass, attempt
+    passes = 0
+    for ev in events:
+        if isinstance(ev, RunStartedEvent) and not ev.resumed:
+            passes += 1
+        elif isinstance(ev, NodeStartedEvent):
+            started[node_key(ev.node_id, ev.task_id)] = ev
+        elif isinstance(ev, SessionBoundEvent):
+            session[node_key(ev.node_id, ev.task_id)] = ev.session_id
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent) and ev.tokens > 0:
+            key = node_key(ev.node_id, ev.task_id)
+            sid, start = session.get(key), started.get(key)
+            if sid is None or start is None or not start.harness:
+                continue
+            if sid in booked:
+                since = harness_resumed_usage_since(start.harness)
+                if since is not None and contract_older(start.adapter_contract, since):
+                    execution = (key, passes, start.attempt)
+                    if execution not in counted:
+                        counted.add(execution)
+                        found.setdefault(key, []).append(start.attempt)
+            booked.add(sid)
+    return found
+
+
+def overcounted_text(count: int) -> str:
+    """The mark behind figures that hold `count` resumed attempts counted too high; empty for none."""
+    if not count:
+        return ""
+    return f" · counted too high: {count} resumed attempt{'s' if count > 1 else ''}"
 
 
 def _ts(iso: str) -> datetime:
@@ -279,6 +326,7 @@ def build_report(
     # a session's measured and estimated parts; a session with neither has an unknown cost, not $0
     session_cost = session_costs(events)
     session_estimate = session_estimates(events)
+    overcounted = _overcounted_attempts(events)
 
     task_ids: list[str | None] = []
     for ev in events:
@@ -508,6 +556,12 @@ def build_report(
         for exec_node_id, exec_estimate in exec_estimates.items():
             node_estimates[exec_node_id] = node_estimates.get(exec_node_id, 0.0) + exec_estimate
         outcome, park = _task_outcome(events, state, task_id)
+        too_high = [
+            {"node": node_id, "attempts": attempt_numbers}
+            for nkey, attempt_numbers in overcounted.items()
+            for node_id in nodes
+            if nkey == node_key(node_id, task_id)
+        ]
         # the engine checks criteria on the board only for a task that ended ok
         checked = sorted(
             f"{kind} #{n}"
@@ -533,6 +587,8 @@ def build_report(
             "tokens": _tokens(
                 sum(n["tokens"] for n in nodes.values()), sum(n["cached_tokens"] for n in nodes.values())
             ),
+            # resumed attempts whose tokens and cost hold their session's earlier attempts again
+            "overcounted": too_high,
             "nodes": nodes,
             "agents": _agent_ranges(agent_attempts, run_id=run_id),
             "duration_ms": {"attempts": attempts, "total": sum(a["duration_ms"] for a in attempts)},
@@ -587,6 +643,7 @@ def build_report(
         "agent_cost_usd_estimated": round(sum(t["agent_cost_usd_estimated"] for t in tasks), 6),
         "runners": _sum_runners([t["runners"] for t in tasks]),
         "tokens": _tokens(sum(t["tokens"]["total"] for t in tasks), sum(t["tokens"]["cached"] for t in tasks)),
+        "overcounted_attempts": sum(len(o["attempts"]) for t in tasks for o in t["overcounted"]),
         # warnings the run journaled, such as a workflow or policy file that changed under it
         "warnings": list(state.warnings),
         "tasks": tasks,
@@ -711,6 +768,7 @@ def _sum_of(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "agent_cost_usd": round(sum(r["agent_cost_usd"] for r in runs), 6),
         "agent_cost_usd_estimated": round(sum(r["agent_cost_usd_estimated"] for r in runs), 6),
         "runners": _sum_runners([r["runners"] for r in runs]),
+        "overcounted_attempts": sum(r["overcounted_attempts"] for r in runs),
         "duration_ms": sum(r["duration_ms"] for r in runs),
         "review_rounds": sum(len(t["review_rounds"]) for t in tasks),
         "open_findings": sum(t["open_findings"] for t in tasks),
@@ -863,7 +921,7 @@ def _transition_text(tr: dict[str, Any] | None) -> str:
 def render_report(report: dict[str, Any]) -> str:
     """The report as plain text."""
     head = f"Run {report['run_id']} · workflow={report['workflow']} · {report['outcome']}"
-    lines = [head + f" · {format_duration(report['duration_ms'])} · {_cost_text(report['cost_usd'], report['cost_unknown_nodes'], report.get('cost_usd_estimated'))} · {_tokens_text(report['tokens'])}"]
+    lines = [head + f" · {format_duration(report['duration_ms'])} · {_cost_text(report['cost_usd'], report['cost_unknown_nodes'], report.get('cost_usd_estimated'))} · {_tokens_text(report['tokens'])}{overcounted_text(report['overcounted_attempts'])}"]
     lines += _runner_lines(report)
     if report["error"]:
         lines.append(f"error: {report['error']}")
@@ -874,6 +932,7 @@ def render_report(report: dict[str, Any]) -> str:
             f"Wave sum · {s['runs'] - 1} unit runs · {s['tasks']} tasks · {format_duration(s['duration_ms'])}"
             f" · {_cost_text(s['cost_usd'], s['cost_unknown_nodes'], s.get('cost_usd_estimated'))}"
             f" · {_tokens_text(s['tokens'])} · {s['review_rounds']} review rounds · {s['open_findings']} open findings"
+            f"{overcounted_text(s['overcounted_attempts'])}"
         )
         lines += _runner_lines(s)
     if "feedback" in report.get("sum", {}):
@@ -928,6 +987,11 @@ def _task_lines(report: dict[str, Any]) -> list[str]:
         lines += [f"    {n}: {estimate_text(c)}" for n, c in cost.get("estimated", {}).items()]
         lines += [f"    {n}: unknown" for n in cost["unknown"]]
         lines.append(f"  {_tokens_text(t['tokens'])}")
+        lines += [
+            f"  counted too high (tokens and cost): {o['node']} attempt {', '.join(map(str, o['attempts']))}"
+            " booked its resumed session's earlier attempts again"
+            for o in t["overcounted"]
+        ]
         lines += [
             f"    {n}: {nd['harness']} · {_route_text(nd)} · {_tokens_text(_tokens(nd['tokens'], nd['cached_tokens']))}"
             for n, nd in t["nodes"].items()
@@ -1058,7 +1122,8 @@ def run_summary_note(report: dict[str, Any], task_id: str | None) -> str:
     text = f"cost {_cost_text(cost['total'], len(cost['unknown']), cost.get('estimated_total'))}"
     if cost["unknown"]:
         text += f"; unknown cost: {', '.join(cost['unknown'])}"
-    lines.append(text)
+    too_high = sum(len(o["attempts"]) for o in t["overcounted"])
+    lines.append(text + overcounted_text(too_high))
     agents = t.get("agents", [])
     run_id = report["run_id"]
     lines.append("agents:" if agents else "agents: none")
@@ -1089,6 +1154,7 @@ def render_reports(reports: dict[str, Any]) -> str:
         f"Total · {t['runs']} runs · {t['tasks']} tasks · {t['failed']} failed · {t['parked']} parked"
         f" · {format_duration(t['duration_ms'])} · {_cost_text(t['cost_usd'], t['cost_unknown_nodes'], t.get('cost_usd_estimated'))}"
         f" · {_tokens_text(t['tokens'])} · {t['review_rounds']} review rounds · {t['open_findings']} open findings"
+        f"{overcounted_text(t['overcounted_attempts'])}"
     )
     blocks.append("\n".join([total, *_runner_lines(t)]))
     if "feedback" in t:

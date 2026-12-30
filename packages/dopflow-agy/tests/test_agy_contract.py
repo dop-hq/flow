@@ -15,9 +15,9 @@ FIXTURES = Path(__file__).parent / "fixtures"
 CASE = RunnerContractCase(
     name="agy",
     make_adapter=lambda spawner, tmp: AgyHarness(spawner=spawner, config_dir=tmp / "gemini"),
-    ok=Recording.from_file(FIXTURES / "agy_stream.jsonl"),
+    ok=Recording.from_file(FIXTURES / "agy_resumed_2.jsonl"),  # its steps are a part of its result
     limit=Recording.from_file(FIXTURES / "agy_limit.jsonl", returncode=1),
-    cumulative_totals=False,
+    cumulative_totals=True,
 )
 
 

@@ -36,7 +36,7 @@ from dopflow.journal import (
     list_run_journals,
 )
 from dopflow.paths import main_checkout
-from dopflow.report import build_reports, unit_tasks
+from dopflow.report import build_reports, overcounted_text, unit_tasks
 from dopflow.schema import PolicySpec
 from dopflow.wave_view import unit_run_journals
 
@@ -121,6 +121,7 @@ def _aggregate_task(task_id: str, entries: list[tuple[str, dict[str, Any]]]) -> 
         "cost_usd": 0.0,
         "cost_usd_estimated": 0.0,
         "cost_unknown_nodes": 0,
+        "overcounted_attempts": 0,
         "measured_nodes": 0,
         "estimated_nodes": 0,
         "tokens": 0,
@@ -140,6 +141,7 @@ def _aggregate_task(task_id: str, entries: list[tuple[str, dict[str, Any]]]) -> 
         s["cost_usd"] += t["cost_usd"]["total"]
         s["cost_usd_estimated"] += t["cost_usd"]["estimated_total"]
         s["cost_unknown_nodes"] += len(t["cost_usd"]["unknown"])
+        s["overcounted_attempts"] += sum(len(o["attempts"]) for o in t["overcounted"])
         s["measured_nodes"] += len(t["cost_usd"]["nodes"])
         s["estimated_nodes"] += len(t["cost_usd"]["estimated"])
         s["tokens"] += t["tokens"]["total"]
@@ -237,6 +239,8 @@ def _arm(samples: list[dict[str, Any]], feedback: FeedbackFile | None, per: str 
             "estimated": _cost(samples, "cost_usd_estimated", "estimated_nodes"),
             "unknown": sum(s["cost_unknown_nodes"] for s in samples),
         },
+        # resumed attempts whose tokens and cost the arm's figures hold too high
+        "overcounted_attempts": sum(s["overcounted_attempts"] for s in samples),
         "tokens": {"total": tokens, "cached": cached, "cache_share": round(cached / tokens, 3) if tokens else None},
         "duration_ms": {"median": statistics.median(durations) if durations else None, "total": sum(durations)},
         "review_rounds": {
@@ -364,6 +368,7 @@ def compare(
     return {
         "runs": len(runs),
         "tasks": len(samples),
+        "overcounted_attempts": many["total"]["overcounted_attempts"],
         "experiments": experiments,
         "hotspots": _hotspots(journals, runs, feedback),
     }
@@ -395,6 +400,7 @@ def _point(samples: list[dict[str, Any]], feedback: FeedbackFile | None, per: st
         "cost_per_task": _cost(measured, "cost_usd", "measured_nodes", len(measured)),
         "cost_per_task_estimated": _cost(estimated, "cost_usd_estimated", "estimated_nodes", len(estimated)),
         "cost_unknown_nodes": sum(s["cost_unknown_nodes"] for s in samples),
+        "overcounted_attempts": arm["overcounted_attempts"],
         "cost_per_size": None,
         "cost_per_size_estimated": None,
         "minutes_per_task": round(statistics.median(durations) / 60000, 3) if durations else None,
@@ -546,7 +552,7 @@ def _marks(repo: Path, waves: list[dict[str, Any]], policy_path: Path | None) ->
 
 def render_compare(data: dict[str, Any]) -> str:
     """The comparison as plain text: one table per experiment, then the hotspots."""
-    lines = [f"{data['runs']} runs · {data['tasks']} tasks"]
+    lines = [f"{data['runs']} runs · {data['tasks']} tasks{overcounted_text(data['overcounted_attempts'])}"]
     for name, exp in data["experiments"].items():
         least = exp["min_samples_per_arm"]
         ready = "ready to decide" if exp["ready_to_decide"] else "not ready to decide"
@@ -571,7 +577,7 @@ def render_compare(data: dict[str, Any]) -> str:
                 f = a["feedback"]
                 rate = "—" if f["escaped_defect_rate"] is None else f"{f['escaped_defect_rate']:.0%}"
                 text += f" · escaped defects {rate} of {f['judged']} judged"
-            lines.append(text)
+            lines.append(text + overcounted_text(a["overcounted_attempts"]))
         left_out = exp.get("left_out") or {}
         if left_out.get("total"):
             total = left_out["total"]

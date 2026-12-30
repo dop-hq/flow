@@ -75,6 +75,8 @@ def _table(data: dict[str, Any], name: str, exp: dict[str, Any], per: str | None
         ("cost, estimated (sum)", [_num(a["cost_usd"]["estimated"], "~$") for a in arms.values()]),
         ("nodes of unknown cost", [str(a["cost_usd"]["unknown"]) for a in arms.values()]),
     ]
+    if any(a["overcounted_attempts"] for a in arms.values()):
+        rows.append(("resumed attempts counted too high", [str(a["overcounted_attempts"]) for a in arms.values()]))
     if per:
         rows += [
             (f"cost per {per}, measured", [_num(a["per"]["cost_usd"], "$") for a in arms.values()]),
@@ -206,6 +208,13 @@ def render_html(data: dict[str, Any], trends: dict[str, Any], *, title: str = "d
         ),
         "<h2>Experiments</h2>",
     ]
+    # every wave point's tasks are among the runs' samples, so the run total covers the charts
+    if data["overcounted_attempts"]:
+        parts.insert(
+            -1,
+            f'<p class="note">{data["overcounted_attempts"]} resumed attempts are counted too high: their tokens '
+            "and cost hold their session's earlier attempts again, and so do the figures and charts built on them.</p>",
+        )
     if data["experiments"]:
         parts += [_table(data, name, exp, per) for name, exp in data["experiments"].items()]
     else:

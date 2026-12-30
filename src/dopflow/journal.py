@@ -485,6 +485,9 @@ class NodeStartedEvent(_BaseEvent):
     attempt: int = 1
     account: str | None = None
     harness: str | None = None
+    # the `contract_version` of the adapter of `harness` as this attempt ran it; None for a node
+    # without a harness, or a journal that does not say
+    adapter_contract: str | None = None
     model: str | None = None
     effort: str | None = None
     experiment: str | None = None

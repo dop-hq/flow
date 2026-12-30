@@ -34,7 +34,7 @@ examples/plugin/
    Every other module of `dopflow` is private and may change in any release.
    Done when `grep -rn "from dopflow" src` shows `dopflow.plugin` and nothing else.
 2. Write the class.
-   It sets `name` and `contract_version` as a string literal such as `"4.13"`, never `CONTRACT_VERSION`; dopflow refuses a class built against another major version or a newer minor version when it loads it.
+   It sets `name` and `contract_version` as a string literal such as `"4.14"`, never `CONTRACT_VERSION`; dopflow refuses a class built against another major version or a newer minor version when it loads it.
    Importing `CONTRACT_VERSION` defeats the check because the value comes from the installed core at run time and always matches it, so an old plugin loads after a breaking change and fails during the run.
    The notifier is built without arguments, so `LogNotifier` reads its options from the environment (`DOP_EXAMPLE_LOG`), and `notify` only appends one JSON line, because it blocks every lane while it runs.
    The task provider is built through `from_workflow(wf, *, workflow_path, tasks_path, repo)` and stores canonical statuses, so it needs no `StatusRule`.

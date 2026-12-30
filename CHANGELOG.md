@@ -8,6 +8,11 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dop report` and `dop compare` mark resumed agy attempts of older journals as counted too high: each booked the conversation's tokens and estimated cost again.
+  `dop report --json` gains `overcounted_attempts` and, per task, `overcounted`; `dop compare --json` gains `overcounted_attempts`.
+  `node_started` gains the optional `adapter_contract`, and a `RunnerAdapter` may declare `resumed_usage_since`.
+  `CONTRACT_VERSION` is `4.14` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.13` keep loading.
+  Migration: none; journaled figures stay as they are.
 - An `exec` command may list its remote runs as `runs` in `$DOP_EXEC_META_FILE`, and `dop report` shows runner cost apart from the agent cost, with runs, minutes and cost per target.
   A cancelled `exec` node journals what its command had reported.
   `dop report` shows a cost that is estimated as a whole as `~$… est.` alone, without `$0.0000 +` before it.

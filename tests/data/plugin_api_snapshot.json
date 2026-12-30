@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.13",
+  "contract_version": "4.14",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -1074,6 +1074,11 @@
           "type": "str | None"
         },
         "account": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "adapter_contract": {
           "default": "None",
           "required": false,
           "type": "str | None"
