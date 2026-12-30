@@ -2046,14 +2046,18 @@ class WaveMixin(EngineHost):
         except (asyncio.CancelledError, ResumeConfigChanged):
             raise
         except Exception as exc:  # noqa: BLE001 - one failing unit must not stop its siblings
+            run_id = started.get("run_id") or resume
+            landed_tasks, met = self._landed_by(EventJournal(self.runs_dir / run_id)) if run_id else ([], {})
             return UnitEnd(
                 unit_id=unit_id,
                 pool=step.step_id,
                 flow=flow,
-                run_id=started.get("run_id") or resume,
+                run_id=run_id,
                 landed=False,
                 status="failed",
                 error=f"{type(exc).__name__}: {exc}",
+                landed_tasks=landed_tasks,
+                met_criteria=met,
             )
         status = (
             "ok"

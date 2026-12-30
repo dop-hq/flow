@@ -23,6 +23,7 @@ from test_wave import (
 from dopflow.engine import ExecResult, StepEngine, WaveRefused
 from dopflow.journal import (
     BoardTransitionEvent,
+    LandSkippedEvent,
     PassEndedEvent,
     PoolStartedEvent,
     RunClosedEvent,
@@ -536,3 +537,96 @@ def test_the_kept_lane_follows_the_latest_pass_of_a_task(tmp_path: Path, later: 
     assert kept_lane_tasks(runs) == expected
     met = _unit_lanes(runs).get("P", {})
     assert {t: v.ac for t, v in met.items()} == ({"T-1": [2 if later == "newer pass" else 1]} if expected else {})
+
+
+@pytest.mark.parametrize("with_other_unit", [True, False], ids=["multi-unit", "sole-unit"])
+def test_a_unit_run_that_raises_mid_unit_with_land_per_task_preserves_landed_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_other_unit: bool
+) -> None:
+    criteria = [{"number": 1, "text": "it works", "verifier": "agent"}]
+    items: list[dict[str, Any]] = [
+        {"id": "T-1", "status": "ready", "parent_id": "P", "criteria": [dict(c) for c in criteria]},
+        {
+            "id": "T-2",
+            "status": "ready",
+            "parent_id": "P",
+            "dependencies": ["T-1"],
+            "criteria": [dict(c) for c in criteria],
+        },
+    ]
+    if with_other_unit:
+        items.append({"id": "T-9", "status": "ready", "criteria": [dict(c) for c in criteria]})
+    tasks = _tasks(tmp_path / "tasks.yaml", *items)
+    wf = _criteria_workflow(land_per="task")
+
+    real_set_status = tasks.set_status
+
+    def lock_t2(task_id: str, status: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id == "T-2" and status == "in_progress":
+            raise RuntimeError("board is locked")
+        return real_set_status(task_id, status, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "set_status", lock_t2)
+        first = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs()))
+
+    assert first.ok and first.landed and first.land_skipped is None, first.error
+    wave_events = _events(first.events_path)
+    assert not any(isinstance(e, LandSkippedEvent) for e in wave_events)
+    unit = next(u for u in first.units if u.unit_id == "P")
+    assert not unit.landed and unit.status == "failed" and "board is locked" in (unit.error or "")
+    assert unit.landed_tasks == ["T-1"]
+    assert unit.met_criteria["T-1"].ac == [1]
+    ended = next(e for e in wave_events if isinstance(e, UnitRunEndedEvent) and e.unit == "P")
+    assert not ended.landed and ended.status == "failed"
+    assert ended.landed_tasks == ["T-1"]
+    assert ended.met_criteria["T-1"].ac == [1]
+    assert ("T-1", "landed") in _transitions(wave_events)
+    assert _status(tasks)["T-1"] == "done"
+    assert _status(tasks)["T-2"] == "ready"
+    if with_other_unit:
+        assert _status(tasks)["T-9"] == "done"
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+
+    second = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs()))
+    assert second.ok and second.landed, second.error
+    assert _status(tasks)["T-1"] == "done" and _status(tasks)["T-2"] == "done"
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+
+
+def test_a_unit_run_that_raises_mid_unit_with_land_per_task_preserves_carried_kept_lane_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = _criteria_board(tmp_path, ("T-0", "ready"), ("T-1", "todo"), ("T-2", "todo"))
+    wf = _criteria_workflow(land_per="task")
+
+    first = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs(), land=False))
+    assert first.ok and not first.landed, first.error
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-0"]}
+
+    tasks.set_status("T-1", "ready")
+    tasks.set_status("T-2", "ready")
+    real_set_status = tasks.set_status
+
+    def lock_t2(task_id: str, status: str, *args: Any, **kwargs: Any) -> Any:
+        if task_id == "T-2" and status == "in_progress":
+            raise RuntimeError("board is locked")
+        return real_set_status(task_id, status, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "set_status", lock_t2)
+        second = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs()))
+
+    assert second.ok and second.landed and second.land_skipped is None, second.error
+    wave_events = _events(second.events_path)
+    assert not any(isinstance(e, LandSkippedEvent) for e in wave_events)
+    unit = next(u for u in second.units if u.unit_id == "P")
+    assert not unit.landed and unit.status == "failed"
+    assert unit.landed_tasks == ["T-1", "T-0"]
+    assert unit.met_criteria["T-1"].ac == [1] and unit.met_criteria["T-0"].ac == [1]
+    ended = next(e for e in wave_events if isinstance(e, UnitRunEndedEvent) and e.unit == "P")
+    assert ended.landed_tasks == ["T-1", "T-0"]
+    assert ended.met_criteria["T-1"].ac == [1] and ended.met_criteria["T-0"].ac == [1]
+    assert _transitions(wave_events) == [("T-1", "landed"), ("T-0", "landed")]
+    assert _status(tasks) == {"T-0": "done", "T-1": "done", "T-2": "ready"}
+    assert kept_lane_tasks(tmp_path / "runs") == {}
