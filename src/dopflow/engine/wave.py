@@ -368,11 +368,13 @@ class _WaveStateFile:
     def write(self, *, stop_reason: str | None = None, stopped: bool = False, probe: bool = True) -> None:
         self.stopped = stopped
         router = self.engine.router
+        ws_repo = getattr(self.engine.workspace, "repo", None)
         payload = {
             "pid": os.getpid(),
             "process": process_identity(os.getpid()),
             "workflow": self.engine.workflow.name,
             "wave": self.run_id,
+            "repo": str(Path(ws_repo).resolve()) if ws_repo is not None else None,
             "started_at": self.started_at,
             "updated_at": utc_now_iso(),
             "stopped_at": utc_now_iso() if stopped else None,
@@ -542,12 +544,10 @@ class WaveMixin(EngineHost):
                     if unit_run_finish(self.runs_dir, unit_journal, wave_events, kept=lanes).overtaken:
                         continue  # the pool does not continue it
                     first_task_id = (prior.unit_tasks.get(unit_id) or [unit_id])[0]
-                    task: Task | None = None
+                    task: Task | None = Task(id=first_task_id, title=first_task_id)
                     if self.tasks is not None:
                         with contextlib.suppress(KeyError):
                             task = self.tasks.get_task(first_task_id)
-                    else:
-                        task = Task(id=first_task_id, title=first_task_id)
                     unit_changes = self._resume_changes(
                         unit_events, task=task, lane=f"lane-{unit_id}", base=self.base_ref
                     )
@@ -1311,7 +1311,7 @@ class WaveMixin(EngineHost):
                             gone.landed_tasks, gone.met_criteria = self._landed_by(journal)
                         else:  # its `run_completed` names what it landed
                             gone.landed_tasks = list(state_of.landed_tasks)
-                            gone.met_criteria = dict(state_of.met_criteria)
+                            gone.met_criteria = self._met_criteria_of(journal, state_of, gone.landed_tasks)
                     end(gone)
                 elif (unit_run := prior.unit_runs.get(unit_id)) is None:
                     pending.append(unit_id)
@@ -1794,11 +1794,13 @@ class WaveMixin(EngineHost):
                 # a unit run lands on the wave lane through the land flow, which an ok run ran
                 end.status, end.landed = "ok", self.workflow.scheduler.land is not None
                 end.landed_tasks = (list(state.landed_tasks) or [t.id for t in tasks]) if end.landed else []
+                end.met_criteria = self._met_criteria_of(journal, state, end.landed_tasks)
             case "parked":
                 end.status = "parked"
                 end.error = state.error or (state.park.reason if state.park is not None else None)
+                end.met_criteria = self._met_criteria_of(journal, state, end.landed_tasks)
             case "failed":
-                pass
+                end.met_criteria = self._met_criteria_of(journal, state, end.landed_tasks)
             case "closed":
                 finish = unit_run_finish(self.runs_dir, journal, run.journal.read_events())
                 if finish.overtaken:
@@ -1813,6 +1815,20 @@ class WaveMixin(EngineHost):
             case _:
                 return None
         return end
+
+    def _met_criteria_of(
+        self, journal: EventJournal, state: RunState, landed_tasks: Collection[str]
+    ) -> dict[str, MetCriteria]:
+        """The met criteria of `landed_tasks` of the unit run of `journal`: its own passes from
+        `state`, and the kept-lane mates its landings carried along."""
+        wanted = set(landed_tasks)
+        met = {t: m for t, m in state.met_criteria.items() if t in wanted}
+        if wanted - set(state.passed_tasks):
+            carried = carried_to_wave_lane(self.runs_dir, journal)
+            for t, m in carried.items():
+                if t in wanted and t not in met and (m.ac or m.dod):
+                    met[t] = m
+        return met
 
     def _landed_by(self, journal: EventJournal) -> tuple[list[str], dict[str, MetCriteria]]:
         """What the unit run of `journal` brought to the wave lane, with the

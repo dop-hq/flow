@@ -32,7 +32,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   A cancelled `exec` node journals what its command had reported.
   `dop report` shows a cost that is estimated as a whole as `~$… est.` alone, without `$0.0000 +` before it.
   Node events gain the optional `runs` and `unlisted_estimated_usd`, the journal gains `node_cancelled`, and `dopflow.plugin` exports `NodeCancelledEvent` and `RemoteRun`; `CONTRACT_VERSION` is `4.13` (backwards-compatible minor bump), the bundled adapters declare it, and adapters built against `4.0` to `4.12` keep loading.
-  Migration: none. A run that journaled `node_cancelled` cannot be read by an older dopflow.
+  Migration: none, except that a wrapper that symlinks `$DOP_EXEC_META_FILE` must write or copy the file instead (symlinks are no longer followed). A run that journaled `node_cancelled` cannot be read by an older dopflow.
 - `dop board search` says how many active tasks it could not read, and `--json` holds them as `active_unread` (`null` when it cannot tell how many).
   `TaskProvider` gains the optional `count_unread_tasks()`, which `backlog-md` implements, and `DoneTasks` gains the optional `searched`.
   `CONTRACT_VERSION` is `4.12` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.11` keep loading.

@@ -931,3 +931,63 @@ def test_wave_refresh_keeps_a_unit_the_board_forms_under_another_id_now() -> Non
         set(),
     )
     assert back == {"P-1": ["P-1.2"], "T-2": ["T-2"]}
+
+
+def test_wave_refresh_without_repo_uses_the_running_waves_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from dopflow_git_worktree.workspace import GitWorktreeProvider
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ["git", "init", "-q", "-b", "main"],
+        ["git", "config", "user.name", "t"],
+        ["git", "config", "user.email", "t@e"],
+        ["git", "commit", "-q", "--allow-empty", "-m", "init"],
+    ):
+        subprocess.run(args, cwd=repo, check=True)
+    other_repo = tmp_path / "other"
+    other_repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=other_repo, check=True)
+
+    data = _data()
+    data["units"] = {"by": "parent"}
+    data["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    data["flows"]["build"][1]["concurrency"] = 2
+    wf_path = _wf_file(tmp_path, data)
+    tasks_path = tmp_path / "tasks.yaml"
+    provider = _tasks(
+        tasks_path,
+        {"id": "T-1", "parent_id": "P"},
+        {"id": "T-2", "parent_id": "P", "dependencies": ["T-1"]},
+        {"id": "Z-1"},
+    )
+
+    class FailOnce(GatedHarness):
+        async def run(self, req: SessionRequest, *, on_event: EventCallback | None = None) -> SessionResult:
+            if req.env["DOP_TASK_ID"] == "T-2" and "T-2" not in self.order:
+                self.order.append("T-2")
+                return SessionResult(ok=False, end_kind="error", error="impl of T-2 failed")
+            return await super().run(req, on_event=on_event)
+
+    harness = FailOnce()
+    z_started, z_release = harness.gate("Z-1")
+    eng = _wave_engine(data, tmp_path, provider, harness, wf_path=wf_path)
+    eng.workspace = GitWorktreeProvider(repo)
+    refresh_args = ("wave", "refresh", "--workflow", str(wf_path), "--tasks", str(tasks_path), "--runs-dir", str(eng.runs_dir))
+
+    async def run() -> Any:
+        wave_task = asyncio.create_task(eng.run_wave())
+        await asyncio.wait_for(z_started.wait(), timeout=BOUND_S)
+        await until(lambda: journaled(eng.runs_dir, UnitRunEndedEvent, unit="P"), "P ended")
+        provider.set_status("T-2", "ready")
+        monkeypatch.chdir(other_repo)
+        taken = _invoke(*refresh_args)
+        assert taken.exit_code == 0 and "P back: T-2" in taken.output, taken.output
+        z_release.set()
+        return await asyncio.wait_for(wave_task, timeout=BOUND_S)
+
+    assert asyncio.run(run()).ok

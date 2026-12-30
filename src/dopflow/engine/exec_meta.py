@@ -54,12 +54,56 @@ def read_exec_report(path: Path) -> ExecReport:
     return _report(cost, runs, left_out)
 
 
+_ROUNDED_AWAY_USD = 0.00005  # matches journal.cost_parts
+
+
 def combine_reports(reports: list[ExecReport]) -> ExecReport:
-    """The reports of the calls of one attempt as one: their costs add up, and their runs stay
-    within `MAX_RUNS`."""
-    costs = [r.cost_usd for r in reports if r.cost_usd is not None]
-    runs = [run for r in reports for run in r.runs or []]
-    left_out = [r.unlisted_estimated_usd for r in reports if r.unlisted_estimated_usd is not None]
+    """The reports of the calls of one attempt as one: their costs add up, duplicate `run_id`s
+    reported again by a retry count once, each call's estimated part settles against its own total,
+    and the combined runs stay within `MAX_RUNS`."""
+    non_empty = [r for r in reports if r.cost_usd is not None or r.runs or r.unlisted_estimated_usd is not None]
+    if not non_empty:
+        return ExecReport()
+    if len(non_empty) == 1:
+        r = non_empty[0]
+        return _report(
+            r.cost_usd,
+            list(r.runs or []),
+            [r.unlisted_estimated_usd] if r.unlisted_estimated_usd is not None else [],
+        )
+    seen_ids: set[str] = set()
+    costs: list[float] = []
+    runs: list[RemoteRun] = []
+    left_out: list[float] = []
+    for r in non_empty:
+        fresh: list[RemoteRun] = []
+        dup_cost = 0.0
+        for run in r.runs or []:
+            if run.run_id is not None and run.run_id in seen_ids:
+                if run.cost_usd is not None:
+                    dup_cost += run.cost_usd
+                continue
+            fresh.append(run)
+        seen_ids.update(run.run_id for run in fresh if run.run_id is not None)
+        cost = r.cost_usd
+        if cost is not None and dup_cost > 0:
+            rem = round(cost - dup_cost, 6)
+            cost = 0.0 if rem <= 0 or (not fresh and not r.unlisted_estimated_usd and rem <= _ROUNDED_AWAY_USD) else rem
+        if cost is not None:
+            costs.append(cost)
+        runs.extend(fresh)
+        with_cost = [run for run in fresh if run.cost_usd is not None]
+        listed_est = sum(run.cost_usd for run in with_cost if run.cost_source == "estimated" and run.cost_usd is not None)
+        call_est = round(listed_est + (r.unlisted_estimated_usd or 0.0), 6)
+        if cost is not None and call_est > 0:
+            settled = min(call_est, cost)
+            if round(cost - settled, 6) <= _ROUNDED_AWAY_USD and all(run.cost_source == "estimated" for run in with_cost):
+                settled = cost
+            delta = round(settled - listed_est, 6)
+            if delta != 0:
+                left_out.append(delta)
+        elif r.unlisted_estimated_usd is not None:
+            left_out.append(r.unlisted_estimated_usd)
     return _report(sum(costs) if costs else None, runs, left_out)
 
 

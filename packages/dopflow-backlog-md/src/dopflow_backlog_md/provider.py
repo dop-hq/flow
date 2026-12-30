@@ -191,13 +191,11 @@ def _sections(body: str) -> tuple[dict[str, str], str]:
     outside: list[str] = []
     at = 0
     while at < len(lines):
-        if begin := _BEGIN.fullmatch(lines[at]):
+        if begin := _BEGIN.fullmatch(lines[at].rstrip()):
             name = begin.group(1)
-            try:
-                end = lines.index(f"<!-- {name}:END -->", at + 1)
-            except ValueError:
-                pass  # a marker without its end is text
-            else:
+            end_marker = f"<!-- {name}:END -->"
+            end = next((i for i in range(at + 1, len(lines)) if lines[i].rstrip() == end_marker), None)
+            if end is not None:
                 found.setdefault(name, "\n".join(lines[at + 1 : end]))
                 at = end + 1
                 continue

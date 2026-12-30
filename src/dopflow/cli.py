@@ -535,7 +535,7 @@ def board_search(
         return
     for task in result["tasks"]:
         # the labels stand before the title, so a title cannot pass for them
-        labels = f"(labels: {', '.join(task['labels'])})  " if task["labels"] else ""
+        labels = f"(labels: {', '.join(task['labels']) if task['labels'] else 'none'})  "
         typer.echo(f"{task['id']}  {task['status']}  {labels}{task['title']}")
     if result["left_out"]:
         typer.echo(f"{result['left_out']} more matching tasks left out")
@@ -3377,7 +3377,10 @@ def wave_refresh(
             }
             if loads
             else None,
-            kept=existing_lane_tasks(runs_dir, _workspace_provider(repo, _wave_policy(journal)))
+            kept=existing_lane_tasks(
+                runs_dir,
+                _workspace_provider(Path(sched["repo"]) if sched.get("repo") else repo, _wave_policy(journal)),
+            )
             if loads and wf.units.by != "task"
             else None,
         )

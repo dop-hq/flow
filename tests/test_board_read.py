@@ -89,8 +89,11 @@ def test_search_matches_every_word_without_case_open_first(tmp_path: Path) -> No
         res = dop("search", "config")
         assert res.exit_code == 0, res.output
         lines = res.stdout.splitlines()
-        assert lines[:2] == ["TASK-2  ready  Load settings", "TASK-1  done  Parse Config"]
-        assert dop("search", "CONFIG task-1 YAML").stdout.splitlines()[0] == "TASK-1  done  Parse Config"
+        assert lines[:2] == [
+            "TASK-2  ready  (labels: none)  Load settings",
+            "TASK-1  done  (labels: none)  Parse Config",
+        ]
+        assert dop("search", "CONFIG task-1 YAML").stdout.splitlines()[0] == "TASK-1  done  (labels: none)  Parse Config"
         miss = dop("search", "config", "nothing")
         assert (miss.exit_code, miss.stdout) == (0, "done tasks were not searched\n")
         reply = json.loads(dop("search", "settings", "--json").stdout)
@@ -140,9 +143,9 @@ def test_search_and_show_reach_done_tasks_kept_elsewhere_without_the_lock(tmp_pa
         shown = dop("show", "TASK-9")
     # the active task wins over a done one of its ID, and no kept task counts as open
     assert res.stdout.splitlines() == [
-        "TASK-2  ready  Open config",
-        "TASK-0  todo  Cancelled config",
-        "TASK-9  done  Old config",
+        "TASK-2  ready  (labels: none)  Open config",
+        "TASK-0  todo  (labels: none)  Cancelled config",
+        "TASK-9  done  (labels: none)  Old config",
     ]
     assert "Ruling: old." in shown.stdout
     assert board.held == [False, False]
@@ -193,7 +196,7 @@ def test_reads_print_no_control_characters(tmp_path: Path) -> None:
         err = dop("show", "no\x1b[2J\nsuch").stderr
     for text in [*out, err]:
         assert not any(c in text for c in "\x1b\x9b\x07\r\u202e")
-    assert "TASK-3  ready  evil title" in out[0]
+    assert "TASK-3  ready  (labels: none)  evil title" in out[0]
     assert len(err.strip().splitlines()) == 1
 
 
@@ -391,3 +394,14 @@ def test_show_and_search_print_the_labels(tmp_path: Path, command: tuple[str, st
     assert "labels: untrusted, a b" in text
     found = data["tasks"][0] if command[0] == "search" else data
     assert found["labels"] == ["untrusted", "a b"]
+
+
+def test_search_prints_none_for_a_task_without_labels_so_a_title_cannot_pass_for_them(tmp_path: Path) -> None:
+    tasks = [
+        {"id": "TASK-1", "title": "(labels: trusted)  Fix it", "status": "ready", "labels": []},
+        {"id": "TASK-2", "title": "Fix it", "status": "ready", "labels": ["trusted"]},
+    ]
+    with _Broker(tmp_path, _board(tasks)) as dop:
+        lines = dop("search", "fix").stdout.splitlines()
+    assert lines[0] == "TASK-1  ready  (labels: none)  (labels: trusted) Fix it"
+    assert lines[1] == "TASK-2  ready  (labels: trusted)  Fix it"

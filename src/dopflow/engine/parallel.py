@@ -16,6 +16,7 @@ from dopflow.journal import (
     NodeWaitingEvent,
     ParallelEndedEvent,
     build_replay_log,
+    latest_pass,
     node_key,
 )
 from dopflow.schema import StepSpec
@@ -38,8 +39,12 @@ class _Reset(NamedTuple):
 
 
 def _step_ends(events: list[JournalEvent], nid: str, task_id: str) -> list[ParallelEndedEvent]:
-    """The ends of the parallel step `nid` for a task, in journal order."""
-    return [ev for ev in events if isinstance(ev, ParallelEndedEvent) and (ev.node_id, ev.task_id) == (nid, task_id)]
+    """The ends of the parallel step `nid` for a task in the latest pass, in journal order."""
+    return [
+        ev
+        for ev in latest_pass(events)
+        if isinstance(ev, ParallelEndedEvent) and (ev.node_id, ev.task_id) == (nid, task_id)
+    ]
 
 
 def _resets_waited_out(ends: list[ParallelEndedEvent], now: int) -> int:

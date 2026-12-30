@@ -566,7 +566,7 @@ def test_every_call_of_a_retried_command_is_journaled(tmp_path: Path, writes: st
 
 
 def test_the_runs_of_all_retries_stay_within_the_cap(tmp_path: Path) -> None:
-    payload = {"runs": [_entry(cost_usd=0.001, cost_source="estimated")] * 300}
+    payload = {"runs": [_entry(run_id=None, cost_usd=0.001, cost_source="estimated")] * 300}
 
     async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps(payload), encoding="utf-8")
@@ -587,7 +587,9 @@ def test_a_retry_that_cannot_start_keeps_what_the_calls_reported(tmp_path: Path)
 
     async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         calls.append(cmd)
-        Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps({"runs": [_entry()]}), encoding="utf-8")
+        Path(env["DOP_EXEC_META_FILE"]).write_text(
+            json.dumps({"runs": [_entry(run_id=f"r-{len(calls)}")]}), encoding="utf-8"
+        )
         if len(calls) == 2:
             raise OSError("no room")
         return ExecResult(returncode=75)
@@ -607,7 +609,9 @@ def test_a_cancel_during_a_retry_journals_every_call(tmp_path: Path) -> None:
 
     async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
         calls.append(cmd)
-        Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps({"runs": [_entry()]}), encoding="utf-8")
+        Path(env["DOP_EXEC_META_FILE"]).write_text(
+            json.dumps({"runs": [_entry(run_id=f"r-{len(calls)}")]}), encoding="utf-8"
+        )
         if len(calls) == 2:
             ready.touch()
             await asyncio.sleep(60)
@@ -657,3 +661,98 @@ def test_a_wave_report_shows_the_runners_under_its_sum(tmp_path: Path) -> None:
     at = next(i for i, line in enumerate(lines) if line.startswith("Wave sum · "))
     assert lines[at + 1] == "agents $4.0000 · runners $0.2000 · 2 remote runs · 4.0 min"
     assert lines[at + 2] == "  gcp-spot: 2 runs · 4.0 min · $0.2000"
+
+
+def test_a_retry_reporting_the_same_run_id_counts_once(tmp_path: Path) -> None:
+    calls = 0
+
+    async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        nonlocal calls
+        calls += 1
+        runs = [_entry(run_id="r1", cost_usd=0.5)]
+        if calls == 2:
+            runs.append(_entry(run_id="r2", cost_usd=0.3))
+        total = round(sum(r["cost_usd"] for r in runs), 6)
+        Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps({"cost_usd": total, "runs": runs}), encoding="utf-8")
+        return ExecResult(returncode=75 if calls == 1 else 0)
+
+    wf = _workflow(tmp_path, "gate", retry_on_exit=_RETRY)
+    outcome = asyncio.run(StepEngine(wf, runs_dir=tmp_path / "runs", workflow_dir=tmp_path, exec_runner=runner).run(only_task="T-1"))
+
+    end = _end(EventJournal(tmp_path / "runs" / outcome.run_id))
+    assert [r.run_id for r in end.runs or []] == ["r1", "r2"]
+    assert end.cost_usd == 0.8
+
+
+def test_retries_settle_each_calls_estimated_part_before_summing(tmp_path: Path) -> None:
+    payloads = [
+        {"cost_usd": 0.1235, "runs": [_entry(run_id=f"r{i}", cost_usd=0.123456, cost_source="estimated")]}
+        for i in range(1, 4)
+    ]
+    calls = 0
+
+    async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        nonlocal calls
+        Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps(payloads[calls]), encoding="utf-8")
+        calls += 1
+        return ExecResult(returncode=75 if calls < 3 else 0)
+
+    wf = _workflow(tmp_path, "gate", retry_on_exit=_RETRY)
+    outcome = asyncio.run(StepEngine(wf, runs_dir=tmp_path / "runs", workflow_dir=tmp_path, exec_runner=runner).run(only_task="T-1"))
+    report = build_report(EventJournal(tmp_path / "runs" / outcome.run_id))
+    assert (report["cost_usd"], report["cost_usd_estimated"]) == (0, 0.3705)
+    text = render_report(report)
+    assert "~$0.3705 est." in text.splitlines()[0]
+    assert "$0.0001 + ~" not in text
+
+
+def test_a_retry_caps_each_calls_estimate_at_its_own_total(tmp_path: Path) -> None:
+    payloads = [
+        {"cost_usd": 0.25, "runs": [_entry(run_id="r1", cost_usd=0.4, cost_source="estimated")]},
+        {"cost_usd": 1.0, "runs": [_entry("lab", run_id="r2", cost_usd=1.0)]},
+    ]
+    calls = 0
+
+    async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        nonlocal calls
+        Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps(payloads[calls]), encoding="utf-8")
+        calls += 1
+        return ExecResult(returncode=75 if calls == 1 else 0)
+
+    wf = _workflow(tmp_path, "gate", retry_on_exit=_RETRY)
+    outcome = asyncio.run(StepEngine(wf, runs_dir=tmp_path / "runs", workflow_dir=tmp_path, exec_runner=runner).run(only_task="T-1"))
+    report = build_report(EventJournal(tmp_path / "runs" / outcome.run_id))
+    assert (report["cost_usd"], report["cost_usd_estimated"]) == (1.0, 0.25)
+
+
+def test_rounding_boundary_of_0_00005_counts_as_estimated(tmp_path: Path) -> None:
+    report = build_report(_run(tmp_path, {"cost_usd": 0.0002, "runs": [_entry(cost_usd=0.00015, cost_source="estimated")]}))
+    assert (report["cost_usd"], report["cost_usd_estimated"]) == (0, 0.0002)
+
+
+@pytest.mark.parametrize("how", ["cancel", "nonzero", "missing-output", "oserror"])
+def test_a_left_out_estimate_stays_an_estimate_across_node_end_kinds(tmp_path: Path, how: str) -> None:
+    payload = {"cost_usd": 0.5, "runs": [_entry(cost_usd=0.5, cost_source="estimated", backend="")]}
+    ready = tmp_path / "ready"
+
+    async def runner(cmd: str, cwd: Path, env: dict[str, str]) -> ExecResult:
+        Path(env["DOP_EXEC_META_FILE"]).write_text(json.dumps(payload), encoding="utf-8")
+        if how == "cancel":
+            ready.touch()
+            await asyncio.sleep(60)
+        if how == "oserror":
+            raise OSError("boom")
+        return ExecResult(returncode=1 if how == "nonzero" else 0)
+
+    wf = _workflow(tmp_path, "gate", **({"outputs": ["missing"]} if how == "missing-output" else {}))
+    engine = StepEngine(wf, runs_dir=tmp_path / "runs", workflow_dir=tmp_path, exec_runner=runner)
+    if how == "cancel":
+        _cancel_when(engine, ready)
+        (run_dir,) = (tmp_path / "runs").iterdir()
+        journal = EventJournal(run_dir)
+    else:
+        outcome = asyncio.run(engine.run(only_task="T-1"))
+        journal = EventJournal(tmp_path / "runs" / outcome.run_id)
+
+    report = build_report(journal)
+    assert (report["runners"]["cost_usd"], report["runners"]["cost_usd_estimated"]) == (0, 0.5)

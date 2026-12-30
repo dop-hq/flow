@@ -1181,10 +1181,16 @@ def test_a_closed_unit_run_lands_what_it_had_landed_with_a_task_gone_from_the_bo
 
 @pytest.mark.order_free
 @pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("land_per", ["task", None], ids=["per-task", "default-end"])
 def test_a_closed_unit_run_whose_passes_all_landed_gives_no_task_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, land_per: str | None
 ) -> None:
     args = _closable(tmp_path, "true", "T-1", "T-2")
+    if land_per is None:
+        base = tmp_path / "root" / "base.yaml"
+        doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+        del doc["flows"]["build"][1]["land_per"]
+        _write(base, doc)
     note = StepEngine._pass_residual_note
 
     def stop_after_the_last_pass(self: StepEngine, run: Any, journal: EventJournal) -> Any:
@@ -1410,3 +1416,158 @@ def test_a_removed_lane_leaves_an_overtaken_unit_run_nothing_that_stops_the_resu
     assert _ends(tmp_path, wave)["P"]["status"] == "not_started"
     (gone,) = [e for e in EventJournal(tmp_path / "runs" / wave).read_events() if isinstance(e, KeptLaneGoneEvent)]
     assert gone.tasks == ["T-0"]
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_no_land_wave_interrupted_after_land_skipped_then_landed_clears_kept_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _closable(tmp_path, "true", "T-1")
+    append = EventJournal.append
+
+    def stop_after_land_skipped(self: EventJournal, event: Any) -> None:
+        append(self, event)
+        if getattr(event, "event", None) == "land_skipped":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EventJournal, "append", stop_after_land_skipped)
+        runner.invoke(app, ["run", *args, "--no-land"])
+    (tmp_path / "runs" / "scheduler.json").unlink(missing_ok=True)
+    (wave,) = _run_of(tmp_path, "wave")
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+    assert _statuses_on_board(tmp_path) == {"T-1": "done"}
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_completed_unit_run_with_a_kept_mate_lands_the_mate_when_another_task_left_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _closable(
+        tmp_path,
+        f"test {{{{task.id}}}} != T-2 || test -e {tmp_path}/pass-t2",
+        "T-1",
+        "T-2",
+        "T-3",
+    )
+    _set_status(tmp_path, "T-3", "todo")
+    runner.invoke(app, ["run", *args, "--no-land"])  # T-1 passes and lands on kept lane, T-2 fails
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}
+    (tmp_path / "pass-t2").touch()
+    _set_status(tmp_path, "T-2", "ready")
+    _set_status(tmp_path, "T-3", "ready")
+    unit_run_of = StepEngine._unit_run
+
+    async def stop_after_the_unit_run(self: StepEngine, *a: Any, **kw: Any) -> Any:
+        await unit_run_of(self, *a, **kw)
+        raise KeyboardInterrupt
+
+    before = set(_run_of(tmp_path, "wave"))
+    with monkeypatch.context() as patch:
+        patch.setattr(StepEngine, "_unit_run", stop_after_the_unit_run)
+        runner.invoke(app, ["run", *args])
+    (wave,) = set(_run_of(tmp_path, "wave")) - before
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    tasks["tasks"] = [t for t in tasks["tasks"] if t["id"] != "T-3"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+
+    result = runner.invoke(app, ["resume", *args])
+
+    end = _ends(tmp_path, wave)["P"]
+    assert "T-1" in end["landed_tasks"], result.output
+    assert end["met_criteria"]["T-1"]["ac"] == [1], result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-2": "done"}, result.output
+
+
+def test_run_hold_reads_each_journal_at_most_once_with_400_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from dopflow.journal import (
+        PassEndedEvent,
+        PoolStartedEvent,
+        RunClosedEvent,
+        RunCompletedEvent,
+        RunStartedEvent,
+        SourceFile,
+    )
+
+    runs_dir = tmp_path / "runs"
+    wf_path = str(tmp_path / "child.yaml")
+    wf_ref = SourceFile(
+        path=wf_path, copy_path="workflow.yaml", sha256="a" * 64, extends=[str(tmp_path / "base.yaml")]
+    )
+    t0 = datetime(2026, 12, 30, 0, 0, tzinfo=UTC)
+
+    def make_run(idx: int) -> tuple[EventJournal, str]:
+        ts = (t0 + timedelta(seconds=idx)).isoformat()
+        run_id = f"{(t0 + timedelta(seconds=idx)):%Y%m%d-%H%M}-{idx:04x}"
+        return EventJournal(runs_dir / run_id), ts
+
+    # Target interrupted single-task run
+    target, ts = make_run(0)
+    target.append(
+        RunStartedEvent(ts=ts, run_id=target.run_id, workflow="child", entry="build", only_task="T-0", workflow_file=wf_ref)
+    )
+
+    # 350 ordinary completed single-task runs
+    for i in range(1, 351):
+        j, ts = make_run(i)
+        j.append(RunStartedEvent(ts=ts, run_id=j.run_id, workflow="child", entry="build", only_task=f"S-{i}", workflow_file=wf_ref))
+        j.append(RunCompletedEvent(ts=ts, run_id=j.run_id, ok=True, duration_ms=10, landed_tasks=[f"S-{i}"]))
+
+    # 20 completed waves, each with a closed unit run that landed a pass
+    idx = 351
+    for w in range(20):
+        wj, wts = make_run(idx)
+        idx += 1
+        wj.append(RunStartedEvent(ts=wts, run_id=wj.run_id, workflow="child", entry="build", wave_units=[f"U-{w}"], workflow_file=wf_ref))
+        wj.append(PoolStartedEvent(ts=wts, node_id="build/lanes", units=[f"U-{w}"], unit_tasks={f"U-{w}": [f"UT-{w}"]}))
+        uj, uts = make_run(idx)
+        idx += 1
+        uj.append(RunStartedEvent(ts=uts, run_id=uj.run_id, workflow="child", entry="build", only_task=f"U-{w}", wave_run=wj.run_id, unit_tasks=[f"UT-{w}"], workflow_file=wf_ref))
+        uj.append(PassEndedEvent(ts=uts, task_id=f"UT-{w}", landed=True))
+        uj.append(RunClosedEvent(ts=uts, run_id=uj.run_id, reason="closed"))
+        wj.append(RunCompletedEvent(ts=uts, run_id=wj.run_id, ok=True, duration_ms=10))
+
+    # 1 unfinished wave with 10 unit runs (mix of completed, interrupted, closed)
+    open_wave, ots = make_run(idx)
+    idx += 1
+    open_units = [f"OU-{k}" for k in range(10)]
+    open_wave.append(RunStartedEvent(ts=ots, run_id=open_wave.run_id, workflow="child", entry="build", wave_units=open_units, workflow_file=wf_ref))
+    open_wave.append(PoolStartedEvent(ts=ots, node_id="build/lanes", units=open_units, unit_tasks={u: [f"{u}-1"] for u in open_units}))
+    for k, u in enumerate(open_units):
+        uj, uts = make_run(idx)
+        idx += 1
+        uj.append(RunStartedEvent(ts=uts, run_id=uj.run_id, workflow="child", entry="build", only_task=u, wave_run=open_wave.run_id, unit_tasks=[f"{u}-1"], workflow_file=wf_ref))
+        uj.append(PassEndedEvent(ts=uts, task_id=f"{u}-1", landed=True))
+        if k % 3 == 0:
+            uj.append(RunClosedEvent(ts=uts, run_id=uj.run_id, reason="closed"))
+        elif k % 3 == 1:
+            uj.append(RunCompletedEvent(ts=uts, run_id=uj.run_id, ok=True, duration_ms=10, landed_tasks=[f"{u}-1"]))
+
+    total_runs = idx
+    assert total_runs > 400
+
+    reads = 0
+    orig_read = EventJournal.read_events
+
+    def counted_read(self: EventJournal) -> list[Any]:
+        nonlocal reads
+        reads += 1
+        return orig_read(self)
+
+    monkeypatch.setattr(EventJournal, "read_events", counted_read)
+
+    assert run_hold(runs_dir, target, resume=True) is None
+    assert reads <= total_runs

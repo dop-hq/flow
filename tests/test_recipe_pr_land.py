@@ -889,14 +889,20 @@ def test_close_returns_the_exit_code_of_a_failed_pr_close(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("error", "said"),
+    ("error", "prefix"),
     [
-        (FileNotFoundError(2, "No such file or directory", "git"), "git push could not be started"),
-        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "git push answered with undecodable output"),
+        (
+            FileNotFoundError(2, "No such file or directory", "git"),
+            "Closed PR #42; deleting its branch feat/42 failed: git push could not be started",
+        ),
+        (
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+            "Closed PR #42; whether its branch feat/42 was deleted is unknown: git push answered with undecodable output",
+        ),
     ],
 )
 def test_close_wave_names_a_faulty_branch_deletion_and_closes_the_next(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, error: Exception, said: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, error: Exception, prefix: str
 ) -> None:
     mod = _module()
     monkeypatch.setattr(mod, "landed_pull_requests", lambda *_: [(42, "aaa111", "run-1"), (43, "aaa111", "run-3")])
@@ -912,6 +918,42 @@ def test_close_wave_names_a_faulty_branch_deletion_and_closes_the_next(
 
     out = capsys.readouterr().out
     assert rc == 0
-    assert f"Closed PR #42; deleting its branch feat/42 failed: {said}" in out
+    assert prefix in out
     assert "(run run-1)" in out
     assert "Closed PR #43 and deleted its branch feat/43 (run run-3)" in out
+
+
+def test_close_pr_deletes_branch_when_remote_hook_prints_non_utf8(tmp_path: Path) -> None:
+    mod = _module()
+
+    def git(*args: str, cwd: Path = tmp_path) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=a", "-c", "user.email=a@b", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init", "-q", "--bare", "r.git")
+    git("init", "-q", "-b", "main", "w")
+    w = tmp_path / "w"
+    git("commit", "-q", "--allow-empty", "-m", "init", cwd=w)
+    git("remote", "add", "origin", str(tmp_path / "r.git"), cwd=w)
+    git("push", "-q", "origin", "main", "main:feat/1", cwd=w)
+    hook = tmp_path / "r.git" / "hooks" / "post-receive"
+    hook.write_text("#!/bin/sh\nprintf 'gel\\366scht\\n'\n", encoding="utf-8")
+    hook.chmod(0o755)
+    forge = tmp_path / "forge"
+    forge.write_text(
+        '#!/bin/sh\n[ "$2" = view ] && echo \'{"state":"OPEN","headRefOid":"a","headRefName":"feat/1"}\'\nexit 0\n',
+        encoding="utf-8",
+    )
+    forge.chmod(0o755)
+
+    rc, msg = mod.close_pr(
+        pr_number=1, head_sha="a", wave_id="w", commit="", cwd=w, forge_cmd=str(forge), delete_branch=True
+    )
+
+    assert (rc, msg) == (0, "Closed PR #1 and deleted its branch feat/1")
+    assert "refs/heads/feat/1" not in git("ls-remote", "--heads", "origin", cwd=w)

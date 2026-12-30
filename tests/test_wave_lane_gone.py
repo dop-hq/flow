@@ -624,3 +624,24 @@ def test_a_dependant_of_a_task_found_done_with_its_removed_lane_starts(tmp_path:
 
     assert outcome.ok and outcome.landed, outcome.error
     assert {u.unit_id: u.landed_tasks for u in outcome.units} == {"A-1": ["A-1"], "P": ["T-2"]}
+
+
+def test_a_wave_of_one_task_asks_only_for_its_own_lane(tmp_path: Path) -> None:
+    import asyncio
+
+    setup = Setup(tmp_path, land_per="task")
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": "in_review"},
+        {"id": "T-2", "parent_id": "P", "status": "blocked"},
+        {"id": "Q-1", "parent_id": "Q"},
+    )
+    setup.remove_lane()
+    setup.flag("park-Q-1")
+
+    first = asyncio.run(_git_engine(setup.wf, tmp_path, setup.repo, setup.tasks).run_wave(only_task="Q-1"))
+    assert first.parked and _gone(first) == []
+
+    setup.unflag("park-Q-1")
+    second = setup.wave()
+    assert second.run_id == first.run_id and second.ok and _gone(second) == []

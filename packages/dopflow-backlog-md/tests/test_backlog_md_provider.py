@@ -1096,3 +1096,15 @@ def test_text_inside_a_section_opens_and_ends_no_other_section(part: dict[str, s
     assert [(c.text, c.checked) for c in task.criteria] == [("crit one", False)]
     assert task.meta["notes"] == part.get("notes", "Ruling: real")
     assert task.meta["plan"] == part.get("plan", "").strip()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["<!-- SECTION:NOTES:BEGIN -->", "<!-- SECTION:NOTES:END -->", "<!-- AC:BEGIN -->", "<!-- AC:END -->"],
+)
+def test_a_section_marker_with_trailing_whitespace_is_still_a_marker(marker: str) -> None:
+    raw = _task_file().replace(marker, marker + "   ")
+    task = parse_task_file(raw, rules=FakeStatusRule())
+
+    assert [(c.text, c.checked) for c in task.criteria] == [("crit one", False)]
+    assert task.meta["notes"] == "Ruling: real"

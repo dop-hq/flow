@@ -834,6 +834,7 @@ The command writes the file, so dopflow trusts no more of it than this, and noth
 
 The file is read when the command ends and when the node is cancelled, so what a command had written by then is journaled either way.
 Each call of a command that `retry_on_exit` runs again gets a file of its own, and their reports add up: a runner reports what that call ran, without the calls before it.
+A run whose `run_id` an earlier call of the same attempt already reported counts once (its cost is taken off the later call's `cost_usd`), and each call's estimated part is settled against and capped at that call's own `cost_usd` before the calls are summed.
 A runner that writes the file as its remote runs finish keeps their cost through a cancel.
 What a runner writes on `SIGTERM` is journaled only while the shell of `cmd` still waits for it, as with `exec <runner> …`: once that shell has exited, dopflow kills what is left ([Node processes](runs.md#node-processes)).
 
@@ -1046,6 +1047,7 @@ A resume that comes to an ended loop again journals a `loop_ended` for the attem
 The later event counts.
 An edit can also change which attempt the walk ends the loop on, and so can taking it back.
 The resume then journals the end of the attempt it decided last again, once, as soon as it has passed every journaled attempt, so that the journal's standing end is that decision.
+This holds for an attempt whose own `on_findings` edge was taken; when another node's edge led to the later attempt, that later attempt's findings stand.
 A last attempt without findings then ends with `no_blocking` and nothing open.
 `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` belong to `on_findings` only; on `on_fail` they fail validation.
 

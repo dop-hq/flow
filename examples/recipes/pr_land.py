@@ -93,7 +93,7 @@ class CollectResult:
 
 
 def _default_runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(argv), cwd=str(cwd), capture_output=True, text=True, check=False)
+    return subprocess.run(list(argv), cwd=str(cwd), capture_output=True, text=True, errors="replace", check=False)
 
 
 def _run_checked(
@@ -741,7 +741,11 @@ def close_pr(
     try:
         delete_proc = runner(["git", "push", "-q", remote, "--delete", branch], cwd)
     except UnicodeDecodeError as exc:
-        return 0, f"{failed}: git push answered with undecodable output: {exc}"
+        msg = (
+            f"Closed PR #{pr_number}; whether its branch {branch} was deleted is unknown: "
+            f"git push answered with undecodable output: {exc}"
+        )
+        return 0, msg
     except OSError as exc:
         return 0, f"{failed}: git push could not be started: {exc}"
     if delete_proc.returncode != 0:

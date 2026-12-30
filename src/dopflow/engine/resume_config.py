@@ -149,7 +149,10 @@ def _pass_values(
                 if ev.fingerprint is not None:
                     fingerprinted.add(key)
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent) and ev.node_id != split_nid:
-            outputs.setdefault(ev.task_id, {}).update(ev.outputs)
+            task_out = outputs.setdefault(ev.task_id, {})
+            task_out.update(ev.outputs)
+            for absent_key in ev.absent or ():
+                task_out.pop(absent_key, None)
         elif isinstance(ev, ParallelEndedEvent):
             outputs.setdefault(ev.task_id, {})[ev.into] = [m.model_dump() for m in ev.failed]
     return values
