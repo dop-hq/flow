@@ -377,8 +377,9 @@ class UnitRunEndedEvent(_BaseEvent):
     `failed`, `parked` (its task parked), `closed` (a person closed its unit run) or `not_started`
     (the pool does not run it; `error` says why). A continued wave ends a unit `not_started` when
     later runs completed it (`unit_finish`); `run_id` then names its interrupted or closed unit
-    run, and an interrupted one stays open until `dop close`. A unit run parked on an account limit has not ended: it journals
-    `UnitRunParkedEvent` instead."""
+    run, and an interrupted one stays open until `dop close`. A unit whose task the board no longer holds
+    ends `not_started` too; `run_id` then names its unit run, if it had one. A unit run parked on an
+    account limit has not ended: it journals `UnitRunParkedEvent` instead."""
 
     event: Literal["unit_run_ended"] = "unit_run_ended"
     node_id: str
@@ -2864,23 +2865,31 @@ def kept_lane_met_criteria(
 
 class _LaneChange(NamedTuple):
     """What a journal event does to the unit lanes: a `pass` puts `task` on the lane of `unit`, a
-    `base` takes `task` off every lane as its change reached the base, and a `release` empties the
-    lane of `unit`."""
+    `base` takes `task` off every lane as its change reached the base, a `release` empties the
+    lane of `unit`, and a `carry` is a landed pass of the unit run `run` of `unit`, which takes
+    every task on that lane along, apart from its `own`; with `brought` they reach the base."""
 
     at: datetime
-    kind: Literal["pass", "base", "release"]
+    kind: Literal["pass", "base", "release", "carry"]
     unit: str = ""
     task: str = ""
     met: MetCriteria = MetCriteria()
+    run: str = ""
+    own: frozenset[str] = frozenset()
+    brought: bool = False
 
 
-def _unit_lanes(runs_dir: Path, *, exclude_run: str | None = None) -> dict[str, dict[str, MetCriteria]]:
+def _unit_lanes(
+    runs_dir: Path, *, exclude_run: str | None = None, carried: dict[str, dict[str, None]] | None = None
+) -> dict[str, dict[str, MetCriteria]]:
     """Per unit, the passes on its lane that have not reached the base, each task with the criteria
     of its latest one, replayed from all run journals in the order of their events.
 
     A landing reaches the base at once for a run outside a wave, and for a unit run only when its
     wave run brought it there (`_reached_base`). A lane the engine released holds nothing. A closed
-    unit run keeps only the passes it landed on a wave lane."""
+    unit run keeps only the passes it landed on a wave lane.
+
+    `carried` collects, per unit run, the tasks of earlier unit runs its landed passes took along."""
     reached = functools.cache(lambda wave_run: _reached_base(runs_dir, wave_run))
     changes: list[_LaneChange] = []
     for journal in list_run_journals(runs_dir):
@@ -2891,10 +2900,13 @@ def _unit_lanes(runs_dir: Path, *, exclude_run: str | None = None) -> dict[str, 
         unit = state.only_task if state.wave_run is not None else None
         brought = state.wave_run is None or reached(state.wave_run)
         passed: set[str] = set()  # a resumed run journals an ended pass again, which is no new one
+        own = frozenset([*(state.unit_tasks or []), *(ev.task_id for ev in events if isinstance(ev, PassEndedEvent))])
         for ev in events:
             at = datetime.fromisoformat(ev.ts)
             if isinstance(ev, PassEndedEvent) and unit is not None and ev.task_id not in passed:
                 passed.add(ev.task_id)
+                if ev.landed:
+                    changes.append(_LaneChange(at, "carry", unit, run=journal.run_id, own=own, brought=brought))
                 if ev.landed and brought:
                     changes.append(_LaneChange(at, "base", task=ev.task_id))
                 elif ev.landed or state.status != "closed":
@@ -2911,6 +2923,14 @@ def _unit_lanes(runs_dir: Path, *, exclude_run: str | None = None) -> dict[str, 
         elif change.kind == "base":
             for passes in lanes.values():
                 passes.pop(change.task, None)
+        elif change.kind == "carry":
+            mates = [t for t in lanes.get(change.unit, {}) if t not in change.own]
+            if carried is not None:
+                carried.setdefault(change.run, {}).update(dict.fromkeys(mates))
+            if change.brought:
+                for passes in lanes.values():
+                    for task in mates:
+                        passes.pop(task, None)
         else:
             lanes.pop(change.unit, None)
     return lanes
@@ -2925,13 +2945,14 @@ def _reached_base(runs_dir: Path, wave_run: str) -> bool:
 
 def unended_landed_tasks(runs_dir: Path, journal: EventJournal, state: RunState) -> list[str]:
     """The tasks that the unit run of `journal`, in state `state`, landed without naming them in a
-    `run_completed`: a person closed it, or its wave left it open (`unit_finish`). Its passes that
-    landed count once its wave run brought them to the base (`_reached_base`). Empty for every other
-    run."""
+    `run_completed`: a person closed it, or its wave left it open (`unit_finish`). What it landed
+    (`landed_on_wave_lane`) counts once its wave run brought it to the base (`_reached_base`). Empty
+    for every other run."""
     if state.wave_run is None or state.status not in ("closed", "interrupted"):
         return []
-    landed = landed_passes(journal)
-    return landed if landed and _reached_base(runs_dir, state.wave_run) else []
+    if not landed_passes(journal) or not _reached_base(runs_dir, state.wave_run):
+        return []
+    return landed_on_wave_lane(runs_dir, journal)
 
 
 def wave_lane_heads(runs_dir: Path, unit_id: str, *, exclude_run: str | None = None) -> tuple[list[str], list[str]]:
@@ -3492,7 +3513,20 @@ def _unit_run_tasks(wave_events: list[JournalEvent], journal: EventJournal, unit
 
 def landed_passes(journal: EventJournal) -> list[str]:
     """The tasks whose pass the run of `journal` landed, also when it wrote no `run_completed`."""
-    return [ev.task_id for ev in journal.read_events() if isinstance(ev, PassEndedEvent) and ev.landed]
+    events = journal.read_events()  # a resumed run journals an ended pass again
+    return list(dict.fromkeys(ev.task_id for ev in events if isinstance(ev, PassEndedEvent) and ev.landed))
+
+
+def landed_on_wave_lane(runs_dir: Path, journal: EventJournal) -> list[str]:
+    """The tasks the landings of the unit run of `journal` brought to the wave lane, read from the
+    journals, also when it wrote no `run_completed`: those whose pass it landed (`landed_passes`),
+    then those of earlier unit runs its unit's kept lane carried along."""
+    landed = landed_passes(journal)
+    if not landed:
+        return []
+    carried: dict[str, dict[str, None]] = {}
+    _unit_lanes(runs_dir, carried=carried)
+    return [*landed, *carried.get(journal.run_id, {})]
 
 
 class RunHold(NamedTuple):
@@ -3551,7 +3585,7 @@ def run_hold(runs_dir: Path, journal: EventJournal, *, resume: bool) -> RunHold 
         # a unit run its wave does not continue holds only what it landed
         if (
             unit.status == "interrupted"
-            and task not in landed_passes(other)
+            and task not in landed_on_wave_lane(runs_dir, other)
             and unit_run_finish(runs_dir, other, wave_events, kept=kept).overtaken
         ):
             continue
@@ -3570,12 +3604,12 @@ def _held_by_unit_run(
 
     Open or completed, it holds the tasks of its unit without those its `split` left out, and the
     ones its unit's kept lane carries, which `kept` (`kept_lane_tasks`) lists. Failed or parked
-    (`task.park`), it holds what it landed; closed, the tasks whose pass landed."""
+    (`task.park`), it holds what it landed; closed, what its landings brought to the wave lane."""
     unit_id = unit.only_task
     if unit_id is None:
         return False
     if unit.status == "closed":
-        return task in landed_passes(journal)
+        return task in landed_on_wave_lane(journal.run_dir.parent, journal)
     if unit.status in ("failed", "parked"):
         return task in unit.landed_tasks
     if unit.status not in ("interrupted", "completed"):

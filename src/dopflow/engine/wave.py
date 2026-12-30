@@ -32,7 +32,8 @@ workflow, whose failed node runs again once a person repaired the wave lane. The
 from the journal as any run's do. A pool that had started reads its units from the journal and
 evaluates its `items:` again only if it had not, and one with `intake: live` goes on taking in what
 the intake admits: a unit run that ended is skipped and read from its
-journal, a closed one counts as not landed and its task gets `failure`, an interrupted one continues
+journal, a closed one counts as not landed and the task it stopped at gets `failure`, while the tasks
+its landings brought to the wave lane land with the wave, an interrupted one continues
 with its sessions, and a unit that had not started starts. A unit that later runs completed is left
 out instead, also when its unit run is closed.
 
@@ -100,7 +101,9 @@ from dopflow.journal import (
     UnitRunStartedEvent,
     extends_run_file,
     finished_note,
+    kept_lane_met_criteria,
     kept_lane_tasks,
+    landed_on_wave_lane,
     landed_passes,
     list_run_journals,
     new_run_id,
@@ -1177,9 +1180,7 @@ class WaveMixin(EngineHost):
                 why = f"unit run {unit_run} is not continued: {note}"
                 if state.status != "closed":
                     why += _close_advice(unit_run)
-                landed_tasks = landed_passes(unit_journal)
-                reported = state.met_criteria
-                met = {t: m for t, m in reported.items() if t in landed_tasks}
+                landed_tasks, met = self._landed_by(unit_id, unit_journal)
             end(
                 UnitEnd(
                     unit_id=unit_id,
@@ -1216,7 +1217,20 @@ class WaveMixin(EngineHost):
                         )
                     )
                 elif unit_id in missing:
-                    end(UnitEnd(unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=missing[unit_id]))
+                    gone = UnitEnd(
+                        unit_id=unit_id, pool=step.step_id, landed=False, status="not_started", error=missing[unit_id]
+                    )
+                    if (unit_run := prior.unit_runs.get(unit_id)) is not None:
+                        # what its unit run landed stays on the wave lane
+                        gone.run_id = unit_run
+                        journal = EventJournal(self.runs_dir / unit_run)
+                        state_of = journal.reconstruct()
+                        if state_of.status in ("closed", "interrupted"):
+                            gone.landed_tasks, gone.met_criteria = self._landed_by(unit_id, journal)
+                        else:  # its `run_completed` names what it landed
+                            gone.landed_tasks = list(state_of.landed_tasks)
+                            gone.met_criteria = dict(state_of.met_criteria)
+                    end(gone)
                 elif (unit_run := prior.unit_runs.get(unit_id)) is None:
                     pending.append(unit_id)
                 elif (result := self._unit_end_from_journal(run, step, tasks[unit_id], unit_run)) is not None:
@@ -1701,12 +1715,26 @@ class WaveMixin(EngineHost):
                 finish = unit_run_finish(self.runs_dir, journal, run.journal.read_events())
                 if finish.overtaken:
                     return None
+                # no `run_completed` names them: what it landed stays on the wave lane
+                end.landed_tasks, end.met_criteria = self._landed_by(unit_id, journal)
                 reason = f": {state.closed_reason}" if state.closed_reason else ""
                 end.status, end.error = "closed", f"unit run {run_id} was closed{reason}"
-                self._fail_closed_unit(run, self._stopped_at(journal, tasks, finish.by), end)
+                stopped = self._stopped_at(journal, tasks, finish.by)
+                if stopped.id not in end.landed_tasks:  # every pass landed: nothing it stopped at
+                    self._fail_closed_unit(run, stopped, end)
             case _:
                 return None
         return end
+
+    def _landed_by(self, unit_id: str, journal: EventJournal) -> tuple[list[str], dict[str, MetCriteria]]:
+        """What the unit run of `journal` of the unit `unit_id` brought to the wave lane, with the
+        met criteria of the latest pass of each task, read from the journals."""
+        landed = landed_on_wave_lane(self.runs_dir, journal)
+        own = journal.reconstruct().met_criteria
+        passes = set(landed_passes(journal))  # its own, also the ones that met no criterion
+        carried = [t for t in landed if t not in passes]
+        met = kept_lane_met_criteria(self.runs_dir, unit_id, carried, exclude_run=journal.run_id)
+        return landed, met | {t: m for t, m in own.items() if t in landed}
 
     @staticmethod
     def _stopped_at(journal: EventJournal, tasks: list[Task], completed: Collection[str]) -> Task:

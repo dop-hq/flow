@@ -1553,8 +1553,14 @@ def test_a_task_landed_by_a_unit_run_that_parked_afterwards_is_not_run_again(tmp
 
 @pytest.mark.order_free
 @pytest.mark.usefixtures("pool_order")
-@pytest.mark.parametrize("other", [True, False], ids=["another unit lands", "no unit lands"])
-def test_a_closed_unit_run_overtakes_what_it_landed_once_the_wave_landed(tmp_path: Path, other: bool) -> None:
+@pytest.mark.parametrize(
+    ("other", "land"),
+    [(True, True), (False, True), (False, False)],
+    ids=["another unit lands", "the closed unit alone", "land flow skipped"],
+)
+def test_a_closed_unit_run_overtakes_what_it_landed_once_the_wave_landed(
+    tmp_path: Path, other: bool, land: bool
+) -> None:
     base, args, single = _single_run_then_pool(tmp_path)
     _group_pool(tmp_path, "parent", "T-2")
     if other:
@@ -1581,12 +1587,14 @@ def test_a_closed_unit_run_overtakes_what_it_landed_once_the_wave_landed(tmp_pat
     (tmp_path / "inside").touch()
     before = _events_of(tmp_path, single)
 
+    if not land:
+        runner.invoke(app, ["run", *args, "--no-land"])  # continues the wave
     result = runner.invoke(app, ["resume", *args])
 
     assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
-    assert (_events_of(tmp_path, single) == before) is other, result.output
-    assert ("land_skipped" in _events_of(tmp_path, wave)) is not other
-    if other:
+    assert (_events_of(tmp_path, single) == before) is land, result.output
+    assert ("land_skipped" in _events_of(tmp_path, wave)) is not land
+    if land:
         assert _unwrapped(f"run {unit_run} completed T-1 after it") in _unwrapped(result.output), result.output
 
 

@@ -30,6 +30,7 @@ from dopflow.journal import (
     UnitRunEndedEvent,
     kept_lane_tasks,
     run_hold,
+    unended_landed_tasks,
     unit_run_finish,
 )
 from dopflow.wave_commands import WaveRefreshCommand, append_wave_command
@@ -1052,3 +1053,215 @@ def test_a_change_only_a_left_out_unit_run_sees_does_not_stop_the_resume(tmp_pat
     assert result.exit_code == 0, result.output
     assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
     assert _ends(tmp_path, wave)["T-1"]["run_id"] == unit_run
+
+
+def _closable(tmp_path: Path, cmd: str, *ids: str, others: tuple[str, ...] = ()) -> list[str]:
+    """A `land_per: task` wave of the unit `P` of `ids`, and of the units `others`, each task with one
+    criterion its pass meets; `cmd` is the unit flow's first step, which parks on exit 75. Returns the
+    options of `dop run` and `resume`."""
+    doc = _doc(tmp_path, land_per="task")
+    doc["units"] = {"by": "parent"}
+    doc["tasks"]["transitions"]["success"] = {"to": "in_review"}
+    doc["modules"]["inside"] = {"type": "exec", "cmd": cmd, "park_on_exit": 75}
+    doc["modules"]["verdict"] = {
+        "type": "exec",
+        "cmd": """printf '{"review.criteria": [{"task": "%s", "kind": "ac", "index": 1, "met": true}]}' {{task.id}}""",
+        "outputs": ["review.criteria"],
+    }
+    doc["flows"]["unit"].append({"use": "verdict"})
+    _base, _child, args = _layout(tmp_path, doc, *ids, *others)
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    for task in tasks["tasks"]:
+        task["criteria"] = [{"number": 1, "text": "works", "verifier": "agent"}]
+        if task["id"] not in others:
+            task["parent_id"] = "P"
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+    (tmp_path / "before").touch()
+    return args
+
+
+def _close(tmp_path: Path, run_id: str) -> None:
+    closed = runner.invoke(app, ["close", run_id, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+
+
+def _transitions_of(tmp_path: Path, run_id: str, task_id: str) -> list[str]:
+    events = [json.loads(line) for line in _events_of(tmp_path, run_id).splitlines()]
+    return [e["task_event"] for e in events if e["event"] == "board_transition" and e["task_id"] == task_id]
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("others", [(), ("T-9",)], ids=["alone", "with another unit"])
+def test_dop_resume_lands_what_a_closed_unit_run_had_landed(tmp_path: Path, others: tuple[str, ...]) -> None:
+    args = _closable(tmp_path, "test {{task.id}} != T-2 || exit 75", "T-1", "T-2", others=others)
+    runner.invoke(app, ["run", *args])  # T-1 lands on the wave lane, T-2 parks
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    _close(tmp_path, unit_run)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    end = _ends(tmp_path, wave)["P"]
+    assert (end["status"], end["landed"], end["landed_tasks"]) == ("closed", False, ["T-1"]), result.output
+    assert end["met_criteria"]["T-1"]["ac"] == [1], result.output
+    assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+    statuses = _statuses_on_board(tmp_path)
+    assert statuses == {"T-1": "done", "T-2": "blocked", **{t: "done" for t in others}}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_unit_run_brings_the_tasks_of_the_kept_lane_its_landing_carried(tmp_path: Path) -> None:
+    cmd = (
+        f"test {{{{task.id}}}} != T-2 || test -e {tmp_path}/two || exit 1; "
+        "test {{task.id}} != T-3 || exit 75"
+    )
+    args = _closable(tmp_path, cmd, "T-1", "T-2", "T-3")
+    _set_status(tmp_path, "T-3", "todo")
+    runner.invoke(app, ["run", *args, "--no-land"])  # T-1 lands on the wave lane, T-2 fails
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}
+    (tmp_path / "two").touch()
+    _set_status(tmp_path, "T-2", "ready")
+    _set_status(tmp_path, "T-3", "ready")
+    before = set(_run_of(tmp_path, "wave"))
+    runner.invoke(app, ["run", *args])  # T-2 lands, carrying T-1; T-3 parks
+    (wave,) = set(_run_of(tmp_path, "wave")) - before
+    unit_run = _run_of(tmp_path, "P")[-1]
+    _close(tmp_path, unit_run)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    end = _ends(tmp_path, wave)["P"]
+    assert end["landed_tasks"] == ["T-2", "T-1"], result.output
+    assert end["met_criteria"]["T-1"]["ac"] == [1], result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-2": "done", "T-3": "blocked"}, result.output
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+    journal = EventJournal(tmp_path / "runs" / unit_run)
+    assert unended_landed_tasks(tmp_path / "runs", journal, journal.reconstruct()) == ["T-2", "T-1"]
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_unit_run_resumed_before_names_each_landed_task_once(tmp_path: Path) -> None:
+    args = _closable(tmp_path, "test {{task.id}} != T-2 || exit 75", "T-1", "T-2")
+    runner.invoke(app, ["run", *args])
+    runner.invoke(app, ["resume", *args])
+    runner.invoke(app, ["resume", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    _close(tmp_path, _unit_run(tmp_path, "P"))
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _ends(tmp_path, wave)["P"]["landed_tasks"] == ["T-1"], result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_unit_run_lands_what_it_had_landed_with_a_task_gone_from_the_board(tmp_path: Path) -> None:
+    args = _closable(tmp_path, "test {{task.id}} != T-2 || exit 75", "T-1", "T-2")
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    _close(tmp_path, _unit_run(tmp_path, "P"))
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    tasks["tasks"] = [t for t in tasks["tasks"] if t["id"] != "T-2"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _ends(tmp_path, wave)["P"]["landed_tasks"] == ["T-1"], result.output
+    assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done"}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_unit_run_whose_passes_all_landed_gives_no_task_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _closable(tmp_path, "true", "T-1", "T-2")
+    note = StepEngine._pass_residual_note
+
+    def stop_after_the_last_pass(self: StepEngine, run: Any, journal: EventJournal) -> Any:
+        if [m.id for m in run.members] == ["T-2"]:
+            raise KeyboardInterrupt
+        return note(self, run, journal)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StepEngine, "_pass_residual_note", stop_after_the_last_pass)
+        runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    _close(tmp_path, _unit_run(tmp_path, "P"))
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _ends(tmp_path, wave)["P"]["landed_tasks"] == ["T-1", "T-2"], result.output
+    assert _transitions_of(tmp_path, wave, "T-2") == ["landed"], result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-2": "done"}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_closed_unit_run_gives_no_criteria_of_an_earlier_pass_to_a_task_it_passed_again(tmp_path: Path) -> None:
+    args = _closable(tmp_path, f"test {{{{task.id}}}} != T-2 || test -e {tmp_path}/again || exit 1; test {{{{task.id}}}} != T-2 || exit 75", "T-1", "T-2")
+    base = tmp_path / "root" / "base.yaml"
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    met = f"$(test -e {tmp_path}/again && echo false || echo true)"
+    doc["modules"]["verdict"]["cmd"] = doc["modules"]["verdict"]["cmd"].replace('"met": true', '"met": %s').replace(
+        "{{task.id}}", f'{{{{task.id}}}} "{met}"'
+    )
+    _write(base, doc)
+    runner.invoke(app, ["run", *args, "--no-land"])  # T-1 meets its criterion and lands, T-2 fails
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}
+    (tmp_path / "again").touch()
+    _set_ready(tmp_path)
+    before = set(_run_of(tmp_path, "wave"))
+    runner.invoke(app, ["run", *args])  # T-1 passes again, meeting nothing, and lands; T-2 parks
+    (wave,) = set(_run_of(tmp_path, "wave")) - before
+    _close(tmp_path, _run_of(tmp_path, "P")[-1])
+
+    result = runner.invoke(app, ["resume", *args])
+
+    end = _ends(tmp_path, wave)["P"]
+    assert end["landed_tasks"] == ["T-1"], result.output
+    assert "T-1" not in end.get("met_criteria", {}), result.output
+    assert _statuses_on_board(tmp_path)["T-1"] != "done", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_completed_unit_run_the_wave_had_not_ended_lands_every_task_with_one_gone_from_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _closable(tmp_path, "true", "T-1", "T-2", "T-3")
+    base = tmp_path / "root" / "base.yaml"
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    del doc["flows"]["build"][1]["land_per"]  # the unit lands once, after its last pass
+    _write(base, doc)
+    unit_run_of = StepEngine._unit_run
+
+    async def stop_after_the_unit_run(self: StepEngine, *a: Any, **kw: Any) -> Any:
+        await unit_run_of(self, *a, **kw)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StepEngine, "_unit_run", stop_after_the_unit_run)
+        runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    unit_run = _unit_run(tmp_path, "P")
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().status == "completed"
+    assert "unit_run_ended" not in _events_of(tmp_path, wave)
+    board = tmp_path / "repo" / "tasks.yaml"
+    tasks = yaml.safe_load(board.read_text(encoding="utf-8"))
+    tasks["tasks"] = [t for t in tasks["tasks"] if t["id"] != "T-2"]
+    board.write_text(yaml.safe_dump(tasks), encoding="utf-8")
+
+    result = runner.invoke(app, ["resume", *args])
+
+    end = _ends(tmp_path, wave)["P"]
+    assert (end["run_id"], end["landed_tasks"]) == (unit_run, ["T-1", "T-2", "T-3"]), result.output
+    assert end["met_criteria"]["T-1"]["ac"] == [1], result.output
+    assert _statuses_on_board(tmp_path) == {"T-1": "done", "T-3": "done"}, result.output
