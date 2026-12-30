@@ -25,6 +25,7 @@ from dopflow.journal import (
     EdgeTakenEvent,
     EventJournal,
     JournalEvent,
+    NodeCancelledEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeRecord,
@@ -33,6 +34,7 @@ from dopflow.journal import (
     RunStartedEvent,
     RunState,
     _compact_tokens,
+    cost_parts,
     current_record,
     format_duration,
     list_run_journals,
@@ -155,6 +157,9 @@ def _attempts(events: list[JournalEvent]) -> list[_Attempt]:
             by = _by(ev.node_type, ev.harness, ev.model)
             last[key] = _Attempt(key, ev.flow, ev.step_id, ev.task_id, turn, _epoch(ev.ts), by)
             found.append(last[key])
+        elif isinstance(ev, NodeCancelledEvent):
+            if (at := last.get(node_key(ev.node_id, ev.task_id))) is not None:
+                at.cost, at.cost_estimated = cost_parts(ev)
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent | EdgeTakenEvent):
             key = node_key(ev.node_id, ev.task_id)
             if isinstance(ev, NodeCompletedEvent | EdgeTakenEvent):
@@ -163,7 +168,7 @@ def _attempts(events: list[JournalEvent]) -> list[_Attempt]:
                 continue
             end = _epoch(ev.ts)
             at.seconds = end - at.began if end is not None and at.began is not None else None
-            at.cost, at.cost_estimated = ev.cost_usd, ev.cost_usd_estimated
+            at.cost, at.cost_estimated = cost_parts(ev)
             if isinstance(ev, NodeCompletedEvent):
                 at.status, at.findings = "completed", _findings(ev.outputs)
                 at.said = _result(verdict_text(ev.outputs), at.findings)

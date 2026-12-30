@@ -58,7 +58,7 @@ class PrLiveNotifier:
     """
 
     name: str = "pr-live"
-    contract_version: str = "4.12"  # dopflow.plugin contract this notifier is built against
+    contract_version: str = "4.13"  # dopflow.plugin contract this notifier is built against
 
     def __init__(
         self,

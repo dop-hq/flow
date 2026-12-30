@@ -51,7 +51,7 @@ class EntireFindingsNotifier:
     """
 
     name = "entire-findings"
-    contract_version = "4.12"  # dopflow.plugin contract this notifier is built against
+    contract_version = "4.13"  # dopflow.plugin contract this notifier is built against
 
     def __init__(self, branch: str | None = None, runner: Runner = _run) -> None:
         self.branch = branch or os.environ.get("DOP_ENTIRE_BRANCH", "")

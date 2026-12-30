@@ -1,4 +1,5 @@
-"""The terminal `dop run` is attached to, as interactive exec nodes share it with `--log`."""
+"""The terminal `dop run` is attached to, as interactive exec nodes share it with `--log`, and
+what is safe to print on it."""
 
 from __future__ import annotations
 
@@ -7,6 +8,12 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+
+
+def printable(text: str) -> str:
+    """`text` with each unprintable character (control, direction override, surrogate) written as its
+    escape, so that printing it changes nothing on the terminal."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
 
 
 def attached_terminal() -> bool:

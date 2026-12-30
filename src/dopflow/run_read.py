@@ -25,6 +25,7 @@ from dopflow.journal import (
     EdgeTakenEvent,
     EventJournal,
     JournalEvent,
+    NodeCancelledEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
@@ -34,6 +35,7 @@ from dopflow.journal import (
     WhenEvaluatedEvent,
     attempt_ref,
     board_task,
+    cost_parts,
     node_key,
     runner_label,
     waiting_reason,
@@ -492,13 +494,16 @@ def _attempts(
             starts_of[id(current)] = [ev]
             if starts is not None:
                 starts.append(starts_of[id(current)])
-        elif isinstance(ev, NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent):
+        elif isinstance(ev, NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent | NodeCancelledEvent):
             rec = latest.get(node_key(ev.node_id, ev.task_id))
             if rec is None:
                 continue
+            measured, estimated = cost_parts(ev)
+            rec.cost_usd = _add(rec.cost_usd, measured)
+            rec.cost_usd_estimated = _add(rec.cost_usd_estimated, estimated)
+            if isinstance(ev, NodeCancelledEvent):
+                continue
             rec.tokens += ev.tokens
-            rec.cost_usd = _add(rec.cost_usd, ev.cost_usd)
-            rec.cost_usd_estimated = _add(rec.cost_usd_estimated, ev.cost_usd_estimated)
             rec.duration_ms += ev.duration_ms
             # a wait that parks the run on an ended attempt carries neither: the attempt keeps its own
             rec.cmd = rec.cmd if ev.cmd is None else ev.cmd

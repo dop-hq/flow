@@ -567,6 +567,21 @@ class ToolDeniedEvent(_BaseEvent):
     reason: str
 
 
+class RemoteRun(BaseModel):
+    """One run on a remote runner that the command of an `exec` node reported in
+    `$DOP_EXEC_META_FILE`. `cost_source` `estimated` marks a cost that nobody measured."""
+
+    run_id: str | None = None
+    target: str
+    backend: str | None = None
+    cost_usd: float | None = None
+    duration_ms: int | None = None
+    command_ms: int | None = None
+    cpus: int | float | None = None
+    memory_gib: int | float | None = None
+    cost_source: Literal["measured", "estimated"] = "measured"
+
+
 class NodeWaitingEvent(_BaseEvent):
     """A node waits for an account or a slot. After a session that ended on an account limit it
     carries the reset time (`resets_at`, epoch seconds) and the usage of that limited session.
@@ -590,6 +605,9 @@ class NodeWaitingEvent(_BaseEvent):
     duration_ms: int = 0
     cmd: str | None = None  # rendered command of an exec attempt
     exit_code: int | None = None  # exit code of an exec attempt
+    runs: list[RemoteRun] | None = None  # the remote runs an exec attempt's command reported
+    # the part of an exec attempt's `cost_usd` that runs left out of `runs` marked as estimated
+    unlisted_estimated_usd: float | None = None
 
 
 LockKind = Literal["lock", "land", "account"]
@@ -659,6 +677,9 @@ class NodeCompletedEvent(_BaseEvent):
     commit_size: CommitSize | None = None
     cmd: str | None = None  # rendered command of an exec attempt
     exit_code: int | None = None  # exit code of an exec attempt
+    runs: list[RemoteRun] | None = None  # the remote runs an exec attempt's command reported
+    # the part of an exec attempt's `cost_usd` that runs left out of `runs` marked as estimated
+    unlisted_estimated_usd: float | None = None
 
 
 class NodeSkippedEvent(_BaseEvent):
@@ -713,6 +734,47 @@ class NodeFailedEvent(_BaseEvent):
     output_channel: Literal["files", "fenced"] | None = None
     cmd: str | None = None  # rendered command of an exec attempt
     exit_code: int | None = None  # exit code of an exec attempt
+    runs: list[RemoteRun] | None = None  # the remote runs an exec attempt's command reported
+    # the part of an exec attempt's `cost_usd` that runs left out of `runs` marked as estimated
+    unlisted_estimated_usd: float | None = None
+
+
+class NodeCancelledEvent(_BaseEvent):
+    """An `exec` node was cancelled after its command had reported a cost or remote runs in
+    `$DOP_EXEC_META_FILE`. It does not end the attempt: a resume runs the node again."""
+
+    event: Literal["node_cancelled"] = "node_cancelled"
+    node_id: str
+    task_id: str | None = None
+    cost_usd: float | None = None
+    runs: list[RemoteRun] | None = None
+    unlisted_estimated_usd: float | None = None
+
+
+_ROUNDED_AWAY_USD = 0.00005  # below this a remainder is a runner's rounding of its total
+
+
+def cost_parts(
+    ev: NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent | NodeCancelledEvent,
+) -> tuple[float | None, float | None]:
+    """The measured and the estimated cost a node event books, each None when it books none.
+
+    The `cost_usd` of a command that reported remote runs is its runner total, measured and
+    estimated together: the cost of the runs marked `estimated`, listed or left out
+    (`unlisted_estimated_usd`), is its estimated part, at most the total, and the rest is measured."""
+    total = ev.cost_usd
+    estimated = None if isinstance(ev, NodeCancelledEvent) else ev.cost_usd_estimated
+    runs = [r for r in ev.runs or [] if r.cost_usd is not None]
+    shares = [r.cost_usd for r in runs if r.cost_source == "estimated" and r.cost_usd is not None]
+    if ev.unlisted_estimated_usd is not None:
+        shares.append(ev.unlisted_estimated_usd)
+    if total is None or not shares:
+        return total, estimated
+    part = min(round(sum(shares), 6), total)
+    measured: float | None = round(total - part, 6)
+    if total - part <= _ROUNDED_AWAY_USD and all(r.cost_source == "estimated" for r in runs):
+        measured, part = None, total
+    return measured, (estimated or 0.0) + part
 
 
 class TaskCreatedEvent(_BaseEvent):
@@ -1223,6 +1285,7 @@ JournalEvent = Annotated[
     | NodeSkippedEvent
     | RouteFallbackEvent
     | NodeFailedEvent
+    | NodeCancelledEvent
     | TaskCreatedEvent
     | BoardWriteEvent
     | EdgeTakenEvent
@@ -1314,7 +1377,7 @@ def _usage(
     parts = [format_duration(duration_ms), f"tokens={tokens}"]
     if cost_usd is not None:
         parts.append(f"${cost_usd:.4f}")
-    elif estimated is not None:
+    if estimated is not None:
         parts.append(estimate_text(estimated))
     if denials:
         parts.append(f"denials={denials}")
@@ -1447,7 +1510,8 @@ def format_event(
             }
             what = f"{ev.node_id} {holds[ev.kind]}"
         case NodeCompletedEvent():
-            what = f"{ev.node_id} · {_usage(ev.tokens, ev.cost_usd, ev.duration_ms, ev.denials, ev.cost_usd_estimated)}"
+            measured, estimated = cost_parts(ev)
+            what = f"{ev.node_id} · {_usage(ev.tokens, measured, ev.duration_ms, ev.denials, estimated)}"
             if ev.exit_code is not None:
                 what += f" · exit {ev.exit_code}"
             if ev.cmd is not None:
@@ -1464,7 +1528,17 @@ def format_event(
                 what += f" · exit {ev.exit_code}"
             if ev.cmd is not None:
                 what += f" · cmd {one_line(ev.cmd)}"
-            what += f" · {_usage(ev.tokens, ev.cost_usd, ev.duration_ms, ev.denials, ev.cost_usd_estimated)}"
+            measured, estimated = cost_parts(ev)
+            what += f" · {_usage(ev.tokens, measured, ev.duration_ms, ev.denials, estimated)}"
+        case NodeCancelledEvent():
+            what = f"{ev.node_id} cancelled"
+            measured, estimated = cost_parts(ev)
+            if measured is not None:
+                what += f" · ${measured:.4f}"
+            if estimated is not None:
+                what += f" · {estimate_text(estimated)}"
+            if ev.runs:
+                what += f" · {len(ev.runs)} remote run{'s' if len(ev.runs) != 1 else ''}"
         case TaskCreatedEvent():
             what = f"{ev.node_id} draft {ev.index} -> {ev.created}"
             if ev.labels_dropped:
@@ -2171,7 +2245,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.quota_waits.pop(ev.node_id, None)
             if (quota := _quota_wait(ev)) is not None:
                 state.quota_waits[ev.node_id] = quota
-            _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
+            measured, estimated = cost_parts(ev)
+            _add_cost(state, ev.tokens, ev.cached_tokens, measured, estimated, ev.usage)
             if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
                 rec.status = "waiting"
                 rec.silent = None
@@ -2179,8 +2254,14 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
                 rec.resets_at = ev.resets_at
                 rec.tokens += ev.tokens
                 rec.cached_tokens += ev.cached_tokens
-                _add_record_cost(rec, ev.cost_usd, ev.cost_usd_estimated)
+                _add_record_cost(rec, measured, estimated)
                 rec.duration_ms += ev.duration_ms
+
+        elif isinstance(ev, NodeCancelledEvent):
+            measured, estimated = cost_parts(ev)
+            _add_cost(state, 0, 0, measured, estimated)
+            if rec := state.nodes.get(node_key(ev.node_id, ev.task_id)):
+                _add_record_cost(rec, measured, estimated)
 
         elif isinstance(ev, LockWaitingEvent):
             state.quota_waits.pop(ev.node_id, None)
@@ -2198,14 +2279,15 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             state.lock_waits.pop(ev.node_id, None)
 
         elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent):
-            _add_cost(state, ev.tokens, ev.cached_tokens, ev.cost_usd, ev.cost_usd_estimated, ev.usage)
+            measured, estimated = cost_parts(ev)
+            _add_cost(state, ev.tokens, ev.cached_tokens, measured, estimated, ev.usage)
             unended.discard(node_key(ev.node_id, ev.task_id))
             state.quota_waits.pop(ev.node_id, None)
             rec = state.nodes.get(node_key(ev.node_id, ev.task_id))
             if rec is not None:
                 rec.tokens += ev.tokens
                 rec.cached_tokens += ev.cached_tokens
-                _add_record_cost(rec, ev.cost_usd, ev.cost_usd_estimated)
+                _add_record_cost(rec, measured, estimated)
                 rec.duration_ms += ev.duration_ms
                 if ev.model:
                     rec.actual_model = ev.model

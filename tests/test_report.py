@@ -26,6 +26,10 @@ from dopflow.protocols import TaskPark
 from dopflow.report import build_report, render_report
 
 runner = CliRunner()
+NO_RUNNERS = {
+    "runs": 0, "duration_ms": 0, "minutes": 0.0, "cost_usd": 0.0, "cost_usd_estimated": 0.0, "runs_without_cost": 0,
+    "runs_without_duration": 0, "untargeted": {"cost_usd": 0.0, "cost_usd_estimated": 0.0}, "by_target": {},
+}
 
 
 def _record(runs: Path, run_id: str, *, git: Path | None = None) -> Path:
@@ -320,6 +324,7 @@ def test_several_runs_and_since_print_a_total_row(tmp_path: Path) -> None:
     assert [r["run_id"] for r in data["runs"]] == ["20260101T000000Z-aaaaaaaa", "20260102T000000Z-bbbbbbbb"]
     assert data["total"] == {
         "runs": 2, "tasks": 2, "failed": 0, "parked": 0, "cost_usd": 1.0, "cost_usd_estimated": 0, "cost_unknown_nodes": 0, "duration_ms": 4000, "review_rounds": 2, "open_findings": 2,
+        "agent_cost_usd": 1.0, "agent_cost_usd_estimated": 0, "runners": NO_RUNNERS,
         "tokens": {"total": 400, "cached": 200, "cache_share": 0.5},
     }
     since = json.loads(runner.invoke(app, ["report", "--since", "20260102T000000Z-bbbbbbbb",

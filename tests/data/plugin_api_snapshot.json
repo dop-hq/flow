@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.12",
+  "contract_version": "4.13",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -805,6 +805,45 @@
       },
       "kind": "model"
     },
+    "NodeCancelledEvent": {
+      "fields": {
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "event": {
+          "default": "'node_cancelled'",
+          "required": false,
+          "type": "typing.Literal['node_cancelled']"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
+        "task_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        }
+      },
+      "kind": "model"
+    },
     "NodeCompletedEvent": {
       "fields": {
         "absent": {
@@ -886,6 +925,11 @@
           "required": false,
           "type": "dict[str, typing.Any]"
         },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
         "task_id": {
           "default": "None",
           "required": false,
@@ -900,6 +944,11 @@
           "default_factory": "utc_now_iso",
           "required": false,
           "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
         },
         "usage": {
           "default": "None",
@@ -984,6 +1033,11 @@
           "required": false,
           "type": "dict[str, typing.Any]"
         },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
         "task_id": {
           "default": "None",
           "required": false,
@@ -998,6 +1052,11 @@
           "default_factory": "utc_now_iso",
           "required": false,
           "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
         },
         "usage": {
           "default": "None",
@@ -1223,6 +1282,11 @@
           "required": false,
           "type": "int | None"
         },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
         "task_id": {
           "default": "None",
           "required": false,
@@ -1237,6 +1301,11 @@
           "default_factory": "utc_now_iso",
           "required": false,
           "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
         },
         "usage": {
           "default": "None",
@@ -1405,6 +1474,55 @@
           "default": "'allowed'",
           "required": false,
           "type": "typing.Literal['allowed', 'allowed_warning', 'rejected']"
+        }
+      },
+      "kind": "model"
+    },
+    "RemoteRun": {
+      "fields": {
+        "backend": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "command_ms": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "cost_source": {
+          "default": "'measured'",
+          "required": false,
+          "type": "typing.Literal['measured', 'estimated']"
+        },
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "cpus": {
+          "default": "None",
+          "required": false,
+          "type": "int | float | None"
+        },
+        "duration_ms": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "memory_gib": {
+          "default": "None",
+          "required": false,
+          "type": "int | float | None"
+        },
+        "run_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "target": {
+          "required": true,
+          "type": "str"
         }
       },
       "kind": "model"

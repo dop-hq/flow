@@ -206,6 +206,13 @@ A `node_started` of an agent node that the router chose an account for also reco
 A start that continues an attempt that has not ended keeps the attempt's route, unless its `switch_mode` is `takeover` or `restart`.
 An interactive `exec` node's `node_started` also records its `stdin`: `terminal` when it ran on `dop run`'s terminal, `closed` when it ran without one.
 The event that ends an `exec` attempt (`node_completed`, `node_failed`, or `node_waiting` for `park_on_exit`) records the rendered command as `cmd` and its exit code as `exit_code`.
+It also records what the command reported in `$DOP_EXEC_META_FILE` ([workflow.md](workflow.md#runner-cost)): `cost_usd`, its runner total, and `runs`, one entry per remote run with `target`, `backend`, `run_id`, `cost_usd`, `duration_ms`, `command_ms`, `cpus`, `memory_gib` and `cost_source`; each is absent when not reported.
+`unlisted_estimated_usd` is the part of `cost_usd` that runs left out of `runs` marked as `estimated`, absent without one.
+The reports of the calls of a retried command add up in the one event.
+A cancelled `exec` node whose command had reported a cost or remote runs journals `node_cancelled` with `node_id`, `task_id`, `cost_usd`, `runs` and `unlisted_estimated_usd`.
+It ends no attempt: the node stays interrupted and `dop resume` runs it again, and what that run reports counts on top.
+`dop status`, `dop report` and `dop run --log` count the cost of the runs marked `estimated` as estimated, at most `cost_usd`, and the rest of `cost_usd` as measured.
+Where every listed run with a cost is estimated, a rest of at most $0.00005 is the runner's rounding of its total and counts as estimated too.
 A `node_completed` of a node that moved the workspace's HEAD records the new HEAD as `head`.
 When the node added commits on top of the HEAD it started on, it also records their size as `commit_size`: `files`, `added` and `deleted` lines, a binary file counting 0 lines.
 The size is taken when the node ends, because a later rebase replaces those commits and git may drop the replaced ones.
@@ -875,13 +882,15 @@ The blocks hold at most 3000 lines and 200000 characters, then a line says how m
 `dop report [run-id …]` (default: the latest run) summarizes runs from their journals: outcome, cost, tokens, time, review rounds, loop state per node, checked criteria and commit.
 Every cost comes from the journal: a session's cost is the sum of the per-attempt costs its node events recorded from the adapter's `SessionResult.cost_usd`.
 A resumed attempt records only what the session added: dopflow hands the adapter the sum of the session's journaled `cost_usd` and `cost_usd_estimated`, which a runner reporting cumulative costs subtracts.
-An `exec` node whose command wrote `{"cost_usd": <number>}` to `$DOP_EXEC_META_FILE` records that measured cost on its node event, and the report adds it to the node and run totals while leaving ordinary local `exec` nodes at zero rather than `unknown`.
+What the command of an `exec` node reported in `$DOP_EXEC_META_FILE` is runner cost ([workflow.md](workflow.md#runner-cost)).
+The report adds it to the node and run totals, its estimated part to the estimated total, so each dollar counts once; an `exec` node that reported none costs zero rather than `unknown`.
 The report reads no session log, so it depends on no runner's log format ([ADR-0001](../adr/0001-architecture.md) P5) and a harness reports its cost through its adapter alone.
 A session whose runner reports no dollar cost (agy), or whose account sets `billing: subscription`, carries its dollar figure as `cost_usd_estimated` on its node events and never in `cost_usd` ([policy.md](policy.md#billing-and-prices)).
 While an agent attempt is still running, `dop status` and `read_run` read its live tokens and token split through the harness's `SessionStatsReader` (cached by file size and modification time) and compute a live cost estimate from the journaled policy's `prices`.
 Once the session ends, the journaled values — for Claude, the final tokens and dollar figure from its `result` event — replace the live reading.
 The report, `dop status` and `dop run --log` show an estimate as `~$0.0400 est.` and keep the estimated total (`cost_usd_estimated`, per task `cost_usd.estimated` and `cost_usd.estimated_total`) apart from the measured total.
 A session with measured and estimated parts counts each part in its own total, so its cost is their sum, shown as `$0.2000 + ~$0.1000 est.`.
+In the report, a cost that is estimated as a whole shows as the estimate alone, `~$0.1000 est.`.
 A session cut off before any attempt of it ended (no result, so no cost reported) shows as `unknown`, like a session whose runner reports no dollar cost and whose model has no price; one cut off in a later attempt shows the cost of its ended attempts.
 A session log would not know more: the cut-off attempt wrote no result event there either.
 A run recorded before 2026-12-09 13:14 UTC journaled the cumulative cost of a resumed session in each attempt, so the report counts such a session's earlier attempts again.
@@ -917,6 +926,19 @@ Each task's `reviews` lists, per node and findings key, what became of the node'
 Each task's `verdicts` maps each finding id to its latest verdict, `{id, verdict, reason, node}`, with `node` the node that gave it.
 The plain-text report prints the `reviews` under `findings per review node`, one line per node, such as `build/review review.findings: 5 distinct (high=1 medium=2 low=2) · fixed 3 (1 came back) · rejected 1 · unanswered 1 · left open 0 · $0.4000`.
 A journal written before these fields existed reports `records` and `experiments` empty, unless it holds `experiment.<name>` outputs, and `commit.size` as `null`; its findings carry no `id`, so each counts as its own finding and none has a verdict.
+A run with runner cost or remote runs prints the agent cost beside it under its head line, then one line per target with the runs, minutes and cost:
+
+```text
+agents $2.0000 · runners $0.4000 + ~$0.3000 est. · 3 remote runs · 12.5 min
+  gcp-spot: 2 runs · 10.0 min · $0.4000
+  rwx-reserve: 1 run · 2.5 min · ~$0.3000 est.
+```
+
+A wave run's `Wave sum` and the total row of several runs have the same lines over their runs.
+The part of the runner cost that no listed run accounts for shows as `not split by target`, and a run without a cost or a duration is named on its target's line as `of unknown cost` or `of unknown duration`.
+In `--json`, each task, run, `sum` and `total` carries `agent_cost_usd`, `agent_cost_usd_estimated` and `runners`: `cost_usd` (measured), `cost_usd_estimated`, `runs`, `duration_ms`, `minutes`, `runs_without_cost`, `runs_without_duration`, `untargeted` (the two costs no run accounts for) and `by_target`, which maps each target to its `backend` and the same figures as `runners` itself.
+`cost_usd` and `cost_usd_estimated` of a run include the runner cost.
+Remote runs an agent starts in its session are reported by no `exec` node, so the report does not show them.
 Each task's `agents` lists every agent node once per range of consecutive attempts that ran with the same harness, model, effort and account, from `node_started`: `{run_id, node, attempts: [first, last], harness, model, effort, account}`.
 With a feedback file ([dop feedback](#dop-feedback)), `--feedback <path>` naming it as `dop feedback` does, each task carries `feedback`, its current verdicts that name the run or no run, and the plain-text report lists them under `feedback:`.
 A run's report then carries `feedback`, the aggregates over its tasks, a wave run's `sum` the aggregates over the wave and its unit runs, and the total row of several runs the aggregates over all of them; the plain-text report prints them on a `Feedback` line.

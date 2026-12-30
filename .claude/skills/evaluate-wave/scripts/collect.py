@@ -643,6 +643,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
             "cost_unknown": cost["unknown"],
             # the part of cost_usd that commands reported, such as the remote runs of a gate
             "cost_exec_usd": round(sum(v for k, v in cost["nodes"].items() if k in exec_nodes), 4),
+            "cost_exec_usd_estimated": round(sum(v for k, v in cost["estimated"].items() if k in exec_nodes), 4),
             "cost_by_node": {k: round(v, 4) for k, v in cost["nodes"].items()},
             "cost_by_node_estimated": {k: round(v, 4) for k, v in cost["estimated"].items()},
             "tokens": _tokens(evs, unit),
@@ -726,8 +727,9 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
         for n, c in [*t["cost_by_node"].items(), *t["cost_by_node_estimated"].items()]:
             node_cost[n.split("/", 1)[-1]] = node_cost.get(n.split("/", 1)[-1], 0) + c
     exec_usd = round(sum(t.get("cost_exec_usd") or 0 for t in work), 4)
+    exec_estimated = round(sum(t.get("cost_exec_usd_estimated") or 0 for t in work), 4)
     # the journal's exec costs give way to the runs dop-burst recorded, so no remote run counts twice
-    agents = (round(measured - exec_usd, 4), estimated, unknown)
+    agents = (round(measured - exec_usd, 4), round(estimated - exec_estimated, 4), unknown)
     known_rows = [r["runner_rows"] for r in runs if r.get("runner_rows") is not None]
     runners = runner_figures([row for rows in known_rows for row in rows]) if known_rows else None
     first = min((r["start"] for r in runs if r["start"]), default=None)
@@ -741,7 +743,9 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
         "cost_total_usd_estimated": estimated_cost(*totals),
         "cost_unknown_nodes": unknown,
         "cost_agents_usd": measured_cost(*agents),
+        "cost_agents_usd_estimated": estimated_cost(*agents),
         "cost_exec_journaled_usd": exec_usd,
+        "cost_exec_journaled_usd_estimated": exec_estimated,
         "cost_with_runners_usd": known_cost(agents[0] + runners["cost_usd"], *agents[1:]) if runners else None,
         "runners": runners,
         "cost_estimated_share": round(estimated / total, 3) if total else None,

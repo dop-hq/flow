@@ -1050,6 +1050,26 @@ def test_collector_lists_runner_cost_and_minutes_per_target_apart_from_the_agent
     assert agg["cost_with_runners_usd"] == 2.6
 
 
+def test_collector_counts_an_estimated_runner_cost_of_the_journal_once(tmp_path: Path) -> None:
+    collect = _load_collector()
+    runs_dir = tmp_path / "runs"
+    run_dir = _gated_run(runs_dir, "20261223-0900-aaaa", hour=9)
+    path = run_dir / "events.jsonl"
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    # the gate's 0.5: 0.3 of it estimated
+    lines[5]["runs"] = [{"target": "spot", "cost_usd": 0.3, "cost_source": "estimated"}]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    run = collect.collect_run(run_dir, REPO_ROOT, {})
+
+    collect.attach_runners([run], runs_dir, collect.read_remote_runs(_history(tmp_path, _remote("a", "09:11"))))
+    agg = collect.summary([run], REPO_ROOT)
+
+    assert (agg["cost_total_usd"], agg["cost_total_usd_estimated"]) == (2.2, 0.3)
+    assert (agg["cost_exec_journaled_usd"], agg["cost_exec_journaled_usd_estimated"]) == (0.2, 0.3)
+    assert (agg["cost_agents_usd"], agg["cost_agents_usd_estimated"]) == (2.0, 0.0)
+    assert agg["cost_with_runners_usd"] == 2.25
+
+
 def test_collector_counts_a_remote_run_once_for_the_attempt_that_started_last(tmp_path: Path) -> None:
     collect = _load_collector()
     runs_dir = tmp_path / "runs"

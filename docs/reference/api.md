@@ -116,6 +116,8 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - NodeWaitingEvent
         - NodeCompletedEvent
         - NodeFailedEvent
+        - NodeCancelledEvent
+        - RemoteRun
         - UnitRunParkedEvent
         - UnitRunEndedEvent
         - RunCompletedEvent

@@ -36,7 +36,7 @@ shows runs reads them through `read_wave`, `read_run`, `read_attempt_prompt` and
 policy's experiments as `ExperimentRead`s, the arms of a run's tasks being in `RunRead.experiments`.
 A companion that reports on runs reads a run's journal through `read_events` as event models
 (`RunStartedEvent`, `NodeStartedEvent`, `NodeWaitingEvent`, `NodeCompletedEvent`, `NodeFailedEvent`,
-`UnitRunParkedEvent`, `UnitRunEndedEvent`, `RunCompletedEvent`, `RunClosedEvent`) and the data of
+`NodeCancelledEvent`, `UnitRunParkedEvent`, `UnitRunEndedEvent`, `RunCompletedEvent`, `RunClosedEvent`) and the data of
 `dop report` through `read_report`; `run_is_live(runs_dir, run_id)` tells whether a process runs
 that run now.
 A companion that shows a workflow for review reads it through `read_workflow(path, policy_path)`, or
@@ -66,10 +66,12 @@ from dopflow.harnesses.base import (
     tier_effort,
 )
 from dopflow.journal import (
+    NodeCancelledEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
+    RemoteRun,
     RunClosedEvent,
     RunCompletedEvent,
     RunStartedEvent,
@@ -215,6 +217,7 @@ __all__ = [
     "LogStep",
     "ModuleRead",
     "ModuleRouteRead",
+    "NodeCancelledEvent",
     "NodeCompletedEvent",
     "NodeFailedEvent",
     "NodeStartedEvent",
@@ -227,6 +230,7 @@ __all__ = [
     "ProcessResult",
     "ProcessSpawner",
     "RateWindow",
+    "RemoteRun",
     "RetryOnExitRead",
     "RoundEnded",
     "RoundStarted",

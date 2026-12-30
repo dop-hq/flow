@@ -769,7 +769,7 @@ Don't wrap placeholders in quotes yourself (`echo {{task.title}}`, not `echo '{{
 
 Templates reach the task as `{{task.*}}` (`id`, `title`, `tier`, `description`, `criteria`, `dod`, …), its unit as `{{unit.id}}` and `{{unit.tasks}}` (the task IDs of the unit; one for a unit of one task), and its package as `{{package.*}}` ([Packages](#packages)).
 Agent sessions and exec nodes get the run id as `$DOP_RUN_ID` (a `dop` started with it counts its limits within its own process, [policy.md](policy.md#limits-across-runs)), the task id as `$DOP_TASK_ID`, and the IDs of the tasks of their package, comma-separated, as `$DOP_TASK_IDS`, and agent sessions also get `$DOP_SOCKET` for `dop board` ([tasks.md](tasks.md#agent-board-channel)).
-Exec nodes also get `$DOP_EXEC_META_FILE`, a path inside `$TMPDIR` where an external runner such as `dop-burst` may write `{"cost_usd": <number>}` so the journal and `dop report` include remote compute cost.
+Exec nodes also get `$DOP_EXEC_META_FILE`, a path inside `$TMPDIR` where an external runner may report what the command cost on remote compute ([Runner cost](#runner-cost)).
 They also get `$TMPDIR`, a private directory for each node attempt under the OS temp directory (`<tempdir>/dopflow/<run-id>/<flow>_<node>-<attempt>`), outside the repository and workspace tree, created before the node starts and removed when it ends.
 Parallel lanes never share scratch files in `/tmp`, and tools run inside `$TMPDIR` do not walk up into the repository.
 It changes only the environment of the processes dopflow starts; the operator's shell is untouched.
@@ -797,6 +797,42 @@ The start of a writing agent node is snapshotted there too, for `--on-harness-sw
 A workspace provider without snapshots leaves the list empty.
 After a node that moved the lane onto a new base (a rebase), git-worktree carries each module's last snapshot onto that base (`git merge-tree`) and appends the carried ref.
 So a diff against the last snapshot shows the lane's own change and not the base's.
+
+### Runner cost
+
+A runner writes one JSON object to `$DOP_EXEC_META_FILE`, and any runner may: dopflow knows the name of no backend.
+The node's event journals it, so [`dop report`](runs.md#dop-report) counts it as runner cost, apart from the agents'.
+
+```json
+{"cost_usd": 0.42, "runs": [{"target": "gcp-spot", "backend": "gcp", "run_id": "b-1", "cost_usd": 0.42, "duration_ms": 180000, "command_ms": 150000, "cpus": 8, "memory_gib": 32, "cost_source": "measured"}]}
+```
+
+- `cost_usd`: what the node's remote runs cost in total (default: the sum of the costs of `runs`).
+- `runs`: one entry per remote run (default: none).
+  It only splits `cost_usd` and adds nothing to it: where the costs of `runs` add up to more, the totals keep `cost_usd` and the target lines show the runs as reported.
+
+The keys of an entry:
+
+- `target`: where it ran, which `dop report` groups by; required.
+- `backend` and `run_id`: names the runner knows the target and the run by.
+- `cost_usd`: what the run cost (default: unknown).
+- `duration_ms`: how long the run took, which `dop report` shows as minutes (default: unknown).
+- `command_ms`, `cpus` and `memory_gib`: journaled for readers of the journal.
+- `cost_source`: `measured` or `estimated` (default `measured`); any other value counts as `estimated`.
+
+The command writes the file, so dopflow trusts no more of it than this, and nothing in it fails the node:
+
+- A file over 1000000 bytes, one that is no JSON object, or a symbolic link in its place reports nothing.
+- An entry is left out when it is no object, has no `target`, holds a name that is no string of 1 to 200 characters, or a number that is negative, above 10<sup>12</sup> or not finite; a `cost_usd` of the file that is such a number counts as absent.
+- The first 500 entries that remain are kept.
+  Without `cost_usd`, the total is the sum over all of them, those past the 500th included.
+- Leaving an entry out drops its target and minutes, and what it marks as `estimated` stays estimated, as far as the total holds it.
+- An unprintable character in a name, such as a terminal escape, is journaled as its escape sequence.
+
+The file is read when the command ends and when the node is cancelled, so what a command had written by then is journaled either way.
+Each call of a command that `retry_on_exit` runs again gets a file of its own, and their reports add up: a runner reports what that call ran, without the calls before it.
+A runner that writes the file as its remote runs finish keeps their cost through a cancel.
+What a runner writes on `SIGTERM` is journaled only while the shell of `cmd` still waits for it, as with `exec <runner> …`: once that shell has exited, dopflow kills what is left ([Node processes](runs.md#node-processes)).
 
 ### Deprecated names
 
