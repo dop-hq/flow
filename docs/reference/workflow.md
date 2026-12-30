@@ -1003,6 +1003,7 @@ An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (
 With `fail_severity` (`high`, `medium` or `low`, default unset), a loop that ends on `stagnation` or `max` with `exhausted: pass` still fails the flow as exhausted when at least one actionable finding at or above `fail_severity` remains open.
 The journal records the reason (`loop_ended`) and the findings left open, and `dop run` names their count.
 A resume that comes to an ended loop again journals a `loop_ended` for the attempt only when the journal lacks one, as after a stop before it, or when the last word on that attempt differs: the reason, the outcome or the residual setting, which an edit of the workflow can change.
+`dop run --only --run-id` of a completed run counts attempts from 1 again, and each pass journals its own `loop_ended`.
 The later event counts.
 An edit can also change which attempt the walk ends the loop on, and so can taking it back.
 The resume then journals the end of the attempt it decided last again, once, as soon as it has passed every journaled attempt, so that the journal's standing end is that decision.

@@ -1,9 +1,11 @@
 """`dop tail`: a run's journal and its agent sessions' logs, one readable line each."""
 
+import errno
 import io
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rich.console import Console
@@ -22,7 +24,7 @@ from dopflow.journal import (
     RunStartedEvent,
     format_event,
 )
-from dopflow.tail import Quiet, SessionLine, follow_run
+from dopflow.tail import Quiet, SessionLine, follow_run, may_be_file, session_log_path
 from dopflow.testing import FakeRunnerAdapter
 
 RUN_ID = "20261209-1000-0001"
@@ -431,3 +433,36 @@ def test_tail_follows_a_resumed_run_until_its_new_run_completed(tmp_path: Path) 
     seen = list(follow_run(run_dir, decoder_for=lambda _: None, sleep=lambda _: steps.pop(0)()))
     assert not steps
     assert getattr(seen[-1], "ok", None) is True
+
+
+@pytest.mark.parametrize(
+    ("number", "may"),
+    [
+        (errno.EACCES, True),
+        (errno.EIO, True),
+        (errno.ESTALE, True),
+        (errno.ENOTCONN, True),
+        (errno.ELOOP, True),
+        (errno.ENOENT, False),
+        (errno.ENOTDIR, False),
+        (errno.ENAMETOOLONG, False),
+    ],
+    ids=lambda v: errno.errorcode[v] if type(v) is int else None,
+)
+def test_only_a_path_that_nothing_lies_at_is_no_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, number: int, may: bool
+) -> None:
+    def stat(self: Path, *, follow_symlinks: bool = True) -> Any:
+        raise OSError(number, os.strerror(number))
+
+    with monkeypatch.context() as patch:  # pytest's own clean-up stats paths
+        patch.setattr(Path, "stat", stat)
+        found = may_be_file(tmp_path / "x")
+    assert found is may
+
+
+def test_an_absolute_journaled_log_that_cannot_be_examined_is_the_log(tmp_path: Path) -> None:
+    (tmp_path / "loop").symlink_to("loop")
+    journaled = tmp_path / "loop" / "build_review-1.jsonl"
+
+    assert session_log_path(tmp_path / "run", str(journaled)) == journaled

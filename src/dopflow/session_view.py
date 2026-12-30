@@ -43,7 +43,7 @@ from dopflow.journal import (
 )
 from dopflow.outputs import is_findings_key, summary_text, verdict_text
 from dopflow.protocols import LogStep
-from dopflow.tail import session_log_path
+from dopflow.tail import may_be_file, session_log_path
 
 LogRead = Callable[[Sequence[str]], list[LogStep]]
 
@@ -70,7 +70,7 @@ class SessionStart:
     `fresh`, `resumed`, `takeover` or `restart`. `result` is `ok`, `clean` or `<n> findings` for a
     node with a findings output, `failed`, `limit`, `running`, `interrupted`, or `open` when the
     journal alone does not tell the last two apart. `prompt` is `kept`, or `gone` when the file is
-    no longer in the run directory.
+    no longer in the run directory; a file that cannot be examined counts as kept.
     """
 
     ref: str
@@ -112,13 +112,17 @@ class SessionStart:
         """The prompt as it was sent.
 
         Raises:
-            SessionNotFound: the file is no longer in the run directory.
+            SessionNotFound: the file is no longer in the run directory, or it cannot be read.
         """
         try:
             return (self.run_dir / self.prompt_path).read_text(encoding="utf-8")
         except FileNotFoundError:
             raise SessionNotFound(
                 f"the prompt of {self.ref} is gone: {self.run_dir / self.prompt_path} does not exist"
+            ) from None
+        except OSError as exc:
+            raise SessionNotFound(
+                f"the prompt of {self.ref} cannot be read: {self.run_dir / self.prompt_path}: {exc.strerror}"
             ) from None
 
 
@@ -193,7 +197,7 @@ def run_sessions(journal: EventJournal, *, live: set[str] | None = None) -> list
                 cost_usd=None,
                 cost_usd_estimated=None,
                 started_at=ev.ts,
-                prompt="kept" if (run_dir / ev.prompt_path).is_file() else "gone",
+                prompt="kept" if may_be_file(run_dir / ev.prompt_path) else "gone",
                 prompt_path=ev.prompt_path,
                 log_path=str(session_log_path(run_dir, ev.log_path)) if ev.log_path else None,
                 previous=None,

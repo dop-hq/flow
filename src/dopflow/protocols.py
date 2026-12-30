@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.11"
+CONTRACT_VERSION = "4.12"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -345,10 +345,12 @@ EventCallback = Callable[[dict[str, Any]], None]
 
 class DoneTasks(BaseModel):
     """What `TaskProvider.list_done_tasks` found outside `list_tasks`: the done `tasks`, and in
-    `unread` how many it could not read."""
+    `unread` how many it could not read. `searched` is False when it could not look through all the
+    places that hold done tasks, such as a folder it cannot enter."""
 
     tasks: list[Task] = Field(default_factory=list)
     unread: int = 0
+    searched: bool = True
 
 
 class StatusRule(Protocol):
@@ -380,7 +382,9 @@ class TaskProvider(Protocol):
     (optional) returns `DoneTasks`: the done tasks the board keeps outside `list_tasks`, none for a
     board that keeps none, and the number it could not read; `dop board search` reads them, and without the method it says that done tasks
     were not searched. It only reads: the tasks it returns never show up in `list_tasks`, and it
-    may be called while another thread writes to the board."""
+    may be called while another thread writes to the board. `count_unread_tasks()` (optional)
+    returns how many tasks `list_tasks` leaves out because they could not be read, or None when
+    it cannot tell, such as for a folder of them it cannot enter; `dop board search` says so. It may be called while another thread writes to the board, too."""
 
     name: str
     contract_version: str

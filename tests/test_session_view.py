@@ -1,6 +1,7 @@
 """`dop session`: the agent sessions of waves and runs, their prompts, what changed and their logs."""
 
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -292,3 +293,17 @@ def test_clean_and_fenced() -> None:
     assert "\x9b" not in readable('{"a": "\\u009b31m"}')
     assert clean("10%\r50%\r100%\r\nok\x1b[0m\tx") == "100%\nok\tx"
     assert fenced("a ```` b") == "`````\na ```` b\n`````"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root enters every folder")
+def test_list_and_prompt_survive_an_artifacts_folder_that_cannot_be_entered(runs: Path) -> None:
+    artifacts = runs / SOLO / "artifacts"
+    artifacts.chmod(0)
+    try:
+        rows = json.loads(_dop(runs, "list", SOLO, "--json"))["sessions"]
+        prompt = _dop(runs, "prompt", rows[0]["ref"], code=1)
+    finally:
+        artifacts.chmod(0o755)
+
+    assert [r["prompt"] for r in rows] == ["kept"]
+    assert "cannot be read" in prompt

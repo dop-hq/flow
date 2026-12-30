@@ -2475,6 +2475,9 @@ def session_costs(events: list[JournalEvent]) -> dict[str, float]:
 def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     """The executions and edges of `events`, as a resume replays them.
 
+    `dop run --run-id` of a completed run starts a new pass in the same journal (`run_started`
+    without `resumed`). Only the last pass is replayed: nothing an earlier one ran counts for it.
+
     The failed members of a `parallel` step that waits for a quota (`parallel_ended`) run again as
     their next attempts, and so do all of them when the step's failure ended a wave run.
 
@@ -2483,6 +2486,9 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     and continuing its session, where a failed run's replay would fail at it once more. The failed
     execution stays ended and is marked `retried`. A journal whose next start of the node carries
     the failed attempt's number continues that execution instead."""
+    passes = [i for i, ev in enumerate(events) if isinstance(ev, RunStartedEvent) and not ev.resumed]
+    if len(passes) > 1:
+        events = events[passes[-1] :]
     log = ReplayLog()
     # the execution that terminated last, or the members a `parallel` step that ended last failed with
     last_ended: list[ExecutionRecord] = []

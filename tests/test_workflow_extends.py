@@ -46,6 +46,7 @@ from dopflow.journal import (
 from dopflow.json_schema import json_schema
 from dopflow.ownership import run_lock
 from dopflow.protocols import Task
+from dopflow.rules import parse_intake_filters
 from dopflow.run_read import read_journaled_workflow, read_workflow
 from dopflow.schema import load_workflow
 from dopflow.validation import validate_workflow
@@ -2365,3 +2366,39 @@ def test_a_wave_lands_a_task_that_a_run_outside_it_completed_without_landing(tmp
     assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
     assert _merges(tmp_path) == 2, result.output  # the unit run onto the wave lane, the wave onto the base
     assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+
+
+@pytest.mark.usefixtures("pool_order")
+def test_a_continued_wave_of_an_edited_base_keeps_the_intake_filters_it_started_with(tmp_path: Path) -> None:
+    doc = wave_tests._data()
+    doc["flows"]["build"][1]["intake"] = "live"
+    base = _write(tmp_path / "root" / "base.yaml", doc)
+    child = _write(tmp_path / "repo" / "dopflow.yaml", {"extends": "../root/base.yaml"})
+    tasks = wave_tests._tasks(
+        tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3", "labels": ["later"]}
+    )
+
+    def engine_of(harness: Any, execs: Any) -> StepEngine:
+        engine = wave_tests._engine(load_workflow(child), tmp_path, tasks, harness, execs)
+        engine.workflow_path = child
+        return engine
+
+    class Hanging(wave_tests.FakeHarness):
+        async def _run_session(self, req: Any, on_event: Any) -> Any:
+            if req.env["DOP_TASK_ID"] == "T-2":
+                if on_event is not None:
+                    on_event({"type": "session", "session_id": "s-T-2"})
+                await asyncio.sleep(3600)
+            return await super()._run_session(req, on_event)
+
+    first = engine_of(Hanging(), wave_tests.Execs())._with_intake(parse_intake_filters(["label!=later"]))
+    run_id = _interrupt(first, hung="T-2", ended=("T-1",))
+    doc["intake"] = {"exclude_labels": ["unused"]}  # the files now merge differently
+    _write(base, doc)
+
+    execs = wave_tests.Execs()
+    outcome = asyncio.run(engine_of(wave_tests.FakeHarness(), execs).run_wave())
+
+    assert outcome.run_id == run_id and outcome.ok, outcome.error
+    assert any(c.startswith("commit T-2") for c in execs.cmds())
+    assert not [c for c in execs.cmds() if "T-3" in c]

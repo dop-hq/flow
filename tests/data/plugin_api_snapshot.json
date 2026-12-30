@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.11",
+  "contract_version": "4.12",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -386,6 +386,11 @@
     },
     "DoneTasks": {
       "fields": {
+        "searched": {
+          "default": "True",
+          "required": false,
+          "type": "bool"
+        },
         "tasks": {
           "default_factory": "list",
           "required": false,

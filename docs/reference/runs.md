@@ -64,6 +64,7 @@ The journal records no interruption: a run whose latest `run_started` is followe
 - `closed`: a person ran [`dop close`](#dop-close), and nothing continues the run.
 
 `dop run --only <task> --run-id <id>` naming a `completed` run runs it from its first node again, in the same journal.
+A resume of that pass, after it stopped, replays only what the pass itself ran.
 Naming a run that ended `failed` or `parked` journals a `run_started` with `resumed: true` and replays the journal, where a failed node stays failed.
 [`dop move`](#dop-move) changes no run's state: it lets a waiting unit start sooner, and the start of its run spends the move.
 
@@ -797,6 +798,7 @@ An `exec` node has no session and no row.
 The prompt is dopflow's part alone: what the harness adds by itself, such as its system prompt, `CLAUDE.md`, skills and hooks, is not in it.
 `dop session prompt` prints it as Markdown that keeps every line break and indents a line of JSON over several lines; `--raw` prints the file unchanged.
 A prompt that is no longer in the run directory lists as `prompt: gone`, and printing it exits with code 1.
+A prompt that cannot be examined, such as one below a folder that cannot be entered, lists as `prompt: kept`, and printing it exits with code 1 and says why.
 
 `dop session said` prints the steps in between and the closing words of every session of a run, or of one session, under a heading with the step, its start, duration, cost, model with effort, verdict and result; below it stand what the step's `<module>.summary` output says and the command that prints the session with its tool calls.
 A link to a local file shows its name alone, and a wave's id gives the wave's own steps without its units.
@@ -839,7 +841,7 @@ The `file` of an entry is the prompt file or the log, which `e` opens whole.
 `live` is true while a process runs the run, so yard-tui reads it again and holds what was logged since.
 A prompt that was not kept, a missing log and a harness without a `read_log` are named in the entry; the harness's log shows as raw lines.
 A log or prompt file that cannot be read is named in its entry, with the error and where it lies, and the rest of the outline shows.
-A file below a folder that cannot be entered, such as the run's `logs/` or `artifacts/`, counts as one that cannot be read.
+A file that cannot be examined counts as one that cannot be read: one below a folder that cannot be entered, such as the run's `logs/` or `artifacts/`, behind a dead mount or behind a link that loops.
 A wave run shows the attempts of its own steps and, in a section `unit runs`, each unit run with its status and the command that outlines it.
 Prompts, logs and findings are printed without terminal escapes and control characters.
 An unknown run id or an unreadable journal exits with code 1.

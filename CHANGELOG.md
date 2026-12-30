@@ -8,6 +8,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `dop board search` says how many active tasks it could not read, and `--json` holds them as `active_unread` (`null` when it cannot tell how many).
+  `TaskProvider` gains the optional `count_unread_tasks()`, which `backlog-md` implements, and `DoneTasks` gains the optional `searched`.
+  `CONTRACT_VERSION` is `4.12` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.11` keep loading.
+  Migration: none.
 - A step `type: parallel` runs several read-only agent modules at the same time and goes on once all have ended ([ADR-0013](docs/adr/0013-parallel-step.md)).
   `min` says how many must deliver, `into` lists the failed ones, and too few because of a quota wait for the reset and run the failed ones again.
   The journal gains `parallel_ended` and the optional `parallel` of `node_started`; a unit of `dop status --json` gains the optional `members`.

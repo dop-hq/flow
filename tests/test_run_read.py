@@ -300,3 +300,19 @@ def test_a_run_is_live_while_a_process_owns_it(tmp_path: Path) -> None:
     assert not run_is_live(tmp_path / "runs", WAVE)
     with run_lock(tmp_path / "runs", WAVE):  # asking holds nothing
         pass
+
+
+def test_a_continued_start_whose_log_cannot_be_examined_has_a_log(tmp_path: Path) -> None:
+    run_dir = tmp_path / UNIT
+    _write(
+        run_dir,
+        _event("run_started", "00:00", run_id=UNIT, workflow="w", entry="build", only_task="T-1"),
+        _start("gate", "00:01", node_type="exec"),
+        _event("run_started", "00:02", run_id=UNIT, workflow="w", entry="build", only_task="T-1", resumed=True),
+        _start("gate", "00:03", node_type="exec"),
+    )
+    (run_dir / "logs").symlink_to("logs")
+
+    (attempt,) = read_run(tmp_path, UNIT).attempts
+
+    assert attempt.has_log

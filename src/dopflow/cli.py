@@ -536,6 +536,10 @@ def board_search(
         typer.echo(f"{task['id']}  {task['status']}  {task['title']}")
     if result["left_out"]:
         typer.echo(f"{result['left_out']} more matching tasks left out")
+    if result["active_unread"] is None:
+        typer.echo("active tasks could not be read, so some may be missing")
+    elif result["active_unread"]:
+        typer.echo(f"{result['active_unread']} active tasks could not be read and were not searched")
     if result["done_unread"]:
         typer.echo(f"{result['done_unread']} done tasks could not be read and were not searched")
     if not result["done_searched"]:

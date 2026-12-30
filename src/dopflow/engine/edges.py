@@ -84,6 +84,21 @@ def _sent_back(events: list[JournalEvent], nid: str, task_id: str | None, attemp
     return False
 
 
+def _journaled_end(
+    events: list[JournalEvent], nid: str, task_id: str | None, attempt: int
+) -> LoopEndedEvent | None:
+    """The `loop_ended` of attempt `attempt` of node `nid`, from its last start on: `dop run --run-id`
+    of a completed run counts attempts from 1 again, and an end before that start is another pass's."""
+    for ev in reversed(events):
+        if isinstance(ev, LoopEndedEvent | NodeStartedEvent) and (ev.node_id, ev.task_id, ev.attempt) == (
+            nid,
+            task_id,
+            attempt,
+        ):
+            return ev if isinstance(ev, LoopEndedEvent) else None
+    return None
+
+
 def _decision(end: LoopEndedEvent) -> tuple[int, str, str, str]:
     """What a loop end says: its attempt, reason, outcome and residual setting."""
     return end.attempt, end.reason, end.outcome, end.residual
@@ -114,7 +129,7 @@ class EdgeMixin(EngineHost):
         to `fail` when `fail_severity` is set and an actionable finding at or above it remains
         open); otherwise the edge is taken (True). A loop that ends journals its reason and open
         findings. A resume that comes to the attempt again journals them only when the journal's
-        last `loop_ended` of the attempt differs in reason, outcome or residual setting, or is
+        last `loop_ended` since the attempt started differs in reason, outcome or residual setting, or is
         missing; `_settle_loop_ends` sees to the end that stands. With outcome `fail` it then fails
         the flow as exhausted.
         """
@@ -161,14 +176,7 @@ class EdgeMixin(EngineHost):
             findings=findings,
         )
         run.walk_ends[nkey] = end
-        last = next(
-            (
-                ev
-                for ev in reversed(journal.journaled())
-                if isinstance(ev, LoopEndedEvent) and (ev.node_id, ev.task_id, ev.attempt) == (nid, task.id, attempt)
-            ),
-            None,
-        )
+        last = _journaled_end(journal.journaled(), nid, task.id, attempt)
         if last is None or _decision(last) != _decision(end):
             journal.append(end)
         if outcome == "fail":

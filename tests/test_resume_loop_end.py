@@ -3,13 +3,14 @@ attempt: it journals no second `loop_ended`, and a journal that holds one reads 
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_resume_when import Died, Script, _out, _run, _workflow
 
-from dopflow.engine import ExecResult
+from dopflow.engine import ExecResult, StepEngine
 from dopflow.findings_store import collect_from_journal
 from dopflow.journal import (
     EventJournal,
@@ -22,7 +23,7 @@ from dopflow.journal import (
 )
 from dopflow.report import build_report
 from dopflow.schema import WorkflowSpec
-from dopflow.testing import FakeTaskProvider
+from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 
 F9 = {"id": "F9", "file": "a.py", "line": 1, "severity": "low", "body": "nit"}
 HIGH = {"id": "F1", "file": "a.py", "line": 2, "severity": "high", "body": "hole"}
@@ -350,3 +351,66 @@ def test_an_edit_in_a_flow_with_two_loops_shows_the_last_decision_and_journals_i
     ]
     assert len(_notes(tasks)) == len(second)
     assert not any(MEDIUM["body"] in body for body in _notes(tasks))
+
+
+@pytest.mark.parametrize("second", [[F9], [F9, {**F9, "id": "F11"}]], ids=["same", "more"])
+def test_a_second_pass_of_a_completed_run_counts_the_findings_it_leaves_open(
+    tmp_path: Path, second: list[dict[str, Any]]
+) -> None:
+    wf = _workflow(
+        {"rev": {"type": "exec", "cmd": "rev", "outputs": ["review.findings"]}},
+        {"build": [{"use": "rev", "on_findings": {"goto": "rev", "min_severity": "medium", "max": 2}}]},
+    )
+    execs = Script(
+        rev=[ExecResult(0, stdout=_out(review__findings=[F9])), ExecResult(0, stdout=_out(review__findings=second))]
+    )
+    engine = StepEngine(
+        wf, runs_dir=tmp_path / "runs", workspace=FakeWorkspaceProvider(tmp_path / "ws"), exec_runner=execs
+    )
+    first = asyncio.run(engine.run(only_task="T-1"))
+
+    outcome = asyncio.run(engine.run(only_task="T-1", run_id=first.run_id))
+
+    assert outcome.ok, outcome.error
+    assert _ends(_journal(tmp_path)) == [("build/rev", 1), ("build/rev", 1)]
+    assert outcome.state.open_findings == len(second)
+    assert _journal(tmp_path).reconstruct().open_findings == len(second)
+
+
+@pytest.mark.parametrize("dies_in", ["rev", "aft"])
+def test_a_resumed_second_pass_replays_nothing_of_the_first(tmp_path: Path, dies_in: str) -> None:
+    wf = _workflow(
+        {
+            "rev": {"type": "exec", "cmd": "rev", "outputs": ["review.findings"], "residual_findings": "note"},
+            "aft": {"type": "exec", "cmd": "aft"},
+        },
+        {
+            "build": [
+                {"use": "rev", "on_findings": {"goto": "rev", "min_severity": "medium", "max": 2}},
+                {"use": "aft"},
+            ]
+        },
+    )
+    clean = ExecResult(0, stdout=_out(review__findings=[]))
+    revs: list[Any] = [ExecResult(0, stdout=_out(review__findings=[F9])), clean]
+    afts: list[Any] = [ExecResult(0), ExecResult(0)]
+    if dies_in == "rev":
+        revs.insert(1, Died)
+    else:
+        afts.insert(1, Died)
+    engine = StepEngine(
+        wf, runs_dir=tmp_path / "runs", workspace=FakeWorkspaceProvider(tmp_path / "ws"),
+        exec_runner=Script(rev=revs, aft=afts),
+    )
+    first = asyncio.run(engine.run(only_task="T-1"))
+    with pytest.raises(Died):
+        asyncio.run(engine.run(only_task="T-1", run_id=first.run_id))
+
+    outcome = asyncio.run(engine.run(only_task="T-1", run_id=first.run_id))
+
+    assert outcome.ok, outcome.error
+    journal = _journal(tmp_path)
+    assert _ends(journal) == [("build/rev", 1)]  # the first pass's
+    assert outcome.state.open_findings == 0
+    assert collect_from_journal(journal, severities=None, nodes=None) == []
+    assert build_report(journal)["tasks"][0]["open_findings"] == 0

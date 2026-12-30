@@ -461,3 +461,14 @@ def test_a_folder_that_cannot_be_entered_is_named_in_its_entries_and_the_rest_sh
         named = _entry(second, "prompt")
         assert "cannot be read" in _text(named) and str(path) in _text(named)
         assert "file" not in named
+
+
+def test_a_logs_link_that_loops_is_named_as_one_that_cannot_be_read(unit: Journal, harness: Any) -> None:
+    logs = unit.dir / "logs"
+    shutil.rmtree(logs)
+    logs.symlink_to("logs")
+
+    sections = {s["title"]: s for s in _outline(unit.dir.parent)["sections"]}
+
+    session = _text(_entry(sections["gate #1"], "session"))
+    assert "cannot be read" in session and "does not exist" not in session and str(logs) in session

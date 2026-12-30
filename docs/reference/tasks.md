@@ -402,7 +402,11 @@ Two subcommands read the board, from any access level:
 Both answer from `TaskProvider`, print without control characters, journal nothing, take no board lock and do not sync the board.
 Search covers the tasks of `list_tasks` and, through the optional `TaskProvider.list_done_tasks`, the done tasks a board keeps elsewhere, which never join the tasks of a run.
 `backlog-md` answers it with `completed/` and the done tasks of `archive/tasks/`; `yaml` holds every task in `list_tasks`.
-A last line says how many done tasks could not be read, such as a file that does not parse.
+A line says how many done tasks could not be read, such as a file that does not parse.
+Search says that done tasks were not searched when a folder of them cannot be entered; the other folders are searched all the same.
+Through the optional `TaskProvider.count_unread_tasks`, a line says how many active tasks could not be read, so a search that finds nothing does not mean that no such task exists.
+For `backlog-md` these are the files in `tasks/` that have not parsed since the run read the board; a file that stops parsing later is searched as last read.
+When `tasks/` cannot be entered, search says that active tasks could not be read, `active_unread` is `null`, and the tasks read before are searched as last read.
 With a provider without `list_done_tasks`, search says that done tasks were not searched.
 `show` reads through `get_task`.
 

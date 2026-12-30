@@ -270,6 +270,7 @@ def _search(tasks: TaskProvider, words: Sequence[str]) -> dict[str, Any]:
     """The tasks whose id, title or description holds every one of `words`, case aside: open ones
     first, at most `_MAX_MATCHES`, `left_out` counting the rest."""
     found, kept, done = _listed(tasks)
+    count_unread = getattr(tasks, "count_unread_tasks", None)
     wanted = [word.casefold() for word in words]
     matches = [
         task
@@ -280,8 +281,9 @@ def _search(tasks: TaskProvider, words: Sequence[str]) -> dict[str, Any]:
     return {
         "tasks": [_summary(task) for task in matches[:_MAX_MATCHES]],
         "left_out": max(0, len(matches) - _MAX_MATCHES),
-        "done_searched": done is not None,
+        "done_searched": done is not None and done.searched,
         "done_unread": done.unread if done is not None else 0,
+        "active_unread": count_unread() if count_unread is not None else 0,
     }
 
 

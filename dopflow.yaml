@@ -116,7 +116,10 @@ modules:
   # uncommitted or untracked file; the files `gate` marks as new count) at the start and at the end
   # of the checks, else empty; a red gate delivers none. `base-tree` compares the tree that landed
   # with it. On a cancel its shell stays until the checks have ended, so `dop-burst` gets the grace
-  # period too, then fails without `gate.tree`
+  # period too, then fails without `gate.tree`. A signal that arrives while the shell forks the
+  # checks can reach the shell alone, so the checks run in the background and the shell signals its
+  # process group each second until they have ended; `env` undoes the SIGINT and SIGQUIT the shell
+  # ignores in a background job
   wave-gate:
     type: exec
     cmd: |
@@ -128,7 +131,13 @@ modules:
       }
       start=$(clean_tree) || exit 1
       [ -z "$stop" ] || exit 1
-      sh scripts/gate.sh || exit $?
+      env --default-signal=INT,QUIT sh scripts/gate.sh &
+      checks=$!
+      while kill -0 "$checks" 2>/dev/null; do
+        sleep 1
+        [ -z "$stop" ] || kill -TERM 0
+      done
+      wait "$checks" || exit $?
       end=$(clean_tree) || exit 1
       tree=
       if [ "$start" = "$end" ]; then tree=$end; fi
