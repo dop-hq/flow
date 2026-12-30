@@ -1004,7 +1004,7 @@ def test_a_kept_task_the_split_left_out_does_not_keep_its_unit_from_being_left_o
     assert _ends(tmp_path, wave)["P"]["status"] == "not_started", result.output
 
 
-@pytest.mark.parametrize("case", ["awaiting", "unit_run_ended", "wave_over"])
+@pytest.mark.parametrize("case", ["awaiting", "unit_run_ended", "wave_over", "on_the_wave_lane"])
 def test_kept_lane_tasks_count_only_while_the_wave_can_continue_the_unit_run(tmp_path: Path, case: str) -> None:
     wave_id, unit_id = "20261201-1000-aaaa", "20261201-1001-bbbb"
     wave = EventJournal(tmp_path / wave_id)
@@ -1013,6 +1013,12 @@ def test_kept_lane_tasks_count_only_while_the_wave_can_continue_the_unit_run(tmp
         wave.append(UnitRunEndedEvent(node_id="build/lanes", unit="P", run_id=unit_id, landed=False, status="failed"))
     if case == "wave_over":
         wave.append(RunCompletedEvent(run_id=wave_id, ok=True))
+    if case == "on_the_wave_lane":  # an earlier unit run of this wave landed T-0 on its lane
+        wave.append(
+            UnitRunEndedEvent(
+                node_id="build/lanes", unit="P", run_id="earlier", landed=False, status="failed", landed_tasks=["T-0"]
+            )
+        )
     unit = EventJournal(tmp_path / unit_id)
     unit.append(
         RunStartedEvent(run_id=unit_id, workflow="w", entry="build", wave_run=wave_id, only_task="P", unit_tasks=["T-1"])

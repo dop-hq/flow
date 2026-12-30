@@ -8,16 +8,29 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_wave import Execs, FakeHarness, _data, _engine, _events, _tasks, _unit_runs, _wave
+from test_wave import (
+    Execs,
+    FakeHarness,
+    _data,
+    _engine,
+    _events,
+    _tasks,
+    _transitions,
+    _unit_runs,
+    _wave,
+)
 
 from dopflow.engine import ExecResult, StepEngine, WaveRefused
 from dopflow.journal import (
     BoardTransitionEvent,
     PassEndedEvent,
     PoolStartedEvent,
+    RunClosedEvent,
     RunCompletedEvent,
     RunStartedEvent,
     UnitRunEndedEvent,
+    close_run,
+    kept_lane_tasks,
 )
 from dopflow.schema import WorkflowSpec
 
@@ -334,12 +347,104 @@ def test_unit_id_is_the_task_id_for_a_unit_of_one_task_and_warns_about_nothing(t
     assert ctx["unit"]["id"] == "P" and ctx["unit"]["tasks"] == ["T-1", "T-2"] and ctx["task"]["id"] == "T-1"
 
 
+def _criteria_board(tmp_path: Path, *tasks: tuple[str, str]) -> Any:
+    criteria = [{"number": 1, "text": "it works", "verifier": "agent"}]
+    return _tasks(
+        tmp_path / "tasks.yaml",
+        *({"id": i, "status": status, "parent_id": "P", "criteria": [dict(c) for c in criteria]} for i, status in tasks),
+    )
+
+
+class CriteriaExecs(Execs):
+    """`commit` reports the criterion of its task as met; `finish` fails while `finish_fails`."""
+
+    finish_fails = False
+
+    async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+        if cmd.startswith("commit "):
+            self.calls.append((cmd, cwd))
+            verdict = {"task": cmd.split(" ")[1], "kind": "ac", "index": 1, "met": True}
+            return ExecResult(0, stdout=json.dumps({"review.criteria": [verdict]}))
+        if cmd.startswith("finish") and self.finish_fails:
+            self.calls.append((cmd, cwd))
+            return ExecResult(1, stderr="finish failed")
+        return await super().__call__(cmd, cwd, env, **kw)
+
+
+def _criteria_workflow(*, land_per: str | None = None) -> WorkflowSpec:
+    data = _unit_data(land_per=land_per)
+    data["modules"]["commit"]["outputs"] = ["review.criteria"]
+    data["flows"]["build"].append({"use": "finish"})
+    return WorkflowSpec.model_validate(data)
+
+
+def _reopen(tasks: Any, task_id: str) -> None:
+    """A person sets the task back to ready, its criteria unchecked."""
+    tasks.set_status(task_id, "ready")
+    for item in tasks.get_task(task_id).criteria:
+        item.checked = False
+
+
+def test_a_reopened_task_that_passes_again_lands_with_the_next_unit_run_that_lands(tmp_path: Path) -> None:
+    tasks = _criteria_board(tmp_path, ("T-1", "ready"), ("T-2", "todo"))
+    wf = _criteria_workflow()
+    first = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs()))
+    assert first.ok and first.landed and _status(tasks)["T-1"] == "done", first.error
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+
+    _reopen(tasks, "T-1")
+    tasks.set_status("T-2", "ready")
+    second = _wave(_engine(wf, tmp_path, tasks, FakeHarness(fail={"T-2"}), CriteriaExecs()))
+    assert not next(u for u in second.units if u.unit_id == "P").landed
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}
+
+    tasks.set_status("T-2", "ready")
+    third = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs()))
+
+    assert third.ok and third.landed, third.error
+    assert next(u for u in third.units if u.unit_id == "P").landed_tasks == ["T-2", "T-1"]
+    assert _status(tasks) == {"T-1": "done", "T-2": "done"}
+    assert _transitions(_events(third.events_path)) == [("T-2", "landed"), ("T-1", "landed")]
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+
+
+@pytest.mark.parametrize("wave_end", ["failed and closed", "land skipped"])
+def test_a_task_whose_wave_never_landed_stays_on_the_kept_lane_and_lands_with_it(
+    tmp_path: Path, wave_end: str
+) -> None:
+    tasks = _criteria_board(tmp_path, ("T-1", "ready"), ("T-2", "ready"))
+    wf = _criteria_workflow(land_per="task")
+    execs = CriteriaExecs()
+    execs.finish_fails = wave_end == "failed and closed"
+    first = _wave(
+        _engine(wf, tmp_path, tasks, FakeHarness(fail={"T-2"}), execs, land=wave_end != "land skipped")
+    )
+    assert next(u for u in first.units if u.unit_id == "P").landed_tasks == ["T-1"]
+    assert not first.landed and _status(tasks)["T-1"] != "done"
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}
+    if wave_end == "failed and closed":
+        close_run(tmp_path / "runs", first.run_id, reason="given up")
+        assert _status(tasks) == {"T-1": "blocked", "T-2": "blocked"}
+
+    tasks.set_status("T-2", "ready")
+    second = _wave(_engine(wf, tmp_path, tasks, FakeHarness(), CriteriaExecs()))
+
+    assert second.ok and second.landed, second.error
+    assert next(u for u in second.units if u.unit_id == "P").landed_tasks == ["T-2", "T-1"]
+    assert _status(tasks) == {"T-1": "done", "T-2": "done"}
+    assert _transitions(_events(second.events_path)) == [("T-2", "landed"), ("T-1", "landed")]
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+
+
 @pytest.mark.order_free
 def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_path: Path) -> None:
-    from dopflow.journal import EventJournal, kept_lane_tasks
+    from dopflow.journal import EventJournal
     from dopflow.journal import RunStartedEvent as Started
 
     runs = tmp_path / "runs"
+    wave = EventJournal(runs / "wave-1")
+    wave.append(Started(run_id=wave.run_id, workflow="w", entry="build"))
+    wave.append(RunCompletedEvent(run_id=wave.run_id, ok=True))
     for name, passed, completed, closed in (
         ("20261201-0001-aaaa", ["T-1", "T-2"], ["T-2"], False),
         ("20261201-0002-bbbb", ["T-9"], [], True),
@@ -351,8 +456,6 @@ def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_p
         if not closed:
             journal.append(RunCompletedEvent(run_id=name, ok=False, landed_tasks=completed))
         else:
-            from dopflow.journal import close_run
-
             close_run(runs, name, reason="gone")
     assert kept_lane_tasks(runs) == {"P": ["T-1"]}
     assert kept_lane_tasks(runs, exclude_run="20261201-0001-aaaa") == {}
@@ -360,26 +463,22 @@ def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_p
 
 @pytest.mark.order_free
 @pytest.mark.parametrize("closed", [False, True])
-@pytest.mark.parametrize("wave_end", ["landed", "land skipped", "not ended"])
+@pytest.mark.parametrize("wave_end", ["landed", "land skipped", "failed", "closed", "not ended"])
 def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
     tmp_path: Path, wave_end: str, closed: bool
 ) -> None:
-    from dopflow.journal import (
-        EventJournal,
-        LandSkippedEvent,
-        close_run,
-        kept_lane_met_criteria,
-        kept_lane_tasks,
-    )
+    from dopflow.journal import EventJournal, LandSkippedEvent, kept_lane_met_criteria
     from dopflow.journal import RunStartedEvent as Started
 
     runs = tmp_path / "runs"
     wave = EventJournal(runs / "20261201-0000-wave")
-    wave.append(Started(run_id=wave.run_id, workflow="w", entry="build"))
+    wave.append(Started(run_id=wave.run_id, workflow="w", entry="build", wave_units=["P"]))
     if wave_end == "land skipped":
         wave.append(LandSkippedEvent(flow="land", reason="nothing landed"))
-    if wave_end != "not ended":
-        wave.append(RunCompletedEvent(run_id=wave.run_id, ok=True))
+    if wave_end in ("landed", "land skipped", "failed"):
+        wave.append(RunCompletedEvent(run_id=wave.run_id, ok=wave_end != "failed"))
+    if wave_end == "closed":
+        wave.append(RunClosedEvent(run_id=wave.run_id))
     unit = EventJournal(runs / "20261201-0001-aaaa")
     unit.append(Started(run_id=unit.run_id, workflow="w", entry="build", only_task="P", wave_run=wave.run_id))
     unit.append(PassEndedEvent(task_id="T-1", landed=True, met_ac=[1]))
@@ -391,8 +490,49 @@ def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
     met = kept_lane_met_criteria(runs, "P", ["T-1", "T-2"])
 
     unlanded = [] if wave_end == "landed" else ["T-1"]
-    if closed:  # a closed unit run keeps nothing
-        assert (kept, met) == ({}, {})
+    # a closed unit run keeps only what it landed on a wave lane that has not reached the base
+    expected = unlanded if closed else [*unlanded, "T-2"]
+    assert kept == ({"P": expected} if expected else {})
+    assert sorted(met) == expected
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize("later", ["released lane", "run outside a wave", "newer pass", "older run passes last"])
+def test_the_kept_lane_follows_the_latest_pass_of_a_task(tmp_path: Path, later: str) -> None:
+    from dopflow.journal import EventJournal, LaneReleaseEvent, kept_lane_met_criteria
+    from dopflow.journal import RunStartedEvent as Started
+
+    runs = tmp_path / "runs"
+
+    def unit_run(number: int, *, wave_ok: bool) -> EventJournal:
+        wave = EventJournal(runs / f"20261201-000{number}-wave")
+        wave.append(Started(run_id=wave.run_id, workflow="w", entry="build", wave_units=["P"]))
+        wave.append(RunCompletedEvent(run_id=wave.run_id, ok=wave_ok))
+        unit = EventJournal(runs / f"20261201-000{number}-unit")
+        unit.append(Started(run_id=unit.run_id, workflow="w", entry="build", only_task="P", wave_run=wave.run_id))
+        return unit
+
+    first = unit_run(1, wave_ok=False)
+    if later == "older run passes last":
+        second = unit_run(2, wave_ok=True)
+        second.append(PassEndedEvent(task_id="T-1", landed=True))
+        first.append(PassEndedEvent(task_id="T-1", met_ac=[1]))
+        expected: dict[str, list[str]] = {"P": ["T-1"]}
     else:
-        assert kept == {"P": [*unlanded, "T-2"]}
-        assert sorted(met) == [*unlanded, "T-2"]
+        first.append(PassEndedEvent(task_id="T-1", landed=True, met_ac=[1]))
+        first.append(RunCompletedEvent(run_id=first.run_id, ok=True, landed_tasks=["T-1"]))
+        expected = {}
+    if later == "released lane":
+        first.append(LaneReleaseEvent(task_id="P", lane="lane-P", released=True, reason="landed"))
+    if later == "run outside a wave":
+        single = EventJournal(runs / "20261201-0002-solo")
+        single.append(Started(run_id=single.run_id, workflow="w", entry="build", only_task="T-1"))
+        single.append(RunCompletedEvent(run_id=single.run_id, ok=True, landed_tasks=["T-1"]))
+    if later == "newer pass":
+        second = unit_run(2, wave_ok=True)
+        second.append(PassEndedEvent(task_id="T-1", met_ac=[2]))
+        expected = {"P": ["T-1"]}
+
+    assert kept_lane_tasks(runs) == expected
+    met = kept_lane_met_criteria(runs, "P", ["T-1"])
+    assert {t: v.ac for t, v in met.items()} == ({"T-1": [2 if later == "newer pass" else 1]} if expected else {})

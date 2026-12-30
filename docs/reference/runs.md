@@ -173,8 +173,14 @@ A wave run that skips its land flow, because no unit landed or because of `--no-
 A unit run that leaves commits of other work out of its kept lane journals `lane_commits_left_out` (`lane`, `commits`, `refs`, the refs that keep the lane as it stood) before its first node ([scheduler.md](scheduler.md#kept-unit-lanes)).
 A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`, `met_dod`) for each task of a pass that ended ok, and its `run_completed` lists `landed_tasks`, the tasks the land flow landed.
 A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
-A kept lane no longer holds a task that a unit run landed on its wave lane.
-A unit run that you closed or its wave left open names such a task only in `pass_ended` (`landed`), which counts once its wave run completed without `land_skipped`.
+A kept lane holds a task until its latest pass has reached the base.
+The pass of a unit run reaches the base once it landed on a wave lane and that wave run completed without `land_skipped`.
+A wave run that failed, was closed or skipped its land flow brought nothing there, and neither has one that has not ended.
+A task that a run outside a wave landed is on the base too.
+A lane the engine released (`lane_release` with `released: true`) holds no task, and a unit run you closed keeps on the lane only the passes it landed on a wave lane.
+The unit run that lands a kept lane lists the tasks the lane holds from earlier unit runs in `landed_tasks`, beside its own passes, and the wave applies `landed` to them with the criteria their latest pass met.
+A task that unit run was given again is listed only when it passed in that run.
+A unit run that you closed or its wave left open names the passes it landed only in `pass_ended` (`landed`).
 A unit run of several tasks whose pool names a `split` module journals `unit_planned` before its first pass: `source` (`split`), `node_id` (the split node, `<pool flow>/split`), `packages` (each `tasks` in pass order, lead first, and `reason`) and `left_out` (each `task`, `reason`, `kind`).
 A resumed unit run reads its packages from that event and runs no split again; a unit run without a `split` journals none and runs one package per task ([workflow.md](workflow.md#packages)).
 The nodes of a package carry the lead's `task_id`, and each task of the package has its own `board_transition` and `pass_ended` events.
@@ -655,7 +661,7 @@ For an interrupted or closed unit run, the runs since it started count; for a un
 - A pool with `intake: live` does not take the unit back by itself, though the board may admit its tasks; `dop wave refresh` does.
 
 A unit of several tasks is left out only when each task was completed by a later run or had already landed on the wave lane, without those its `split` left out.
-With `units.by: parent`, `label` or `chain`, the tasks on the unit's kept lane, passed in an earlier unit run and not landed, count among them for a unit without a unit run and for an interrupted unit run its wave can still continue: the unit runs and lands them.
+With `units.by: parent`, `label` or `chain`, the tasks on the unit's kept lane, passed in an earlier unit run and neither on the base nor on this wave's lane, count among them for a unit without a unit run and for an interrupted unit run its wave can still continue: the unit runs and lands them.
 For such a kept-lane task, the runs since the newest unit run that passed it count, also those before the current unit run or wave run.
 A closed unit run lands nothing more, and neither does one whose wave run is over or has ended its unit, so kept-lane tasks do not count for them.
 Else it runs as before, and the resume warns which runs completed which of its tasks.

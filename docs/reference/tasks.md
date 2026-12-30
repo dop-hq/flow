@@ -210,8 +210,21 @@ flowchart LR
 - The tasks of earlier passes keep `success`, and with `land_per: task` the ones that landed on the wave lane get `landed` when the wave lands.
 - A later wave admits the unit's remaining tasks again and runs them in a unit run on the same lane (`lane-<unit id>`), which holds the change of the passes that ended before and no commits of other work ([scheduler.md](scheduler.md#kept-unit-lanes)).
   The unit run splits those tasks anew, on the lane tip.
-  A dependency of such a task on a task an earlier unit run of the unit passed counts as met, though the board shows that task as `in_review` until the unit lands.
+  A dependency of such a task on a task the kept lane holds counts as met: the lane carries its change, though the board shows that task as `in_review`, or as `blocked` after a wave that failed.
   When that unit run lands, the tasks the kept lane holds from earlier unit runs land with it, and the wave applies `landed` to them as well.
+- The kept lane holds a task until its latest pass has reached the base ([runs.md](runs.md#the-journal)), so a task that is reopened and passes again is on it anew.
+
+```mermaid
+stateDiagram-v2
+    state "on the kept lane" as held
+    state "on the base" as base
+    state "no longer on a unit lane" as released
+    [*] --> held: a unit run's pass ends ok
+    held --> held: the wave run fails, is closed or skips its land flow
+    held --> base: the lane lands and its wave run completes
+    held --> released: the engine releases the lane
+    base --> held: the reopened task passes again
+```
 
 ## Transitions
 

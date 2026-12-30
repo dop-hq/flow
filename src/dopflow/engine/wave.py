@@ -1858,7 +1858,7 @@ class WaveMixin(EngineHost):
         task of the unit itself is the order of its passes. One on a task that landed on the wave
         lane, in this pool or an earlier one, holds it back no longer; a task of the pool that has
         not landed yet holds it back. A dependency on a task the unit's kept lane holds (a unit mate
-        a stopped unit run passed) counts as met when the board shows that task in review or done.
+        a unit run passed, not on the base yet) counts as met, whatever status the board shows.
         Dependencies outside the wave and paths follow the start rule; with `moved` (`dop move`),
         the path rule against `running` is lifted while dependencies still apply."""
         mine = tasks[unit_id]

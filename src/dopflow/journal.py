@@ -2845,67 +2845,93 @@ class EventJournal:
 
 
 def kept_lane_tasks(runs_dir: Path, *, exclude_run: str | None = None) -> dict[str, list[str]]:
-    """Per unit, the tasks whose pass an earlier unit run ended ok and that have not landed since:
-    their change sits on the unit's kept lane. A closed unit run keeps none, but what it landed
-    counts (`unended_landed_tasks`). `exclude_run` does not count."""
-    passed: dict[str, list[str]] = {}
-    landed: set[str] = set()
-    for journal in list_run_journals(runs_dir):
-        if journal.run_id == exclude_run:
-            continue
-        state = journal.reconstruct()
-        if state.wave_run is None or state.only_task is None:
-            continue
-        landed.update(state.landed_tasks)
-        landed.update(unended_landed_tasks(runs_dir, journal, state))
-        if state.status == "closed":
-            continue
-        for task_id in state.passed_tasks:
-            if task_id not in passed.setdefault(state.only_task, []):
-                passed[state.only_task].append(task_id)
-    return {unit: kept for unit, tasks in passed.items() if (kept := [t for t in tasks if t not in landed])}
+    """Per unit, the tasks its kept lane holds: a unit run's pass of them ended ok, and their latest
+    pass has not reached the base (`_unit_lanes`). `exclude_run` does not count."""
+    lanes = _unit_lanes(runs_dir, exclude_run=exclude_run)
+    return {unit: list(passes) for unit, passes in lanes.items() if passes}
 
 
 def kept_lane_met_criteria(
     runs_dir: Path, unit_id: str, kept_tasks: list[str], *, exclude_run: str | None = None
 ) -> dict[str, MetCriteria]:
-    """Per task in `kept_tasks`, the met agent criteria from the unlanded earlier unit runs of
-    `unit_id` whose passes sit on the kept lane."""
+    """Per task in `kept_tasks` that the kept lane of `unit_id` holds, the agent criteria its latest
+    pass there met; a task whose pass met none is left out."""
     if not kept_tasks:
         return {}
-    wanted = set(kept_tasks)
-    verdicts: dict[str, MetCriteria] = {}
+    passes = _unit_lanes(runs_dir, exclude_run=exclude_run).get(unit_id, {})
+    return {t: met for t in kept_tasks if (met := passes.get(t)) is not None and (met.ac or met.dod)}
+
+
+class _LaneChange(NamedTuple):
+    """What a journal event does to the unit lanes: a `pass` puts `task` on the lane of `unit`, a
+    `base` takes `task` off every lane as its change reached the base, and a `release` empties the
+    lane of `unit`."""
+
+    at: datetime
+    kind: Literal["pass", "base", "release"]
+    unit: str = ""
+    task: str = ""
+    met: MetCriteria = MetCriteria()
+
+
+def _unit_lanes(runs_dir: Path, *, exclude_run: str | None = None) -> dict[str, dict[str, MetCriteria]]:
+    """Per unit, the passes on its lane that have not reached the base, each task with the criteria
+    of its latest one, replayed from all run journals in the order of their events.
+
+    A landing reaches the base at once for a run outside a wave, and for a unit run only when its
+    wave run brought it there (`_reached_base`). A lane the engine released holds nothing. A closed
+    unit run keeps only the passes it landed on a wave lane."""
+    reached = functools.cache(lambda wave_run: _reached_base(runs_dir, wave_run))
+    changes: list[_LaneChange] = []
     for journal in list_run_journals(runs_dir):
         if journal.run_id == exclude_run:
             continue
-        state = journal.reconstruct()
-        if state.wave_run is None or state.only_task != unit_id:
-            continue
-        landed = {*state.landed_tasks, *unended_landed_tasks(runs_dir, journal, state)}
-        for tid in landed:
-            verdicts.pop(tid, None)
-        if state.status == "closed":
-            continue
-        for tid in state.passed_tasks:
-            if tid in wanted and tid not in landed:
-                verdicts[tid] = state.met_criteria.get(tid, MetCriteria())
-    return {tid: v for tid, v in verdicts.items() if v.ac or v.dod}
+        events = journal.read_events()
+        state = reconstruct_state(events)
+        unit = state.only_task if state.wave_run is not None else None
+        brought = state.wave_run is None or reached(state.wave_run)
+        passed: set[str] = set()  # a resumed run journals an ended pass again, which is no new one
+        for ev in events:
+            at = datetime.fromisoformat(ev.ts)
+            if isinstance(ev, PassEndedEvent) and unit is not None and ev.task_id not in passed:
+                passed.add(ev.task_id)
+                if ev.landed and brought:
+                    changes.append(_LaneChange(at, "base", task=ev.task_id))
+                elif ev.landed or state.status != "closed":
+                    met = MetCriteria(ac=list(ev.met_ac), dod=list(ev.met_dod))
+                    changes.append(_LaneChange(at, "pass", unit, ev.task_id, met))
+            elif isinstance(ev, RunCompletedEvent) and brought:
+                changes.extend(_LaneChange(at, "base", task=t) for t in ev.landed_tasks)
+            elif isinstance(ev, LaneReleaseEvent) and ev.released and unit is not None:
+                changes.append(_LaneChange(at, "release", unit))
+    lanes: dict[str, dict[str, MetCriteria]] = {}
+    for change in sorted(changes, key=lambda c: c.at):
+        if change.kind == "pass":
+            lanes.setdefault(change.unit, {})[change.task] = change.met
+        elif change.kind == "base":
+            for passes in lanes.values():
+                passes.pop(change.task, None)
+        else:
+            lanes.pop(change.unit, None)
+    return lanes
+
+
+def _reached_base(runs_dir: Path, wave_run: str) -> bool:
+    """Whether the wave run `wave_run` brought its wave lane to the base: it completed, without
+    skipping its land flow (`land_skipped`)."""
+    events = EventJournal(runs_dir / wave_run).read_events()
+    return reconstruct_state(events).status == "completed" and not any(isinstance(ev, LandSkippedEvent) for ev in events)
 
 
 def unended_landed_tasks(runs_dir: Path, journal: EventJournal, state: RunState) -> list[str]:
     """The tasks that the unit run of `journal`, in state `state`, landed without naming them in a
     `run_completed`: a person closed it, or its wave left it open (`unit_finish`). Its passes that
-    landed count once its wave run completed, unless that skipped its land flow (`land_skipped`),
-    so that they never reached the base. Empty for every other run."""
+    landed count once its wave run brought them to the base (`_reached_base`). Empty for every other
+    run."""
     if state.wave_run is None or state.status not in ("closed", "interrupted"):
         return []
     landed = landed_passes(journal)
-    if not landed:
-        return []
-    wave = EventJournal(runs_dir / state.wave_run)
-    if wave.reconstruct().status != "completed" or any(isinstance(ev, LandSkippedEvent) for ev in wave.read_events()):
-        return []
-    return landed
+    return landed if landed and _reached_base(runs_dir, state.wave_run) else []
 
 
 def wave_lane_heads(runs_dir: Path, unit_id: str, *, exclude_run: str | None = None) -> tuple[list[str], list[str]]:
@@ -3396,11 +3422,12 @@ def unit_finish(
 
 def _passing_unit_run(runs_dir: Path, unit_id: str, task_id: str) -> EventJournal | None:
     """The newest unit run of the unit `unit_id` whose pass of `task_id` its kept lane carries
-    (`kept_lane_tasks`): a closed one keeps none."""
+    (`kept_lane_tasks`): of a closed one only a pass it landed counts."""
     for journal in reversed(list_run_journals(runs_dir)):
         state = journal.reconstruct()
-        unit_run = state.wave_run is not None and state.only_task == unit_id
-        if unit_run and state.status != "closed" and task_id in state.passed_tasks:
+        if state.wave_run is None or state.only_task != unit_id:
+            continue
+        if task_id in (landed_passes(journal) if state.status == "closed" else state.passed_tasks):
             return journal
     return None
 
@@ -3428,7 +3455,9 @@ def unit_run_finish(
         and awaits_resume(EventJournal(runs_dir / state.wave_run).reconstruct())
     ):
         lanes = kept() if kept is not None else kept_lane_tasks(runs_dir)
-        mates = [t for t in lanes.get(state.only_task or "", []) if t not in out]
+        # what this wave's lane holds already is not the unit run's to land
+        ended = {t for ev in wave_events if isinstance(ev, UnitRunEndedEvent) for t in ev.landed_tasks}
+        mates = [t for t in lanes.get(state.only_task or "", []) if t not in out and t not in ended]
     return unit_finish(
         runs_dir, journal, tasks, landed=landed_passes(journal), unit_id=state.only_task or "", kept=mates
     )
