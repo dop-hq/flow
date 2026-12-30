@@ -70,6 +70,7 @@ from dopflow.journal import (
     RunCompletedEvent,
     RunStartedEvent,
     RunState,
+    StartDroppedEvent,
     SwitchTakenEvent,
     UnitPlannedEvent,
     WhenEvaluatedEvent,
@@ -77,7 +78,10 @@ from dopflow.journal import (
     carried_to_wave_lane,
     find_resumable_run,
     kept_lane_tasks,
+    lane_is_gone,
     latest_pass,
+    lost_passes,
+    lost_under_way,
     new_run_id,
     node_key,
     reconstruct_state,
@@ -604,6 +608,16 @@ class StepEngine(
                     if run_base is None:
                         raise
                     land_problem = f"cannot acquire integration branch '{land_branch}': {exc}"
+        # a unit run continued on a removed lane: what a node it had not ended started on and wrote
+        # there is gone; journaled before the lane is cut anew, so it holds for good
+        if resumed and unit is not None and journal is not None and lane_is_gone(self.workspace, only_task):
+            for executions in replay.executions.values():
+                rec = executions[-1]
+                if rec.terminal is None:
+                    journal.append(
+                        StartDroppedEvent(node_id=rec.node_id, task_id=rec.task_id, session_id=rec.session_id)
+                    )
+            replay = journal.replay_log()
         ws = (
             self.workspace.acquire(lane, base)
             if self.workspace is not None
@@ -740,6 +754,10 @@ class StepEngine(
         land_each = unit is None or unit.land_per == "task"
         landed = False
         landed_tasks: list[str] = []
+        # what this unit run lost with its removed lane: ended passes are replayed with nowhere to
+        # land, and it fails at a pass under way, whose completed nodes a replay would not run again
+        lost = lost_passes(self.runs_dir, journal) if unit is not None and resumed else set()
+        under_way = lost_under_way(self.runs_dir, journal) if unit is not None and resumed else []
         tip: str | None = None
         residual_error = ""
         # the board writes of the passes that ended ok, and the failed writes among them
@@ -814,6 +832,11 @@ class StepEngine(
             try:
                 if lane_problem is not None:
                     raise _FlowFailure(lane_problem)
+                if any(m.id in under_way for m in members):
+                    raise _FlowFailure(
+                        f"lane '{lane}' was removed while the pass of {', '.join(under_way)} was under way, and "
+                        "with it the work of its completed steps; set the task back to ready to run it again"
+                    )
                 if land_problem is not None:
                     raise _RunParked(land_problem)
                 for flow_name in flows:
@@ -856,11 +879,11 @@ class StepEngine(
                 if failed := self._try_owed(item, member, journal, run.outputs, fresh=not pass_resumed):
                     board_failed.append((item, f"{member.id}: {failed}"))
             if landed:
-                landed_tasks.extend(m.id for m in members)
+                landed_tasks.extend(m.id for m in members if m.id not in lost)
                 landed_tasks.extend(self._kept_on_lane(only_task, journal, unit, task_ids, landed_tasks))
         if landed and ok:
             # the last landing carries every pass of this run, and the passes a kept lane holds
-            passed_ids = [tid for ids in packages for tid in ids]
+            passed_ids = [tid for ids in packages for tid in ids if tid not in lost]
             landed_tasks = [*passed_ids, *self._kept_on_lane(only_task, journal, unit, task_ids, passed_ids)]
 
         if parked is not None:

@@ -141,6 +141,7 @@ A pool asks the workspace provider whether a kept lane still exists (`has_lane`)
 `dop wave refresh`, and `dop resume` as it compares the configuration, ask it too.
 A pool over `wave.units` also asks for a unit it does not take, when the board holds one of the tasks that unit's kept lane held.
 With `--only` it asks only for its own units, and so does a continued wave that started with `--only`.
+It asks the same for the lane of a unit run it continues, whatever `units.by`, also when no pass of it has ended.
 For a lane that is gone:
 
 - The wave run journals `kept_lane_gone`, and `dop run` and `dop resume` warn with the tasks whose passes went with the lane, once.
@@ -151,10 +152,18 @@ For a lane that is gone:
 - A dependency on one of them does not count as met by the kept lane.
 - Their board status stays as it is: set a task back to `ready` to run it again.
 - A task that the wave lane of this wave run holds already lands with the wave, also one that a landing of an unfinished unit run carried there.
+  A land flow that merged and has yet to end carried the passes of earlier unit runs on the kept lane too: they are not lost, and the continued unit run names them when it lands.
 
-Such a task depends on that wave run: once you close it instead, a unit lane cut anew from its wave lane carries the task on, and without one the next wave names it among those whose passes went with the lane.
+Such a task depends on that wave run, also one the board shows as done: once you close it instead, a unit lane cut anew from its wave lane carries the task on, and the unit run that lands it names it.
+Without such a lane the next wave names it among those whose passes went with the lane, unless the board shows it as done.
 An intake that admits no task starts no wave, so nothing asks for a removed lane until a wave starts.
-An interrupted unit run that its wave continues keeps its own passes and names them when it lands, though the new lane lacks those that had not landed on the wave lane, so close such a unit run (`dop close <unit run id>`) before you remove its lane.
+An interrupted unit run that its wave continues loses the passes that had not reached the wave lane like any other: they are among the `tasks` of `kept_lane_gone`, and the unit run names none of them in `landed_tasks`.
+
+A pass that had not ended loses its work too when a step that writes the lane had ended and the land flow had not merged the pass onto the wave lane.
+Its tasks are also in `under_way`, and the continued unit run fails at that pass, so they get `failure`: set them back to `ready` to run them again on the new lane.
+A pass without such a step runs on the new lane.
+There a node that had not ended starts over (`start_dropped`), as what it started on and what its session wrote went with the lane: it starts a new session on its route, and a restart goes back to the state of the new lane, never the removed one.
+A `takeover` of such a node hands nothing over: the new session gets the node's prompt without the handover header and the old log.
 A workspace provider without `has_lane`, or one that cannot tell, leaves this to the run journals, which count the tasks as held.
 
 ## Lanes and concurrency

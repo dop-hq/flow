@@ -22,7 +22,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - `WorkspaceProvider` gains the optional `has_lane(lane)`, which says whether a lane exists, and `git-worktree` implements it: the lane is its branch.
   A wave counts a task as held by a kept unit lane only while that lane exists: for a removed one it journals `kept_lane_gone`, warns with the tasks the board does not show as done and leaves their board status as it is.
   `CONTRACT_VERSION` is `4.15` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.14` keep loading.
-  Migration: none. A run that journaled `kept_lane_gone` cannot be read by an older dopflow.
+  A unit run continued on a removed lane starts a node it had not ended over, with a new session and the new lane's state for a restart and `attempt.start_head`, and journals `start_dropped`.
+  Migration: none. A run that journaled `kept_lane_gone` or `start_dropped` cannot be read by an older dopflow.
 - `dop report` and `dop compare` mark resumed agy attempts of older journals as counted too high: each booked the conversation's tokens and estimated cost again.
   `dop report --json` gains `overcounted_attempts` and, per task, `overcounted`; `dop compare --json` gains `overcounted_attempts`.
   `node_started` gains the optional `adapter_contract`, and a `RunnerAdapter` may declare `resumed_usage_since`.

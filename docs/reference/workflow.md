@@ -790,6 +790,7 @@ A prompt or command can also read:
 - `{{attempt.ref}}`, `{{attempt.node}}` and `{{attempt.number}}`: its own attempt ([runs.md](runs.md)).
 - `{{attempt.start_head}}`: the lane's HEAD when its own node first started since it last completed in this run, empty when the workspace provider resolves none.
   An attempt that a resume repeats, or that follows a failed one, reads the HEAD from before the earlier try, so a command can tell what moved although dopflow died before journaling the end of the command that moved it.
+  A node that had not ended when its unit lane was removed reads it from the new lane ([scheduler.md](scheduler.md#a-removed-lane)).
 - `{{base.ref}}`: the base the lane was cut from, to diff against (`--base-ref`; `HEAD` reads as the branch the base checkout is on when the run starts, and a resumed run keeps it).
 - `{{base.dir}}`: the base checkout; for a `base-write` node and a land flow command that names it, the checkout that has the run's target branch checked out ([scheduler.md](scheduler.md#the-base-of-a-run)).
 - `{{lane.branch}}`: the lane's branch.

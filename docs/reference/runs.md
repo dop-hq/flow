@@ -187,13 +187,18 @@ A kept lane holds a task until its latest pass has reached the base.
 The pass of a unit run reaches the base once it landed on a wave lane and that wave run completed without `land_skipped`.
 A wave run that failed, was closed or skipped its land flow brought nothing there, and neither has one that has not ended.
 A task that a run outside a wave landed is on the base too.
-A lane the engine released (`lane_release` with `released: true`) holds no task, and a unit run you closed keeps on the lane only the passes it landed on a wave lane.
-A lane somebody removed holds no pass from before.
-The wave run that finds it gone journals `kept_lane_gone` (`node_id`, `unit`, `lane`, `tasks`, the tasks whose passes went with the lane, `done`, and `on_wave_lane`, those the wave lane of this wave run holds) before a unit run of the unit starts or continues, or when its pool starts for a unit it does not take ([scheduler.md](scheduler.md#a-removed-lane)).
+A lane the engine released (`lane_release` with `released: true`) holds no task.
+The passes of a unit run you closed stay on the lane, as its branch carries their commits: the next unit run of the unit that lands names them.
+A lane somebody removed holds no pass from before, also none of a unit run that its wave continues: only what reached the wave lane stays.
+The wave run that finds it gone journals `kept_lane_gone` (`node_id`, `unit`, `lane`, `tasks`, the tasks whose passes went with the lane, `done`, `under_way`, those of a pass that had not ended, and `on_wave_lane`, those the wave lane of this wave run holds) before a unit run of the unit starts or continues, or when its pool starts for a unit it does not take ([scheduler.md](scheduler.md#a-removed-lane)).
 Its `done` lists those of the gone tasks that the board shows as done: `tasks` leaves them out, `on_wave_lane` keeps them, and no warning names them.
 An event whose tasks are all in `done` is no warning.
-The tasks in `on_wave_lane` are off the unit lane while that wave run can still bring them to the base, or has.
+The tasks in `on_wave_lane`, also those in `done`, are off the unit lane while that wave run can still bring them to the base, or has.
 Once it is given up, a unit lane cut anew from its wave lane holds them again.
+A continued unit run replays a pass it lost with its lane, names its task neither in `landed_tasks` of `unit_run_ended` or `run_completed`, and does not complete it.
+It fails at a pass of `under_way` without replaying it, as the lane lacks what its nodes wrote ([scheduler.md](scheduler.md#a-removed-lane)).
+A node it had not ended starts over on the new lane: before the lane is cut anew, the unit run journals `start_dropped` (`node_id`, `task_id`, and `session_id` when the node had bound a session).
+The node's next start takes its workspace state from the new lane, which a restart (`--on-harness-switch restart`) and `attempt.start_head` then use, and it starts a new session on its route; no later resume returns to the dropped session or state, and a `takeover` passes on neither.
 The unit run that lands a kept lane lists the tasks the lane holds from earlier unit runs in `landed_tasks`, beside its own passes, and the wave applies `landed` to them with the criteria their latest pass met.
 A task that unit run was given again is listed only when it passed in that run.
 A unit run that you closed or its wave left open names the passes it landed only in `pass_ended` (`landed`).
@@ -535,7 +540,7 @@ Two rules hold a run of a workflow with `extends` back:
   A run outside a wave completes its task when it completes ok, unless it skipped its land flow (`--no-land`, journaled as `land_skipped`), as its work then did not reach the base.
   A run finished with `--no-land` after its land flow wrote the base, such as one that parked at a step after its merge, completes its task.
   A unit run, also of `units.by: parent` or `label`, completes each task it landed, also from a kept lane and also when it failed or parked a task afterwards (`land_per: task`).
-  Once it completed, it also completes each task whose pass ended ok, so never one its `split` left out.
+  Once it completed, it also completes each task whose pass ended ok, so never one its `split` left out, nor one whose pass it lost with its removed lane ([The journal](#the-journal)).
   A unit run that passed a task itself is overtaken for it only by a completion after that pass, as the newer pass has yet to reach the base.
   A unit run you closed lands nothing more, so only a pass it landed counts for this: a completion that came before a pass it never landed overtakes it too.
   What a unit run completes counts when its wave run completes; a wave run that failed, was closed or skipped its land flow (`land_skipped`) brought nothing to the base.

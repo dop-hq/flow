@@ -575,8 +575,9 @@ class ContextMixin(EngineHost):
         and its module) `attempt.previous_findings`: the findings output the node's previous attempt
         in this run delivered, `[]` on its first attempt, and `attempt.full_prompt`: the absolute path
         of the prompt file the node last sent in full for this task, empty before the first, and
-        `attempt.start_head`: the lane's HEAD when the node first started since it last completed, so
-        an attempt that repeats an unfinished or failed one reads the HEAD from before it.
+        `attempt.start_head`: the lane's HEAD when the node first started since it last completed or
+        lost that start with a removed lane (`start_dropped`), so an attempt that repeats an
+        unfinished or failed one reads the HEAD from before it.
         `reruns` are the failed attempts this one runs again: the previous attempt is the one
         before them. `lane_ws` is the lane when `ws` is a disposable copy of it: `diff` is read
         from the lane."""

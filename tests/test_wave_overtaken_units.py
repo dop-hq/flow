@@ -1571,3 +1571,7 @@ def test_run_hold_reads_each_journal_at_most_once_with_400_runs(
 
     assert run_hold(runs_dir, target, resume=True) is None
     assert reads <= total_runs
+
+    reads = 0
+    kept_lane_tasks(runs_dir)
+    assert reads <= total_runs

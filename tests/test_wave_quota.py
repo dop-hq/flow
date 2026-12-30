@@ -20,6 +20,7 @@ from dopflow.journal import (
     KeptLaneGoneEvent,
     PoolEndedEvent,
     RunCompletedEvent,
+    StartDroppedEvent,
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
@@ -261,3 +262,7 @@ def test_a_lane_removed_while_its_unit_run_is_held_is_seen_before_it_continues(t
     assert bool(clock.slept) == (slow_s < reset_in)
     assert {u.unit_id: u.landed_tasks for u in outcome.units} == {"S-1": ["S-1"], "P": ["T-2"]}
     assert [e.tasks for e in _events(outcome.events_path) if isinstance(e, KeptLaneGoneEvent)] == [["T-1"]]
+    # the session T-2 parked in wrote to the removed lane: T-2 goes on in a new one
+    assert harness.sessions()[-1] == ("T-2", None)
+    unit_run = _unit_runs(outcome)["P"]
+    assert [e.session_id for e in unit_run.read_events() if isinstance(e, StartDroppedEvent)] == ["s-T-2"]

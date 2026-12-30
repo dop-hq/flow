@@ -159,10 +159,11 @@ class AgentMixin(EngineHost):
 
         want_resume_session = (run.edge_sessions.pop(nkey, None) or mod.session) == "resume"
 
-        # what a restart of this attempt goes back to: a resumed attempt's is journaled
+        # what a restart of this attempt goes back to: a resumed attempt's is journaled, unless the
+        # lane it started on was removed
         start = (
             NodeStart(interrupted_rec.start_head, interrupted_rec.start_dirty, interrupted_rec.start_state)
-            if interrupted_rec is not None
+            if interrupted_rec is not None and not interrupted_rec.start_dropped
             else self._node_start(ws, mod, label=f"{journal.run_id}/{task.id}/{nid}-{attempt}-start")
         )
 
@@ -183,6 +184,8 @@ class AgentMixin(EngineHost):
         # or the earlier one a continued attempt asked for and no runner reported yet; none for a new one
         prev_session = live_sessions.get(nkey) if interrupted_rec is not None or want_resume_session else None
         prev_log = interrupted_rec.log_path if interrupted_rec is not None else None
+        # the work an attempt on a removed lane did, and its log tells of, is gone: nothing to hand over
+        hands_over = interrupted_rec is None or not interrupted_rec.start_dropped
 
         switch_mode: Literal["continue", "park", "takeover", "restart"] | None = None
         takeover_from: str | None = None
@@ -222,13 +225,14 @@ class AgentMixin(EngineHost):
                         route_req, nid=nid, task_id=task.id, journal=journal, fail_when_blocked=fail_when_blocked
                     )
                     resume_session_id = None
-                    prompt = _handover_prompt(
-                        prompt,
-                        old_harness=prev_route.harness,
-                        new_harness=route.harness,
-                        old_log_path=prev_log,
-                        reason="explicit --harness takeover",
-                    )
+                    if hands_over:
+                        prompt = _handover_prompt(
+                            prompt,
+                            old_harness=prev_route.harness,
+                            new_harness=route.harness,
+                            old_log_path=prev_log,
+                            reason="explicit --harness takeover",
+                        )
             elif prev_route is not None:
                 # Sticky harness rule (ADR-0001): never switch mid-session
                 switch_mode = "continue"
@@ -252,7 +256,7 @@ class AgentMixin(EngineHost):
                         switch_mode, new_route = switched
                         takeover_from = prev_route.harness
                         resume_session_id = None
-                        if switch_mode == "takeover":
+                        if switch_mode == "takeover" and hands_over:
                             prompt = _handover_prompt(
                                 prompt,
                                 old_harness=prev_route.harness,

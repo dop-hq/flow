@@ -438,7 +438,7 @@ def test_a_task_whose_wave_never_landed_stays_on_the_kept_lane_and_lands_with_it
 
 
 @pytest.mark.order_free
-def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_path: Path) -> None:
+def test_kept_lane_tasks_hold_the_passes_of_closed_unit_runs_and_skip_tasks_that_landed_since(tmp_path: Path) -> None:
     from dopflow.journal import EventJournal
     from dopflow.journal import RunStartedEvent as Started
 
@@ -458,8 +458,8 @@ def test_kept_lane_tasks_skip_closed_unit_runs_and_tasks_that_landed_since(tmp_p
             journal.append(RunCompletedEvent(run_id=name, ok=False, landed_tasks=completed))
         else:
             close_run(runs, name, reason="gone")
-    assert kept_lane_tasks(runs) == {"P": ["T-1"]}
-    assert kept_lane_tasks(runs, exclude_run="20261201-0001-aaaa") == {}
+    assert kept_lane_tasks(runs) == {"P": ["T-1", "T-9"]}
+    assert kept_lane_tasks(runs, exclude_run="20261201-0001-aaaa") == {"P": ["T-9"]}
 
 
 @pytest.mark.order_free
@@ -491,9 +491,9 @@ def test_kept_lane_counts_what_an_unended_unit_run_landed_once_its_wave_landed(
     met = _unit_lanes(runs).get("P", {})
 
     unlanded = [] if wave_end == "landed" else ["T-1"]
-    # a closed unit run keeps only what it landed on a wave lane that has not reached the base
-    expected = unlanded if closed else [*unlanded, "T-2"]
-    assert kept == ({"P": expected} if expected else {})
+    # closed or not: the lane carries every pass that has not reached the base
+    expected = [*unlanded, "T-2"]
+    assert kept == {"P": expected}
     assert sorted(met) == expected
 
 
