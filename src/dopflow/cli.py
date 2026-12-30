@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import select
@@ -1923,24 +1924,36 @@ def _soft_stop_on_interrupt(runs_dir: Path) -> Callable[[], bool]:
 
 async def _until_signal[T](coro: Coroutine[Any, Any, T], *, soft_stop: Callable[[], bool] | None = None) -> T | None:
     """Await `coro`; SIGINT, SIGTERM or a closed terminal (SIGHUP) cancels it and returns None. With
-    `soft_stop`, the first SIGINT calls it instead and cancels only when it returns False."""
+    `soft_stop`, the first SIGINT calls it instead and cancels only when it returns False. Each signal
+    that cancels is noted in `processes.cancelled_by`."""
     import asyncio
+
+    from dopflow.processes import cancelled_by
+
+    cancelled_by.clear()
     task = asyncio.ensure_future(coro)
     loop = asyncio.get_running_loop()
     interrupted = False
+
+    def cancel(sig: signal.Signals) -> None:
+        cancelled_by.add(sig)
+        task.cancel()
 
     def interrupt() -> None:
         nonlocal interrupted
         first, interrupted = not interrupted, True
         if not (first and soft_stop is not None and soft_stop()):
-            task.cancel()
+            cancel(signal.SIGINT)
 
-    handlers: dict[signal.Signals, Callable[[], object]] = {signal.SIGINT: interrupt, signal.SIGTERM: task.cancel}
+    handlers: dict[signal.Signals, Callable[[], object]] = {
+        signal.SIGINT: interrupt,
+        signal.SIGTERM: functools.partial(cancel, signal.SIGTERM),
+    }
     # node processes run in sessions of their own, so the terminal's hangup reaches only dopflow;
     # under nohup it stays ignored
     hangup: signal.Signals | None = getattr(signal, "SIGHUP", None)
     if hangup is not None and signal.getsignal(hangup) is not signal.SIG_IGN:
-        handlers[hangup] = task.cancel
+        handlers[hangup] = functools.partial(cancel, hangup)
     installed: list[signal.Signals] = []
     for sig, handler in handlers.items():
         try:
@@ -1957,6 +1970,7 @@ async def _until_signal[T](coro: Coroutine[Any, Any, T], *, soft_stop: Callable[
     finally:
         for sig in installed:
             loop.remove_signal_handler(sig)
+        cancelled_by.clear()
 
 
 def _print_pool_order(wf: WorkflowSpec, rules: Rules, board: list[Task], cli_order: PoolOrder | None) -> None:

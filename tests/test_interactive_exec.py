@@ -12,7 +12,9 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from pydantic import ValidationError
 from waits import BOUND_S, until
 
 from dopflow import processes
+from dopflow.cli import _until_signal
 from dopflow.engine import ExecResult, StepEngine, default_exec_runner
 from dopflow.journal import EventJournal, NodeFailedEvent, NodeSkippedEvent, NodeStartedEvent
 from dopflow.processes import end_process
@@ -285,6 +288,9 @@ def _looping(pid_file: Path, ticks: Path, *, first: str = ":") -> str:
     )
 
 
+# a grace no test waits out: what ends a command at once takes less than half of it
+_LONG_GRACE_S = 30.0
+
 linux_only = pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads /proc")
 
 
@@ -456,42 +462,68 @@ def _drain(fd: int) -> None:
             pass
 
 
-@linux_only
-@pytest.mark.usefixtures("offline_harness_clis")
-@pytest.mark.parametrize("how", ["stop-now", "sigterm"])
-def test_a_cancelled_dop_run_on_a_terminal_ends_its_interactive_command(
-    tmp_path: Path, command_pid: Path, how: str
-) -> None:
+@dataclass
+class _DopOnATerminal:
+    """A `dop run` of one interactive module on a pty of its own."""
+
+    tmp_path: Path
+    primary: int
+    shell: subprocess.Popen[bytes]
+
+    @property
+    def runs(self) -> Path:
+        return self.tmp_path / "runs"
+
+    def press_ctrl_c(self) -> None:
+        os.write(self.primary, b"\x03")
+
+    def exit_status(self) -> int:
+        """The exit status of `dop run`, once it has one."""
+        status = self.tmp_path / "status"
+        asyncio.run(until(status.exists, "dop run to exit"))
+        return int(status.read_text())
+
+
+@contextlib.contextmanager
+def _dop_run_on_a_terminal(
+    tmp_path: Path, cmd: str, *, mode: str = "only", grace_s: float | None = None
+) -> Iterator[_DopOnATerminal]:
+    """Run `cmd` as the interactive module of `dop run`, in `mode` `only` (one task), `scheduler` or
+    `wave` (a pool); `grace_s` replaces the grace of a process dopflow ends."""
     pty = pytest.importorskip("pty")
-    ticks, dop_pid, signalled, status = (tmp_path / n for n in ("ticks", "dop.pid", "signalled", "status"))
-    # dop is the parent of the command's shell; the handler tells dopflow's SIGTERM from any other end
-    terminated = tmp_path / "terminated"
-    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), sys.exit())"
-    cmd = f"echo $PPID > {dop_pid}; {_program(tmp_path, command_pid, first=f'signal.signal(signal.SIGTERM, {note})')}"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "base"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
     workflow = tmp_path / "workflow.yaml"
     module = {"type": "exec", "cmd": cmd, "interactive": True}
-    workflow.write_text(
-        yaml.safe_dump(
-            {
-                "name": "interactive-cancel",
-                "entry": "build",
-                "tasks": {"provider": "yaml"},
-                "modules": {"ask": module},
-                "flows": {"build": [{"use": "ask"}]},
-            }
-        ),
-        encoding="utf-8",
-    )
+    spec: dict[str, Any] = {
+        "name": "interactive-cancel",
+        "entry": "build",
+        "tasks": {"provider": "yaml"},
+        "modules": {"ask": module},
+        "flows": {"build": [{"use": "ask"}]},
+    }
+    if mode == "wave":
+        spec["entry"], spec["scheduler"] = "main", {"land": "land"}
+        spec["modules"]["merge"] = {"type": "exec", "cmd": "true"}
+        spec["flows"]["main"] = [{"id": "lanes", "type": "pool", "items": "wave.units", "run": "build"}]
+        spec["flows"]["land"] = [{"use": "merge"}]
+    workflow.write_text(yaml.safe_dump(spec), encoding="utf-8")
     tasks = tmp_path / "tasks.yaml"
     tasks.write_text(yaml.safe_dump({"tasks": [{"id": "T-1", "title": "T-1", "status": "ready"}]}), encoding="utf-8")
     policy = tmp_path / "policy.yaml"
     policy.write_text(yaml.safe_dump({"accounts": {"acct": {"harness": "claude"}}}), encoding="utf-8")
-    runs = tmp_path / "runs"
-    dop = [sys.executable, "-P", "-m", "dopflow", "run", str(workflow), "--tasks", str(tasks)]
-    dop += ["--repo", str(tmp_path), "--runs-dir", str(runs), "--policy", str(policy)]
+    interpreter = [sys.executable, "-P", "-m", "dopflow"]
+    if grace_s is not None:
+        patched = f"import dopflow.processes as p; p.GRACE_S = {grace_s}; from dopflow.cli import app; app()"
+        interpreter = [sys.executable, "-P", "-c", patched]
+    dop = [*interpreter, "run", str(workflow), "--tasks", str(tasks), *(["--only", "T-1"] if mode == "only" else [])]
+    dop += ["--repo", str(repo), "--runs-dir", str(tmp_path / "runs"), "--policy", str(policy)]
     # the shell that starts dop shares its process group, notes every signal it receives and stays, as an
     # operator's shell does: the end of the session's leader would hang up whatever still runs
-    release = tmp_path / "release"
+    signalled, status, release = (tmp_path / n for n in ("signalled", "status", "release"))
     script = (
         f"trap 'echo signal >> {signalled}' INT TERM HUP; {shlex.join(dop)}; echo $? > {status}.tmp; "
         f"mv {status}.tmp {status}; while [ ! -e {release} ]; do sleep 0.05; done"
@@ -500,22 +532,27 @@ def test_a_cancelled_dop_run_on_a_terminal_ends_its_interactive_command(
     primary, secondary = pty.openpty()
     # a session leader takes the terminal it opens as its controlling one
     script = f"exec <>{os.ttyname(secondary)} >&0 2>&0; {script}"
-    shell = subprocess.Popen(["/bin/sh", "-c", script], cwd=tmp_path, start_new_session=True)
+    # a suite run as a background job or under nohup inherits ignored signals, which a terminal's shell
+    # does not
+    inherited = {
+        signal.SIGINT: signal.signal(signal.SIGINT, signal.default_int_handler),
+        signal.SIGQUIT: signal.signal(signal.SIGQUIT, signal.SIG_DFL),
+        signal.SIGHUP: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+    }
+    try:
+        shell = subprocess.Popen(["/bin/sh", "-c", script], cwd=tmp_path, start_new_session=True)
+    finally:
+        for sig, handler in inherited.items():
+            signal.signal(sig, handler)
     reader = threading.Thread(target=_drain, args=(primary,), daemon=True)
     reader.start()
     try:
-        asyncio.run(until(lambda: ticks.exists() or shell.poll() is not None, "the interactive command"))
+        ticks = tmp_path / "ticks"
+        asyncio.run(until(lambda: ticks.exists() or status.exists() or shell.poll() is not None, "the command"))
         os.close(secondary)  # the shell holds it now, so the primary end reads its end with the last process
         secondary = -1
-        assert shell.poll() is None, "dop run ended before the cancel"
-        if how == "sigterm":
-            os.kill(int(dop_pid.read_text()), signal.SIGTERM)
-        else:
-            stop = [sys.executable, "-P", "-m", "dopflow", "stop", "--now", "--runs-dir", str(runs)]
-            subprocess.run(stop, check=True, cwd=tmp_path, capture_output=True, timeout=BOUND_S)
-        asyncio.run(until(status.exists, "dop run to exit"))
-        assert _ended(int(command_pid.read_text()))
-        assert terminated.exists()
+        assert shell.poll() is None and not status.exists(), "dop run ended before the cancel"
+        yield _DopOnATerminal(tmp_path, primary, shell)
         release.touch()
         shell.wait(timeout=BOUND_S)
     finally:
@@ -527,7 +564,227 @@ def test_a_cancelled_dop_run_on_a_terminal_ends_its_interactive_command(
         reader.join(timeout=BOUND_S)
         os.close(primary)
 
-    assert not signalled.exists()
-    events = [json.loads(line) for line in next(runs.glob("*/events.jsonl")).read_text().splitlines()]
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize("how", ["stop-now", "sigterm", "sighup"])
+def test_a_cancelled_dop_run_on_a_terminal_ends_its_interactive_command(
+    tmp_path: Path, command_pid: Path, how: str
+) -> None:
+    dop_pid = tmp_path / "dop.pid"
+    # dop is the parent of the command's shell; the handler tells dopflow's SIGTERM from any other end
+    terminated = tmp_path / "terminated"
+    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), sys.exit())"
+    cmd = f"echo $PPID > {dop_pid}; {_program(tmp_path, command_pid, first=f'signal.signal(signal.SIGTERM, {note})')}"
+
+    with _dop_run_on_a_terminal(tmp_path, cmd, mode="scheduler", grace_s=_LONG_GRACE_S) as dop:
+        sent = time.monotonic()
+        if how == "stop-now":
+            stop = [sys.executable, "-P", "-m", "dopflow", "stop", "--now", "--runs-dir", str(dop.runs)]
+            subprocess.run(stop, check=True, cwd=tmp_path, capture_output=True, timeout=BOUND_S)
+        else:
+            os.kill(int(dop_pid.read_text()), signal.SIGTERM if how == "sigterm" else signal.SIGHUP)
+        dop.exit_status()
+        assert time.monotonic() - sent < _LONG_GRACE_S / 2
+        assert _ended(int(command_pid.read_text()))
+        assert terminated.exists()
+
+    assert not (tmp_path / "signalled").exists()
+    events = [json.loads(line) for line in next(dop.runs.glob("*/events.jsonl")).read_text().splitlines()]
     (started,) = [e for e in events if e["event"] == "node_started"]
     assert started["stdin"] == "terminal"
+
+
+def _cleaning_program(tmp_path: Path, pid_file: Path, *, ctrl_cs: int = 1) -> str:
+    """The command line of a program that handles SIGINT and has no SIGTERM handler: the Ctrl-C number
+    `ctrl_cs` starts a clean-up of 1 s, after which it logs `cleaned` and exits."""
+    path = tmp_path / "clean.py"
+    path.write_text(
+        "import os, signal, time\n"
+        f"def log(word): open({str(tmp_path / 'log')!r}, 'a').write(word + ' ')\n"
+        "seen = 0\n"
+        "def interrupted(*_):\n"
+        "    global seen\n"
+        "    seen += 1\n"
+        "    log('sigint')\n"
+        # a handler, not KeyboardInterrupt: the next Ctrl-C may arrive at any instruction
+        "signal.signal(signal.SIGINT, interrupted)\n"
+        f"open({str(pid_file) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
+        f"os.rename({str(pid_file) + '.tmp'!r}, {str(pid_file)!r})\n"
+        f"while seen < {ctrl_cs}:\n"
+        f"    open({str(tmp_path / 'ticks')!r}, 'a').write('.')\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(1)\n"
+        "log('cleaned')\n",
+        encoding="utf-8",
+    )
+    return shlex.join([sys.executable, str(path)])
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize("shape", ["{program}", "true && {program}", "{program}; true"], ids=["plain", "after", "before"])
+def test_a_command_cleans_up_after_a_ctrl_c_and_dop_exits_after_it(
+    tmp_path: Path, command_pid: Path, shape: str
+) -> None:
+    with _dop_run_on_a_terminal(tmp_path, shape.format(program=_cleaning_program(tmp_path, command_pid))) as dop:
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert (tmp_path / "log").read_text() == "sigint cleaned "
+        assert _ended(int(command_pid.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+@pytest.mark.parametrize("mode", ["scheduler", "wave"])
+def test_a_command_cleans_up_after_the_second_ctrl_c(tmp_path: Path, command_pid: Path, mode: str) -> None:
+    program = _cleaning_program(tmp_path, command_pid, ctrl_cs=2)
+    with _dop_run_on_a_terminal(tmp_path, program, mode=mode) as dop:
+        dop.press_ctrl_c()
+        log, stops = tmp_path / "log", dop.runs / "stops.jsonl"
+        asyncio.run(until(lambda: log.exists() and stops.exists(), "the soft stop"))
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert log.read_text() == "sigint sigint cleaned "
+        assert _ended(int(command_pid.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+def test_a_background_job_does_not_hold_dop_after_the_command_has_cleaned_up(
+    tmp_path: Path, command_pid: Path
+) -> None:
+    job = tmp_path / "job.pid"
+    cmd = f"sleep 300 & echo $! > {job}; {_cleaning_program(tmp_path, command_pid)}"
+    with _dop_run_on_a_terminal(tmp_path, cmd, grace_s=_LONG_GRACE_S) as dop:
+        pressed = time.monotonic()
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert time.monotonic() - pressed < _LONG_GRACE_S / 2
+        assert (tmp_path / "log").read_text() == "sigint cleaned "
+        assert _ended(int(job.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+def test_a_clean_up_that_ignores_further_ctrl_cs_finishes_after_its_parent_exited(
+    tmp_path: Path, command_pid: Path
+) -> None:
+    log, child, parent = tmp_path / "log", tmp_path / "child.py", tmp_path / "parent.py"
+    child.write_text(
+        "import os, signal, sys, time\n"
+        f"def log(word): open({str(log)!r}, 'a').write(word + ' ')\n"
+        "def clean(*_):\n"
+        "    signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "    log('sigint')\n"
+        "    time.sleep(1.5)\n"
+        "    log('cleaned')\n"
+        "    sys.exit()\n"
+        "signal.signal(signal.SIGINT, clean)\n"
+        f"open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
+        f"os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
+        "while True:\n"
+        f"    open({str(tmp_path / 'ticks')!r}, 'a').write('.')\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    # exits on the Ctrl-C while its child still cleans up, and the command's shell with it
+    parent.write_text(
+        "import signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit()))\n"
+        f"subprocess.Popen([sys.executable, {str(child)!r}])\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    with _dop_run_on_a_terminal(tmp_path, shlex.join([sys.executable, str(parent)])) as dop:
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        assert log.read_text() == "sigint cleaned "
+        assert _ended(int(command_pid.read_text()))
+
+
+@linux_only
+@pytest.mark.usefixtures("offline_harness_clis")
+def test_a_command_that_ignores_a_ctrl_c_is_ended_after_the_grace(tmp_path: Path, command_pid: Path) -> None:
+    terminated = tmp_path / "terminated"
+    ignore = (
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+        f"signal.signal(signal.SIGTERM, lambda *_: open({str(terminated)!r}, 'a').write(str(time.monotonic()) + ' '))"
+    )
+    grace_s = 1.0
+    with _dop_run_on_a_terminal(tmp_path, _program(tmp_path, command_pid, first=ignore), grace_s=grace_s) as dop:
+        pressed = time.monotonic()
+        dop.press_ctrl_c()
+        assert dop.exit_status() == 130
+        # it outlives SIGTERM, so SIGKILL ends it a second grace later
+        assert _ended(int(command_pid.read_text()))
+        (term,) = [float(t) for t in terminated.read_text().split()]
+        assert term - pressed >= grace_s
+        assert time.monotonic() - term >= grace_s
+
+
+@linux_only
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["sigterm", "sighup"])
+@pytest.mark.parametrize("after_a_ctrl_c", [False, True], ids=["alone", "after-a-ctrl-c"])
+def test_sigterm_and_sighup_end_an_interactive_command_at_once(
+    tmp_path: Path, command_pid: Path, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals, after_a_ctrl_c: bool
+) -> None:
+    monkeypatch.setattr(processes, "GRACE_S", _LONG_GRACE_S)
+    terminated = tmp_path / "terminated"
+    note = f"lambda *_: (open({str(terminated)!r}, 'w').close(), sys.exit())"
+    script = _program(tmp_path, command_pid, first=f"signal.signal(signal.SIGTERM, {note})")
+
+    async def lanes() -> None:
+        # as a scheduler's lanes: a further cancel of the run does not reach them
+        async with asyncio.TaskGroup() as group:
+            group.create_task(default_exec_runner(script, tmp_path, {}, interactive=True))
+
+    async def run() -> None:
+        job = asyncio.ensure_future(_until_signal(lanes()))
+        await until(command_pid.exists, "the program of the command")
+        if after_a_ctrl_c:  # sent to dopflow alone: the program runs on through the grace
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(0.3)
+            assert not job.done() and not terminated.exists()
+        sent = time.monotonic()
+        os.kill(os.getpid(), sig)
+        assert await job is None
+        # timed: a cancel at a timeout would be swallowed, and the SIGTERM comes after any grace
+        assert time.monotonic() - sent < _LONG_GRACE_S / 2
+        assert terminated.exists() and _ended(int(command_pid.read_text()))
+
+    previous = signal.signal(signal.SIGHUP, signal.SIG_DFL)  # under nohup it is ignored and stays so
+    try:
+        asyncio.run(run())
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
+@linux_only
+def test_a_cancel_ends_a_program_whose_main_thread_has_exited(tmp_path: Path, command_pid: Path) -> None:
+    program = _program(
+        tmp_path,
+        command_pid,
+        first=(
+            "import ctypes, threading\n"
+            "def stay():\n"
+            "    while open('/proc/self/stat').read().rsplit(')', 1)[1].split()[0] != 'Z':\n"
+            "        time.sleep(0.01)\n"
+            f"    open({str(command_pid) + '.tmp'!r}, 'w').write(str(os.getpid()))\n"
+            f"    os.rename({str(command_pid) + '.tmp'!r}, {str(command_pid)!r})\n"
+            "    time.sleep(600)\n"
+            "threading.Thread(target=stay).start()\n"
+            "ctypes.CDLL(None).pthread_exit(None)"
+        ),
+    )
+
+    async def run() -> None:
+        job = asyncio.ensure_future(default_exec_runner(f"{program}; true", tmp_path, {}, interactive=True))
+        await until(command_pid.exists, "the end of the program's main thread")
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert len(list(Path(f"/proc/{command_pid.read_text()}/task").glob("*"))) <= 1  # no thread is left
+
+    asyncio.run(run())

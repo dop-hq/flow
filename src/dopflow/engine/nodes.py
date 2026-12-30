@@ -94,7 +94,8 @@ async def default_exec_runner(
     A captured command runs in a process group of its own, which ends when the command does or is
     cancelled: what it left running is ended, and the streams hold what was written until then.
     An interactive command stays in dopflow's process group: a cancel ends the command and every
-    process running below it, and one whose parent has exited runs on, as when the command does."""
+    process running below it, after a Ctrl-C once they had the grace to end by themselves, and one
+    whose parent has exited runs on, as when the command does."""
     stream = None if interactive else asyncio.subprocess.PIPE
     start = asyncio.create_subprocess_shell(
         cmd,

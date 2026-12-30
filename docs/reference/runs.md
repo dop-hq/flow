@@ -582,7 +582,8 @@ stateDiagram-v2
 
 Runners and `exec` commands run in a session of their own, so a Ctrl-C reaches dopflow only.
 The processes they start end with them ([Node processes](#node-processes)).
-An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-C as well; a cancel ends it too ([Node processes](#node-processes)).
+An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-C as well.
+A cancel ends it too, after a Ctrl-C only once it had 10 s to end by itself ([Node processes](#node-processes)).
 
 ## Node processes
 
@@ -601,9 +602,35 @@ dopflow sends it SIGTERM, then SIGKILL, when:
 The node keeps the exit code of the runner or command and the output written until then.
 A process that moved into a session of its own (`setsid`) is outside the group and runs on; dopflow stops reading its output after 1 s.
 An `interactive` `exec` command on the terminal is in dopflow's process group, since it needs the terminal's session, and dopflow never signals that group.
-When dopflow cancels the node, it sends SIGTERM to the command, which is the shell that runs `cmd` and every process running below it, then SIGKILL to those that still run 10 s later, and the run ends only after they have exited.
+When dopflow cancels the node, it ends the command, which is the shell that runs `cmd` and every process running below it, and the run ends only after they have exited:
+
+```mermaid
+flowchart LR
+    CANCEL["node cancelled"] -->|"Ctrl-C"| WAIT["command ends by itself<br/>up to 10 s"]
+    CANCEL -->|"SIGTERM, closed terminal, dop stop --now"| TERM["SIGTERM"]
+    WAIT -->|"still runs, or SIGTERM to dopflow"| TERM
+    WAIT -->|"only background jobs left"| TERM
+    WAIT -->|"exited"| ENDED["run ends"]
+    TERM -->|"exited"| ENDED
+    TERM -->|"still runs after 10 s"| KILL["SIGKILL"]
+    KILL --> ENDED
+```
+
+- After a Ctrl-C, which the command got itself, dopflow first gives it 10 s to end, so a program that handles `SIGINT` can finish its clean-up.
+  When all of the command ends in that time, dopflow sends it no signal, and the run ends then.
+  A `SIGINT` sent to dopflow alone counts as a Ctrl-C.
+- `dop stop --now`, SIGTERM and a closed terminal send SIGTERM at once, also during those 10 s and after an earlier Ctrl-C.
+- A further Ctrl-C goes to the command as well, and may make dopflow send SIGTERM at once.
+- A process that still runs 10 s after SIGTERM gets SIGKILL.
+
+The 10 s after a Ctrl-C are for the shell of `cmd` and every process below it at the cancel.
+A background job ignores the Ctrl-C, since a shell without job control starts it with `SIGINT` and `SIGQUIT` ignored.
+Once the shell of `cmd` has exited and only processes that ignore both are left, dopflow sends them SIGTERM without waiting further.
+A clean-up that ignores only `SIGINT`, to guard itself against a further Ctrl-C, keeps its 10 s.
+Without `/proc` dopflow cannot tell what a process ignores, so a background job below the command makes it wait the full 10 s.
+A shell that dies from the Ctrl-C while its program still runs, as one does while it `wait`s for a `&` job, leaves that program without its parent, so it runs on.
 A cancel that arrives while the command starts takes effect once it has started.
-A process whose parent has exited is no longer below the command and runs on, after a cancel as after the command's own exit: `sh -c 'server &'` leaves `server` running.
+A process whose parent exited before the cancel is no longer below the command and runs on, as it does after the command's own exit: `sh -c 'server &'` leaves `server` running.
 A closed terminal hangs up the shell as well as the program it runs, so a program that ignores the hangup loses its parent and runs on.
 A process that dopflow may not signal, such as one that runs as another user, runs on too: dopflow names its pid in a warning after the grace and ends the run.
 
