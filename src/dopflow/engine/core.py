@@ -932,7 +932,8 @@ class StepEngine(
             if records and not any(ev.ok for ev in records):
                 board_failed.append((item, f"{item.task_id}: board transition parked failed: {records[-1].error}"))
 
-        if ok and unit is None and land is None and (skipped := self.workflow.scheduler.land) is not None:
+        skipped = self.workflow.scheduler.land if ok and unit is None and land is None else None
+        if skipped is not None and not self._land_reached_base(journal.read_events()):
             # the task did not reach the base, so this run overtakes no other one
             reason = f"--no-land: the land flow '{skipped}' is skipped"
             journal.append(LandSkippedEvent(flow=skipped, reason=reason))

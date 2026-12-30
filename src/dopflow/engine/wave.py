@@ -814,10 +814,10 @@ class WaveMixin(EngineHost):
                     ws = run.ws
                 await self._run_flow(run, flow_name=flow_name)
                 landed = flow_name == land
-            if not self.land and self.workflow.scheduler.land:
+            skipped = None if self.land else self.workflow.scheduler.land
+            if skipped is not None and not self._land_reached_base(journal.read_events()):
                 # journaled only: the wave lane holds the units' work, so it stays (`land_skipped`)
-                flow_name = self.workflow.scheduler.land
-                journal.append(LandSkippedEvent(flow=flow_name, reason=f"--no-land: the land flow '{flow_name}' is skipped"))
+                journal.append(LandSkippedEvent(flow=skipped, reason=f"--no-land: the land flow '{skipped}' is skipped"))
         except _FlowFailure as exc:
             ok, error = False, str(exc)
         except _TaskParked as exc:

@@ -3556,8 +3556,9 @@ def finished_since_start(
     When that other run started does not matter: what counts is when it brought the task to the
     base. A completion before the run of `journal` started does not count, so it does not overtake a
     run of a reopened task, and for a task whose pass that run ended ok itself, only a completion
-    after that pass does. A run outside a wave that completed has completed its own task, at the
-    time it completed, unless it skipped its land flow (`land_skipped`). A unit run completes tasks,
+    after that pass does; of a closed run, which lands nothing more, only a landed pass counts
+    here. A run outside a wave that completed has completed its own task, at the time it completed,
+    unless it skipped its land flow (`land_skipped`). A unit run completes tasks,
     whatever the id of its unit: those it landed, also from a kept lane and also
     when it failed or parked afterwards, and once it completed those whose pass ended ok, so never a
     task its `split` left out. A unit run its wave ended without, one a person closed or one left
@@ -3572,9 +3573,10 @@ def finished_since_start(
     if since is not None:
         after = max(after, datetime.fromisoformat(since))
     wanted = set(tasks)
+    closed = reconstruct_state(events).status == "closed"  # lands nothing more
     passed_at: dict[str, datetime] = {}  # its own passes, each at its first journaling
     for ev in events:
-        if isinstance(ev, PassEndedEvent):
+        if isinstance(ev, PassEndedEvent) and (ev.landed or not closed):
             passed_at.setdefault(ev.task_id, datetime.fromisoformat(ev.ts))
     reached = functools.cache(lambda wave_run: _reached_base(runs_dir, wave_run))
     completions: list[tuple[datetime, str, list[str]]] = []

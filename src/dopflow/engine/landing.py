@@ -18,9 +18,11 @@ from dopflow.journal import (
     AttemptCommentEvent,
     BoardTransitionEvent,
     EventJournal,
+    JournalEvent,
     LandedDirtyEvent,
     LaneCommitsLeftOutEvent,
     LaneReleaseEvent,
+    NodeCompletedEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
     NotifierFailedEvent,
@@ -214,6 +216,34 @@ class LandingMixin(EngineHost):
             return tip
         except Exception:  # noqa: BLE001 - re-anchoring is best effort and must not fail the run
             return None
+
+    def _land_reached_base(self, events: list[JournalEvent]) -> bool:
+        """Whether the land flow of the run of `events` wrote the base in a start so far: one of its
+        `base-write` nodes moved the base's HEAD, or all that have to run completed. Those are the
+        ones that started, and the ones the land flow or a subflow of it runs without a `when`."""
+        land = self.workflow.scheduler.land
+        assert land is not None
+        flows = set(self.workflow.flows_of(land))
+        completed: dict[str, bool] = {}  # per `base-write` node of the land flow, its latest attempt
+        for ev in events:
+            if isinstance(ev, NodeStartedEvent) and ev.access == "base-write" and ev.flow in flows:
+                completed[ev.node_id] = False
+            elif isinstance(ev, NodeCompletedEvent) and ev.node_id in completed:
+                if ev.base_head is not None:
+                    return True
+                completed[ev.node_id] = True
+        required: set[str] = set()
+        walk = [land]
+        while walk:
+            flow = walk.pop()
+            for step in self.workflow.flows[flow]:
+                if step.when is not None:
+                    continue
+                if step.type == "subflow" and step.run is not None:
+                    walk.append(step.run)
+                elif step.use is not None and self.workflow.modules[step.use].access == "base-write":
+                    required.add(f"{flow}/{step.step_id}")
+        return bool(completed) and all(completed.values()) and required <= completed.keys()
 
     def _notify_round_started(self, journal: EventJournal, units: list[str]) -> None:
         self._guarded_notify(journal, lambda: [RoundStarted(round_id=journal.run_id, units=units)])

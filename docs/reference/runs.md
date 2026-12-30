@@ -172,6 +172,9 @@ A held unit whose reset comes within the wait later journals `unit_run_parked` a
 A parked unit run has not ended: it journals `unit_run_parked` instead of `unit_run_ended`, and `unit_run_ended` once the continued run ends.
 A wave run that skips its land flow, because no unit landed or because of `--no-land`, journals `land_skipped` (`flow`, `reason`).
 A run outside a wave journals it too when it ends ok under `--no-land` and its workflow has a land flow.
+Neither journals it for `--no-land` when its land flow wrote the base in an earlier start: the work is on the base then, whatever the last start was told.
+The land flow wrote the base when one of its `base-write` nodes moved the base's `HEAD`.
+It wrote it too when at least one `base-write` node of it ran and every one that has to run completed: those that started, and those the land flow or a subflow of it runs without a `when`.
 A unit run that leaves commits of other work out of its kept lane journals `lane_commits_left_out` (`lane`, `commits`, `refs`, the refs that keep the lane as it stood) before its first node ([scheduler.md](scheduler.md#kept-unit-lanes)).
 A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`, `met_dod`) for each task of a pass that ended ok, and its `run_completed` lists `landed_tasks`, the tasks the land flow landed.
 A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
@@ -522,9 +525,11 @@ Two rules hold a run of a workflow with `extends` back:
   When that other run started does not matter: what counts is when it brought the task to the base.
   A run of a task that was done before and set back to `ready` is therefore not overtaken by the earlier completion.
   A run outside a wave completes its task when it completes ok, unless it skipped its land flow (`--no-land`, journaled as `land_skipped`), as its work then did not reach the base.
+  A run finished with `--no-land` after its land flow wrote the base, such as one that parked at a step after its merge, completes its task.
   A unit run, also of `units.by: parent` or `label`, completes each task it landed, also from a kept lane and also when it failed or parked a task afterwards (`land_per: task`).
   Once it completed, it also completes each task whose pass ended ok, so never one its `split` left out.
   A unit run that passed a task itself is overtaken for it only by a completion after that pass, as the newer pass has yet to reach the base.
+  A unit run you closed lands nothing more, so only a pass it landed counts for this: a completion that came before a pass it never landed overtakes it too.
   What a unit run completes counts when its wave run completes; a wave run that failed, was closed or skipped its land flow (`land_skipped`) brought nothing to the base.
   A unit run you closed completes the tasks whose pass landed (`land_per: task`), with those of the kept lane its landings carried along.
   So does a unit run its wave left open ([Units that other runs completed](#units-that-other-runs-completed)).
