@@ -84,6 +84,9 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A cancel, such as `dop stop --now` or SIGTERM, ends a running `interactive` `exec` command and every process running below it with SIGTERM, then SIGKILL 10 s later, before the run ends; a process whose parent has exited runs on.
+  Migration: none for workflows and journals.
+
 - A scheduler and `dop run --only` leave an interrupted unit run of a wave to its wave run, where they took it up outside the wave.
   Migration: none for workflows and journals.
 

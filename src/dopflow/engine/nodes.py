@@ -43,7 +43,13 @@ from dopflow.journal import (
     node_key,
 )
 from dopflow.lane_env import lane_environment
-from dopflow.processes import read_into, read_until_exit, start_group
+from dopflow.processes import (
+    read_into,
+    read_until_exit,
+    start_group,
+    start_in_dop_group,
+    wait_or_end,
+)
 from dopflow.protocols import SandboxProvider, Task, Workspace
 from dopflow.sandboxes import (
     NO_SANDBOX,
@@ -99,7 +105,9 @@ async def default_exec_runner(
     stdin, stdout and stderr instead, so its streams come back empty.
 
     A captured command runs in a process group of its own, which ends when the command does or is
-    cancelled: what it left running is ended, and the streams hold what was written until then."""
+    cancelled: what it left running is ended, and the streams hold what was written until then.
+    An interactive command stays in dopflow's process group: a cancel ends the command and every
+    process running below it, and one whose parent has exited runs on, as when the command does."""
     stream = None if interactive else asyncio.subprocess.PIPE
     start = asyncio.create_subprocess_shell(
         cmd,
@@ -110,10 +118,10 @@ async def default_exec_runner(
         stderr=stream,
         start_new_session=not interactive,  # an interactive command needs the terminal's session
     )
-    proc = await (start if interactive else start_group(start))
+    proc = await (start_in_dop_group(start) if interactive else start_group(start))
     out, err = bytearray(), bytearray()
     if interactive:
-        await proc.wait()
+        await wait_or_end(proc)
     else:
         assert proc.stdout is not None and proc.stderr is not None
         await read_until_exit(

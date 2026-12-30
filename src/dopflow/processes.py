@@ -1,7 +1,9 @@
 """Processes dopflow starts and signals.
 
-Each node process runs in a session of its own, so a Ctrl-C in dopflow's terminal reaches dopflow
-and not the running runners and commands; dopflow ends each one with its children. A wave or
+Each runner and captured command runs in a session of its own, so a Ctrl-C in dopflow's terminal
+reaches dopflow and not them; dopflow ends each one with its children. An interactive command needs
+the terminal and stays in dopflow's process group, so dopflow signals the processes of its tree one
+by one and never that group. A wave or
 scheduler records its `process_identity` in `scheduler.json`, so `dop stop --now` never signals a
 process that took over its pid after a crash."""
 
@@ -9,12 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import signal
 import subprocess
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
+
+_PROC = Path("/proc")
 
 
 def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
@@ -22,6 +29,12 @@ def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, sig)
 
+
+GRACE_S = 10.0
+"""How long a process dopflow ends has between SIGTERM and SIGKILL."""
+
+KILL_WAIT_S = 1.0
+"""How long a killed process is awaited; one that still runs then is one dopflow cannot end."""
 
 DRAIN_S = 1.0
 """How long output is still read after a process group was ended: only a process that left the group
@@ -34,7 +47,7 @@ async def _wait_for_exit(proc: asyncio.subprocess.Process) -> None:
         await asyncio.sleep(0.02)
 
 
-async def end_process_group(proc: asyncio.subprocess.Process, *, grace_s: float = 10) -> None:
+async def end_process_group(proc: asyncio.subprocess.Process, *, grace_s: float = GRACE_S) -> None:
     """End `proc`, started with `start_new_session=True`, and its children: SIGTERM, then SIGKILL
     for what still runs when `proc` ended, `grace_s` passed or the wait itself was cancelled."""
     _signal_group(proc, signal.SIGTERM)
@@ -46,13 +59,103 @@ async def end_process_group(proc: asyncio.subprocess.Process, *, grace_s: float 
         _signal_group(proc, signal.SIGKILL)
 
 
-async def start_group(
-    start: Coroutine[Any, Any, asyncio.subprocess.Process],
-) -> asyncio.subprocess.Process:
-    """Await `start`, which starts a process with `start_new_session=True`.
+def _process_table(pids: Iterable[int] | None = None) -> dict[int, tuple[int, bool, str]]:
+    """`(parent pid, whether it runs, start time)` by pid, of `pids` or of every process. Where there
+    is no `/proc`, `ps` lists every process and no start time."""
+    if not (_PROC / "self/stat").exists():
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,state="], capture_output=True, text=True, check=False)
+        rows = (line.split() for line in ps.stdout.splitlines())
+        return {int(row[0]): (int(row[1]), not row[2].startswith("Z"), "") for row in rows}
+    if pids is None:
+        pids = [int(name) for name in os.listdir(_PROC) if name.isdigit()]
+    table = {}
+    for pid in pids:
+        try:
+            stat = (_PROC / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        fields = stat.rpartition(")")[2].split()  # the command name before it may hold spaces
+        table[pid] = (int(fields[1]), fields[0] != "Z", fields[19])
+    return table
 
-    The process runs before `start` returns, while its pipes are still being connected, so a cancel
-    that arrives then waits for the handle, ends the whole process group and is raised after it."""
+
+def _running(members: dict[int, str]) -> dict[int, str]:
+    """The processes of `members`, start time by pid, that still run; a later process with the pid of
+    one has another start time."""
+    table = _process_table(members)
+    return {pid: start for pid, start in members.items() if pid in table and table[pid][1:] == (True, start)}
+
+
+def _send(pids: Iterable[int], sig: signal.Signals) -> None:
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, sig)
+
+
+def _signal_tree(members: dict[int, str], sig: signal.Signals) -> dict[int, str]:
+    """Send `sig` to the running processes of `members` and to all running below them, and return
+    those. Each is stopped while the tree is listed, so none starts a process unseen."""
+    tree = _running(members)
+    found = dict(tree)
+    try:
+        for _ in range(100):  # one that dopflow cannot stop may go on starting processes
+            if not found:
+                break
+            _send(found, signal.SIGSTOP)
+            found = {
+                pid: start
+                for pid, (parent, running, start) in _process_table().items()
+                if running and parent in tree and pid not in tree
+            }
+            tree.update(found)
+        _send(tree, sig)
+    finally:
+        _send(tree, signal.SIGCONT)
+    return tree
+
+
+async def _wait_for_tree(proc: asyncio.subprocess.Process, members: dict[int, str]) -> None:
+    while proc.returncode is None or _running(members):
+        await asyncio.sleep(0.05)
+
+
+async def end_process(proc: asyncio.subprocess.Process, *, grace_s: float = GRACE_S) -> None:
+    """End `proc`, which shares dopflow's process group, with every process running below it, and no
+    other: SIGTERM, then SIGKILL for what still runs when `grace_s` passed or the wait itself was
+    cancelled. Returns once they have exited; one that dopflow cannot end is named in a warning. A
+    process whose parent has exited is no longer below `proc` and runs on."""
+    # an exited `proc` has no tree, and its pid may name another process by now
+    table = _process_table([proc.pid]) if proc.returncode is None else {}
+    members = _signal_tree({pid: start for pid, (_, _, start) in table.items() if pid == proc.pid}, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(_wait_for_tree(proc, members), timeout=grace_s)
+    except TimeoutError:
+        pass
+    finally:
+        members = _signal_tree(members, signal.SIGKILL)
+        try:
+            await asyncio.wait_for(_wait_for_tree(proc, members), timeout=KILL_WAIT_S)
+        except TimeoutError:
+            for pid in _running(members):
+                log.warning("could not end process %d of an interactive command; it keeps running", pid)
+
+
+async def wait_or_end(proc: asyncio.subprocess.Process) -> None:
+    """Wait until `proc`, which shares dopflow's process group and has no pipes, exits; a cancel
+    ends it and what runs below it (`end_process`) and is raised after that."""
+    try:
+        await proc.wait()
+    except asyncio.CancelledError:
+        await end_process(proc)
+        raise
+
+
+async def _start_or_end(
+    start: Coroutine[Any, Any, asyncio.subprocess.Process],
+    end: Callable[[asyncio.subprocess.Process], Coroutine[Any, Any, None]],
+) -> asyncio.subprocess.Process:
+    """Await `start`; a cancel that arrives meanwhile waits for the handle, calls `end` on it and is
+    raised after that."""
     starting = asyncio.ensure_future(start)
     try:
         return await asyncio.shield(starting)
@@ -61,12 +164,35 @@ async def start_group(
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait([starting])
         if not starting.cancelled() and starting.exception() is None:
-            proc = starting.result()
-            try:
-                await end_process_group(proc)
-            finally:
-                _close_pipes(proc)
+            await end(starting.result())
         raise
+
+
+async def _end_group_and_close(proc: asyncio.subprocess.Process) -> None:
+    try:
+        await end_process_group(proc)
+    finally:
+        _close_pipes(proc)
+
+
+async def start_group(
+    start: Coroutine[Any, Any, asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process:
+    """Await `start`, which starts a process with `start_new_session=True`.
+
+    The process runs before `start` returns, while its pipes are still being connected, so a cancel
+    that arrives then waits for the handle, ends the whole process group and is raised after it."""
+    return await _start_or_end(start, _end_group_and_close)
+
+
+async def start_in_dop_group(
+    start: Coroutine[Any, Any, asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process:
+    """Await `start`, which starts a process without pipes in dopflow's process group.
+
+    The process runs before `start` returns, so a cancel that arrives then waits for the handle,
+    ends the process and what runs below it (`end_process`) and is raised after that."""
+    return await _start_or_end(start, end_process)
 
 
 def _close_pipes(proc: asyncio.subprocess.Process) -> None:

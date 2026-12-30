@@ -555,11 +555,11 @@ stateDiagram-v2
 
 Runners and `exec` commands run in a session of their own, so a Ctrl-C reaches dopflow only.
 The processes they start end with them ([Node processes](#node-processes)).
-An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-C as well.
+An `interactive` `exec` command shares dopflow's terminal and receives the Ctrl-C as well; a cancel ends it too ([Node processes](#node-processes)).
 
 ## Node processes
 
-Each runner and each `exec` command leads a process group of its own, and the group ends with the node.
+Each runner and each `exec` command leads a process group of its own, and the group ends with the node; an `interactive` command on the terminal is the exception, described at the end of this section.
 An operating system error of a session or command, such as a runner that cannot be started or an argument list that is too long, ends the node with `node_failed`: its error names the size of the prompt or command, and the node's `on_fail` edge and the failure transition apply as for any failed node.
 An operating system error while dopflow sets the node up, such as a full disk or an unwritable temp directory, ends it the same way.
 The account of an agent node is free again for the next session.
@@ -573,7 +573,12 @@ dopflow sends it SIGTERM, then SIGKILL, when:
 
 The node keeps the exit code of the runner or command and the output written until then.
 A process that moved into a session of its own (`setsid`) is outside the group and runs on; dopflow stops reading its output after 1 s.
-An `interactive` `exec` command on the terminal is in dopflow's process group, so dopflow ends no processes it leaves running.
+An `interactive` `exec` command on the terminal is in dopflow's process group, since it needs the terminal's session, and dopflow never signals that group.
+When dopflow cancels the node, it sends SIGTERM to the command, which is the shell that runs `cmd` and every process running below it, then SIGKILL to those that still run 10 s later, and the run ends only after they have exited.
+A cancel that arrives while the command starts takes effect once it has started.
+A process whose parent has exited is no longer below the command and runs on, after a cancel as after the command's own exit: `sh -c 'server &'` leaves `server` running.
+A closed terminal hangs up the shell as well as the program it runs, so a program that ignores the hangup loses its parent and runs on.
+A process that dopflow may not signal, such as one that runs as another user, runs on too: dopflow names its pid in a warning after the grace and ends the run.
 
 ## dop close
 
