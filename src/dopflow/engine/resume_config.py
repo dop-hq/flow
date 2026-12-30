@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,15 @@ from dopflow.journal import (
     ConfigChange,
     EventJournal,
     JournalEvent,
+    NodeCompletedEvent,
+    NodeFailedEvent,
     NodeStartedEvent,
+    ParallelEndedEvent,
     ResumeChangesAcceptedEvent,
     RunStartedEvent,
+    UnitPlannedEvent,
     UnitRunStartedEvent,
     node_key,
-    reconstruct_state,
 )
 from dopflow.protocols import Task
 from dopflow.schema import ModuleSpec, WorkflowSpec
@@ -95,7 +99,8 @@ def workflow_nodes(workflow: WorkflowSpec, *, split: str | None = None) -> dict[
 
     With `split`, the module of a pool's unit plan, also `<flow>/split` of every flow: the unit run
     journals that node under its lead task's flow, which is the pool's flow or the flow of an
-    experiment arm, and the policy may name any flow for an arm."""
+    experiment arm, and the policy may name any flow for an arm. A `split` that names no module adds
+    no node."""
     nodes: dict[str, ModuleSpec | None] = {}
     for flow_name, steps in workflow.flows.items():
         step_ids = {s.step_id for s in steps}
@@ -113,9 +118,40 @@ def workflow_nodes(workflow: WorkflowSpec, *, split: str | None = None) -> dict[
                     nodes[f"{flow_name}/{step.step_id}__{edge.call}"] = workflow.modules[edge.call]
                 if edge.then and edge.then in workflow.modules and edge.then not in step_ids:
                     nodes[f"{flow_name}/{edge.then}"] = workflow.modules[edge.then]
-    if split is not None:
+    if split in workflow.modules:
         nodes.update({f"{flow_name}/split": workflow.modules[split] for flow_name in workflow.flows})
     return nodes
+
+
+def _pass_values(
+    events: list[JournalEvent], wave_outputs: dict[str, Any]
+) -> dict[str, tuple[dict[str, Any], list[str]]]:
+    """Per node key, what its pass held when the node whose fingerprint is compared started: the
+    outputs (`wave_outputs` and what the pass's own nodes delivered) and the IDs of the package."""
+    outputs: dict[str | None, dict[str, Any]] = {}
+    packages: dict[str, list[str]] = {}
+    # the split node belongs to no pass, and it ends before the run journals its plan
+    split_nid = next((ev.node_id for ev in events if isinstance(ev, UnitPlannedEvent)), None)
+    values: dict[str, tuple[dict[str, Any], list[str]]] = {}
+    fingerprinted: set[str] = set()
+    for ev in events:
+        if isinstance(ev, UnitPlannedEvent):
+            packages = {p.tasks[0]: list(p.tasks) for p in ev.packages}
+        elif isinstance(ev, NodeStartedEvent):
+            key = node_key(ev.node_id, ev.task_id)
+            if key not in values or key not in fingerprinted and ev.fingerprint is not None:
+                task_id = ev.task_id or ""
+                values[key] = (
+                    {**wave_outputs, **outputs.get(ev.task_id, {})},
+                    packages.get(task_id, [task_id]),
+                )
+                if ev.fingerprint is not None:
+                    fingerprinted.add(key)
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent) and ev.node_id != split_nid:
+            outputs.setdefault(ev.task_id, {}).update(ev.outputs)
+        elif isinstance(ev, ParallelEndedEvent):
+            outputs.setdefault(ev.task_id, {})[ev.into] = [m.model_dump() for m in ev.failed]
+    return values
 
 
 def diff_run_config(
@@ -130,9 +166,14 @@ def diff_run_config(
     dopflow_commit: str | None = None,
     cwd: Path | None = None,
     task: Task | None = None,
+    read_task: Callable[[str], Task] | None = None,
 ) -> list[ConfigChange]:
     """Configuration differences between the interrupted run's first `run_started` and journaled
-    node fingerprints, and the configuration at this resume."""
+    node fingerprints, and the configuration at this resume.
+
+    A templated prompt path renders with the node's own task, package and outputs and the run's unit.
+    `task` is the run's task and `read_task` reads every other one; without it, and for a task it
+    raises `KeyError` for, the task is a stand-in holding its ID."""
     first_start = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
     if first_start is None:
         return []
@@ -157,16 +198,39 @@ def diff_run_config(
         changes.append(ConfigChange(item="dopflow_commit", old=old_commit, new=dopflow_commit))
 
     # First journaled `node_started` per node key, preserving journal order
-    journaled_nodes: dict[str, tuple[str, str, str | None]] = {}
+    journaled_nodes: dict[str, tuple[str, str, str | None, str | None]] = {}
     for ev in events:
         if isinstance(ev, NodeStartedEvent):
             key = node_key(ev.node_id, ev.task_id)
             if key not in journaled_nodes or journaled_nodes[key][2] is None and ev.fingerprint is not None:
-                journaled_nodes[key] = (ev.node_id, ev.node_type, ev.fingerprint)
+                journaled_nodes[key] = (ev.node_id, ev.node_type, ev.fingerprint, ev.task_id)
 
     current_nodes = workflow_nodes(workflow, split=_pool_split(events, workflow, runs_dir))
-    ctx: dict[str, Any] | None = None
-    for key, (nid, node_type, old_fp) in journaled_nodes.items():
+    unit = None
+    if first_start.only_task is not None:
+        unit = (first_start.only_task, first_start.unit_tasks or [first_start.only_task])
+    pass_values = _pass_values(events, first_start.wave_outputs or {})
+    own_tasks: dict[str, Task] = {} if task is None else {task.id: task}
+
+    def own_task(task_id: str) -> Task:
+        if task_id not in own_tasks:
+            own = Task(id=task_id, title=task_id)
+            if read_task is not None:
+                # a task that left the board keeps its stand-in; the pool decides what becomes of its unit
+                with contextlib.suppress(KeyError):
+                    own = read_task(task_id)
+            own_tasks[task_id] = own
+        return own_tasks[task_id]
+
+    def rendered(ref: str | None, key: str, task_id: str) -> str | None:
+        if not ref or "{{" not in ref:
+            return ref
+        outputs, package = pass_values[key]
+        extra = {"package": {"id": task_id, "tasks": package, "ids": ",".join(package)}}
+        ctx = _task_context(own_task(task_id), fresh=False, outputs=outputs, unit=unit, extra=extra)
+        return render_template(ref, ctx)
+
+    for key, (nid, node_type, old_fp, task_id) in journaled_nodes.items():
         if nid not in current_nodes:
             changes.append(ConfigChange(item=f"node:{key}", old=old_fp or "present", new=None))
             continue
@@ -177,16 +241,10 @@ def diff_run_config(
             continue
         if old_fp is None:
             continue
-        prompt_ref = mod.prompt
-        if prompt_ref and "{{" in prompt_ref and task is not None:
-            if ctx is None:
-                ctx = _task_context(task, fresh=False, outputs=reconstruct_state(events).outputs)
-            prompt_ref = render_template(prompt_ref, ctx)
-        resume_ref = mod.resume_prompt
-        if resume_ref and "{{" in resume_ref and task is not None:
-            if ctx is None:
-                ctx = _task_context(task, fresh=False, outputs=reconstruct_state(events).outputs)
-            resume_ref = render_template(resume_ref, ctx)
+        prompt_ref, resume_ref = mod.prompt, mod.resume_prompt
+        if task is not None:
+            prompt_ref = rendered(prompt_ref, key, task_id or task.id)
+            resume_ref = rendered(resume_ref, key, task_id or task.id)
         new_fp = module_fingerprint(
             mod,
             workflow_dir,

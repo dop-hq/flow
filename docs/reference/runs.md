@@ -458,6 +458,9 @@ A resume compares the configuration at this start with the interrupted run's fir
 - `dopflow_version` and `dopflow_commit`: the running dopflow version and checkout commit;
 - `node:<key>`: each journaled node's `fingerprint` compared against the current module definition and prompt file, and any journaled node key the current workflow no longer has.
   The split node `<pool flow>/split` of a unit run is compared against the `split` module of the pool that started the run.
+  A pool whose `split` names no module of the current workflow leaves the split node without one, so it counts as removed.
+  A templated prompt path (`prompt`, `resume_prompt`) renders for this with the journaled node's own task, as the board holds it now (its ID alone once the board no longer has it), the run's unit, the node's `package.id`, `package.tasks` and `package.ids`, and the outputs its pass had delivered when the node started ([workflow.md](workflow.md#prompts)).
+  The comparison holds no other template value, such as `attempt.*`, `run.*`, `wave.*`, `base.*`, `lane.*`, `history`, `snapshots` or a `details` list, and renders no path of a wave step, so a node whose path reads one can count as changed.
 
 `resume.on_change` in `workflow.yaml` decides what a difference does ([workflow.md](workflow.md#top-level-keys)).
 With `warn` (the default), the resume journals one `resume_config_changed` event (`run_id`, `changes` of `{item, old, new}`), shows each change in the resume plan (`dop plan`, `dop run`, `dop resume`), warns on stderr and goes on.

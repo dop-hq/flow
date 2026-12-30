@@ -84,6 +84,12 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Fixed
 
+- A resume compares a templated prompt path, such as `impl-{{task.id}}.md` or `split-{{unit.id}}.md`, with the node's own task, package and pass outputs and the run's unit, where it reported an unchanged node of a unit run as changed.
+  Migration: none for workflows and journals.
+
+- A resume whose pool names a deleted `split` module reports the split node as removed, where it ended with a `KeyError`.
+  Migration: none for workflows and journals.
+
 - A cancel, such as `dop stop --now` or SIGTERM, ends a running `interactive` `exec` command and every process running below it with SIGTERM, then SIGKILL 10 s later, before the run ends; a process whose parent has exited runs on.
   Migration: none for workflows and journals.
 

@@ -383,6 +383,7 @@ class StepEngine(
             dopflow_commit=code_commit,
             cwd=lane_cwd,
             task=task,
+            read_task=self._read_task,
         )
 
     def _accept_command(self, *, only_task: str | None, wave: bool) -> str:

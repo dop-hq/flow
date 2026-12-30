@@ -1201,6 +1201,7 @@ def plan(
             check_tasks=[*starting, *(task for task, _ in waiting)],
             workflow_dir=workflow.resolve().parent,
             workflow_path=workflow,
+            read_task=task_provider.get_task if task_provider is not None else None,
         )
     except Exception as exc:
         err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
