@@ -22,6 +22,7 @@ from dopflow.journal import (
     RunStartedEvent,
     UnitPlannedEvent,
     UnitRunStartedEvent,
+    latest_pass,
     node_key,
 )
 from dopflow.protocols import Task
@@ -168,12 +169,13 @@ def diff_run_config(
     task: Task | None = None,
     read_task: Callable[[str], Task] | None = None,
 ) -> list[ConfigChange]:
-    """Configuration differences between the interrupted run's first `run_started` and journaled
-    node fingerprints, and the configuration at this resume.
+    """Configuration differences between the first `run_started` and journaled node fingerprints of
+    the interrupted run's latest pass (`latest_pass`), and the configuration at this resume.
 
     A templated prompt path renders with the node's own task, package and outputs and the run's unit.
     `task` is the run's task and `read_task` reads every other one; without it, and for a task it
     raises `KeyError` for, the task is a stand-in holding its ID."""
+    events = latest_pass(events)
     first_start = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
     if first_start is None:
         return []

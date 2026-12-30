@@ -25,6 +25,7 @@ from dopflow.journal import (
     WorkflowChangedEvent,
     awaits_resume,
     extends_run_file,
+    latest_pass,
     list_run_journals,
     resumable_runs,
     run_hold,
@@ -90,15 +91,16 @@ def _keep_source(
 
 
 def journaled_spec(run_dir: Path, events: Sequence[JournalEvent]) -> WorkflowSpec | None:
-    """The merged workflow the run of `events` started with, from the copy in its run directory; None
-    for a run of a workflow without `extends`, whose resume reads the file.
+    """The merged workflow the latest pass of the run of `events` (`latest_pass`) started with, from
+    the copy in its run directory; None for a run of a workflow without `extends`, whose resume reads
+    the file.
 
     Raises:
         RuntimeError: the copy is missing, is outside the run directory, no longer holds what the
             journal names or no longer validates, so the run cannot continue on the workflow it
             started with.
     """
-    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    first = next((ev for ev in latest_pass(list(events)) if isinstance(ev, RunStartedEvent)), None)
     if first is None or first.workflow_file is None or first.workflow_file.extends is None:
         return None
     source = first.workflow_file

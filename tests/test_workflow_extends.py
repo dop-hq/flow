@@ -2745,3 +2745,124 @@ def test_a_continued_wave_of_an_edited_base_keeps_the_intake_filters_it_started_
     assert outcome.run_id == run_id and outcome.ok, outcome.error
     assert any(c.startswith("commit T-2") for c in execs.cmds())
     assert not [c for c in execs.cmds() if "T-3" in c]
+
+
+@pytest.mark.order_free
+def test_a_second_pass_with_no_land_skips_the_land_flow_and_overtakes_nothing(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"], git=True)
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    _git_repo(tmp_path / "repo")
+    (tmp_path / "inside").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands
+    (first,) = _run_of(tmp_path, "T-1")
+    assert _merges(tmp_path) == 1
+    single["name"] = "w2"
+    single["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # the reopened task parks
+    _first, reopened = _run_of(tmp_path, "T-1")
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside2").touch()
+
+    again = runner.invoke(app, ["run", *args, "--only", "T-1", "--run-id", first, "--no-land"])
+
+    assert again.exit_code == 0, again.output
+    assert "land_skipped" in _events_of(tmp_path, first), again.output
+    assert _merges(tmp_path) == 1
+    result = runner.invoke(app, ["resume", *args])
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / reopened).reconstruct().status == "completed", result.output
+    assert _merges(tmp_path) == 2, result.output
+
+
+@pytest.mark.order_free
+def test_a_second_pass_finished_with_no_land_after_its_merge_skips_nothing(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge", "post"])
+    _base, _child, args = _layout(tmp_path, single, "T-1")
+    (tmp_path / "inside").touch()
+    (tmp_path / "post").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands
+    (run_id,) = _run_of(tmp_path, "T-1")
+    (tmp_path / "post").unlink()
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    again = ["run", *args, "--only", "T-1", "--run-id", run_id]
+    runner.invoke(app, again)  # the second pass merges and parks in `post`
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "interrupted"
+    assert _merges(tmp_path) == 2
+    (tmp_path / "post").touch()
+
+    result = runner.invoke(app, [*again, "--no-land"])
+
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "completed", result.output
+    assert "land_skipped" not in _events_of(tmp_path, run_id), result.output
+
+
+@pytest.mark.order_free
+def test_passes_of_a_completed_run_overtake_one_by_one(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge", "post"], git=True)
+    single["modules"]["inside"] = _park_until(tmp_path / "inside_b")
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    _git_repo(tmp_path / "repo")
+    (tmp_path / "post").touch()
+
+    def define(name: str, inside: dict[str, Any]) -> None:
+        single["name"] = name
+        single["modules"]["inside"] = inside
+        _write(base, single)
+        _write_tasks(tmp_path / "repo" / "tasks.yaml")
+
+    def overtaking(run_id: str) -> str | None:
+        return overtaking_run(tmp_path / "runs", EventJournal(tmp_path / "runs" / run_id))
+
+    passing = {"type": "exec", "cmd": "true"}
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (before_first,) = _run_of(tmp_path, "T-1")
+    define("w2", passing)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands
+    _before, landed = _run_of(tmp_path, "T-1")
+    again = ["run", *args, "--only", "T-1", "--run-id", landed]
+    assert overtaking(before_first) == landed
+
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, [*again, "--no-land"])  # a pass that lands nothing keeps the landed one
+    assert "land_skipped" in _events_of(tmp_path, landed)
+    assert overtaking(before_first) == landed
+
+    define("w3", _park_until(tmp_path / "inside_c"))
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    before_third = _run_of(tmp_path, "T-1")[-1]
+    define("w3", passing)
+    (tmp_path / "post").unlink()
+    runner.invoke(app, again)  # merges, parks in `post`
+    runner.invoke(app, [*again, "--no-land"])
+
+    assert overtaking(before_third) == landed
+
+
+@pytest.mark.order_free
+def test_a_resume_of_a_second_pass_runs_the_workflow_that_pass_started_with(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"], git=True)
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    _git_repo(tmp_path / "repo")
+    (tmp_path / "inside").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands through `land`
+    (run_id,) = _run_of(tmp_path, "T-1")
+    single["scheduler"] = {"land": "land2"}
+    single["flows"]["land2"] = [{"use": "merge"}, {"use": "post"}]
+    single["resume"] = {"on_change": "stop"}
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    again = ["run", *args, "--only", "T-1", "--run-id", run_id]
+    runner.invoke(app, again)  # the second pass merges and parks in `land2/post`
+    assert _merges(tmp_path) == 2
+
+    result = runner.invoke(app, again)  # its resume runs `land2/post` again, which parks
+
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "interrupted", result.output
+
+    result = runner.invoke(app, [*again, "--no-land"])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "completed", result.output
+    assert "land_skipped" not in _events_of(tmp_path, run_id), result.output

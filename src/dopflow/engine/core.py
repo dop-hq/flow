@@ -77,6 +77,7 @@ from dopflow.journal import (
     carried_to_wave_lane,
     find_resumable_run,
     kept_lane_tasks,
+    latest_pass,
     new_run_id,
     node_key,
     reconstruct_state,
@@ -544,8 +545,11 @@ class StepEngine(
 
         lane = f"lane-{only_task}"
         base = self.base_ref if unit is None else unit.wave_ws.branch or unit.wave_ws.base_name or self.base_ref
-        # a resumed run keeps the base its first start resolved, whatever the base checkout is on now
-        first_start = next((e for e in events_before if isinstance(e, RunStartedEvent)), None) if resumed else None
+        # a resume keeps what the first start of its pass was given, such as the base it resolved,
+        # whatever the base checkout is on now
+        first_start = (
+            next((e for e in latest_pass(events_before) if isinstance(e, RunStartedEvent)), None) if resumed else None
+        )
         run_base = self._journaled_base(first_start) if unit is None else None
         if run_base is not None:
             base = run_base.commit or run_base.name

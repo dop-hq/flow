@@ -35,6 +35,7 @@ from dopflow.journal import (
     WhenEvaluatedEvent,
     agent_route_text,
     attempt_ref,
+    latest_pass,
     node_key,
     runner_label,
     wave_lane_heads,
@@ -222,9 +223,9 @@ class LandingMixin(EngineHost):
             return None
 
     def _land_reached_base(self, events: list[JournalEvent]) -> bool:
-        """Whether the land flow of the run of `events` wrote the base in a start so far: one of its
-        `base-write` nodes moved the base's HEAD, or all that have to run completed. Those are the
-        ones that started, and the ones of the land flow's steps, subflows and `switch` cases, apart
+        """Whether the land flow of the run of `events` wrote the base in a start of its latest pass
+        so far (`latest_pass`): one of its `base-write` nodes moved the base's HEAD, or all that have to
+        run completed. Those are the ones that started, and the ones of the land flow's steps, subflows and `switch` cases, apart
         from what a `when:` decided to skip or a `switch` did not choose."""
         land = self.workflow.scheduler.land
         assert land is not None
@@ -232,7 +233,7 @@ class LandingMixin(EngineHost):
         completed: dict[str, bool] = {}  # per `base-write` node of the land flow, its latest attempt
         holds: dict[str, bool] = {}  # per step with a `when:`, its latest decision
         chosen: dict[str, str] = {}  # per `switch` step, the flow it chose last
-        for ev in events:
+        for ev in latest_pass(events):
             if isinstance(ev, NodeStartedEvent) and ev.access == "base-write" and ev.flow in flows:
                 completed[ev.node_id] = False
             elif isinstance(ev, NodeCompletedEvent) and ev.node_id in completed:

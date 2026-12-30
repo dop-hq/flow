@@ -157,7 +157,7 @@ Every `run_started` (the first start and each resume) carries:
 - the `--prefer`, `--route`, `--allow-harness` and `--stop-at` the run was started with (`route_override`: `prefer`, `routes`, a mapping of route key to its `accounts` and `prefer`, `allow_harnesses`, a list of harness names, and `stop_at`, a mapping of account or `*` to the `five_hour` and `seven_day` fractions it sets), absent without them ([policy.md](policy.md#overriding-routes-for-one-run), [policy.md](policy.md#thresholds-for-one-run));
 - the commit the lane was cut from (`base_commit`, as the workspace provider resolved it, never a ref name), absent when it resolves none, as with the local-dir workspace;
 - the name that follows the base (`base_name`, such as `main`);
-- for a wave run and a run outside a wave, the base of the run (`run_base`: `name`, `commit`, `branch`, the branch a landing writes, and `ref`, the `--base-ref` value), resolved at the first start and repeated by every resume ([scheduler.md](scheduler.md#the-base-of-a-run));
+- for a wave run and a run outside a wave, the base of the run (`run_base`: `name`, `commit`, `branch`, the branch a landing writes, and `ref`, the `--base-ref` value), resolved at the first start of a pass and repeated by every resume of it ([scheduler.md](scheduler.md#the-base-of-a-run));
 - the workflow's outputs declared with `record: true` (`recorded_outputs`), absent when it declares none ([workflow.md](workflow.md#recorded-outputs-and-experiment-arms)).
 
 `run_started` of a run started under [`--intake`](tasks.md#narrowing-the-intake-with-intake) carries `intake_filters`, its clauses as `<field>=<value>` or `<field>!=<value>`; without a filter the field is absent.
@@ -172,7 +172,8 @@ A held unit whose reset comes within the wait later journals `unit_run_parked` a
 A parked unit run has not ended: it journals `unit_run_parked` instead of `unit_run_ended`, and `unit_run_ended` once the continued run ends.
 A wave run that skips its land flow, because no unit landed or because of `--no-land`, journals `land_skipped` (`flow`, `reason`).
 A run outside a wave journals it too when it ends ok under `--no-land` and its workflow has a land flow.
-Neither journals it for `--no-land` when its land flow wrote the base in an earlier start: the work is on the base then, whatever the last start was told.
+Neither journals it for `--no-land` when its land flow wrote the base in an earlier start of the same pass: the work is on the base then, whatever the last start was told.
+A pass begins with a `run_started` without `resumed`, so what an earlier pass of a completed run landed does not count for the next one.
 The land flow wrote the base when one of its `base-write` nodes moved the base's `HEAD`.
 It wrote it too when at least one `base-write` node of it ran and every one that has to run completed.
 Those that have to run are the ones that started, and every `base-write` step of the land flow, its `subflow` steps and its `switch` cases.
@@ -474,7 +475,7 @@ A run with the setting on whose git config lacks `user.name` or `user.email` sto
 
 ## Configuration changes on resume
 
-A resume compares the configuration at this start with the interrupted run's first `run_started` and its journaled `node_started` events:
+A resume compares the configuration at this start with the first `run_started` and the journaled `node_started` events of the interrupted run's latest pass (the events from the last `run_started` without `resumed` on):
 
 - `workflow`: the parsed workflow file's sha256 (a workflow with `extends` keeps the one it started with, [below](#resuming-a-workflow-with-extends));
 - `policy`: the parsed policy file's sha256;
@@ -530,6 +531,7 @@ Two rules hold a run of a workflow with `extends` back:
 - A run whose task another run, started from the same file, completed after it started is overtaken and not continued.
   When that other run started does not matter: what counts is when it brought the task to the base.
   A run of a task that was done before and set back to `ready` is therefore not overtaken by the earlier completion.
+  Each pass of a run outside a wave counts on its own: what a later pass of a completed run does, or skips, changes nothing about an earlier one.
   A run outside a wave completes its task when it completes ok, unless it skipped its land flow (`--no-land`, journaled as `land_skipped`), as its work then did not reach the base.
   A run finished with `--no-land` after its land flow wrote the base, such as one that parked at a step after its merge, completes its task.
   A unit run, also of `units.by: parent` or `label`, completes each task it landed, also from a kept lane and also when it failed or parked a task afterwards (`land_per: task`).

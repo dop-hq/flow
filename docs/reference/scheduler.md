@@ -211,7 +211,7 @@ A run that fails, runs out of attempts or parks its task keeps the worktree and 
 A wave run with a land flow (`scheduler.land`, without `--no-land`) in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
 A wave run with `--no-land` journals `land_skipped` too, once its entry flow ends ok, and keeps its wave lane.
 A run outside a wave with a land flow and `--no-land` journals `land_skipped` once its entry flow ends ok, and keeps its lane.
-Neither journals it when its land flow wrote the base in an earlier start, and both keep their lane then too ([runs.md](runs.md#the-journal)).
+Neither journals it when its land flow wrote the base in an earlier start of the same pass, and both keep their lane then too ([runs.md](runs.md#the-journal)).
 [Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
 A unit run lands on the wave lane whatever `--no-land` says.
 

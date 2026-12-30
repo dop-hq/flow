@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import itertools
 import json
 import os
 import re
@@ -2594,11 +2595,25 @@ def session_costs(events: list[JournalEvent]) -> dict[str, float]:
     return costs
 
 
+def run_passes(events: list[JournalEvent]) -> list[list[JournalEvent]]:
+    """`events` cut before each `run_started` without `resumed`, one list per pass; what precedes the
+    first of them belongs to the first pass.
+
+    `dop run --run-id` of a completed run starts a new pass in the same journal."""
+    starts = [i for i, ev in enumerate(events) if isinstance(ev, RunStartedEvent) and not ev.resumed]
+    cuts = [0, *starts[1:], len(events)]
+    return [events[start:end] for start, end in itertools.pairwise(cuts)]
+
+
+def latest_pass(events: list[JournalEvent]) -> list[JournalEvent]:
+    """The events of the last pass of a run (`run_passes`)."""
+    return run_passes(events)[-1]
+
+
 def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     """The executions and edges of `events`, as a resume replays them.
 
-    `dop run --run-id` of a completed run starts a new pass in the same journal (`run_started`
-    without `resumed`). Only the last pass is replayed: nothing an earlier one ran counts for it.
+    Only the last pass is replayed (`latest_pass`): nothing an earlier one ran counts for it.
 
     The failed members of a `parallel` step that waits for a quota (`parallel_ended`) run again as
     their next attempts, and so do all of them when the step's failure ended a wave run.
@@ -2608,9 +2623,7 @@ def build_replay_log(events: list[JournalEvent]) -> ReplayLog:
     and continuing its session, where a failed run's replay would fail at it once more. The failed
     execution stays ended and is marked `retried`. A journal whose next start of the node carries
     the failed attempt's number continues that execution instead."""
-    passes = [i for i, ev in enumerate(events) if isinstance(ev, RunStartedEvent) and not ev.resumed]
-    if len(passes) > 1:
-        events = events[passes[-1] :]
+    events = latest_pass(events)
     log = ReplayLog()
     # the execution that terminated last, or the members a `parallel` step that ended last failed with
     last_ended: list[ExecutionRecord] = []
@@ -3567,8 +3580,9 @@ def finished_since_start(
     base. A completion before the run of `journal` started does not count, so it does not overtake a
     run of a reopened task, and for a task whose pass that run ended ok itself, only a completion
     after that pass does; of a closed run, which lands nothing more, only a landed pass counts
-    here. A run outside a wave that completed has completed its own task, at the time it completed,
-    unless it skipped its land flow (`land_skipped`). A unit run completes tasks,
+    here. Each pass of a run outside a wave (`run_passes`) counts on its own: one that completed has
+    completed its task, at the time it completed, unless it skipped its land flow
+    (`land_skipped`), whatever the other passes did. A unit run completes tasks,
     whatever the id of its unit: those it landed, also from a kept lane and also
     when it failed or parked afterwards, and once it completed those whose pass ended ok, so never a
     task its `split` left out. A unit run its wave ended without, one a person closed or one left
@@ -3594,27 +3608,30 @@ def finished_since_start(
         if other.run_id == journal.run_id:
             continue
         other_events = other.read_events()
-        if extends_run_file(other_events) != path:
-            continue
-        state = reconstruct_state(other_events)
-        at = _completed_at(other_events)
-        if state.wave_run is not None:
-            brought = reached(state.wave_run)
-            at = None if brought is None else max(brought, at or brought)
-        elif state.status != "completed" or (
-            # a later start without `--no-land` may have landed what an earlier one skipped
-            not state.landed_tasks and any(isinstance(ev, LandSkippedEvent) for ev in other_events)
-        ):
-            continue
-        if at is None or at <= after:
-            continue
-        if state.wave_run is None:
-            completed = [state.only_task]
-        else:
-            passed = state.passed_tasks if state.status == "completed" else []
-            completed = [*state.landed_tasks, *passed, *unended_landed_tasks(runs_dir, other, state)]
-        if done := [t for t in completed if t is not None and t in wanted]:
-            completions.append((at, other.run_id, done))
+        unit_run = reconstruct_state(other_events).wave_run is not None
+        # a unit run counts as a whole, any other run pass by pass
+        for pass_events in [other_events] if unit_run else run_passes(other_events):
+            if extends_run_file(pass_events) != path:
+                continue
+            state = reconstruct_state(pass_events)
+            at = _completed_at(pass_events)
+            if state.wave_run is not None:
+                brought = reached(state.wave_run)
+                at = None if brought is None else max(brought, at or brought)
+            elif state.status != "completed" or (
+                # a later start without `--no-land` may have landed what an earlier one skipped
+                not state.landed_tasks and any(isinstance(ev, LandSkippedEvent) for ev in pass_events)
+            ):
+                continue
+            if at is None or at <= after:
+                continue
+            if state.wave_run is None:
+                completed = [state.only_task]
+            else:
+                passed = state.passed_tasks if state.status == "completed" else []
+                completed = [*state.landed_tasks, *passed, *unended_landed_tasks(runs_dir, other, state)]
+            if done := [t for t in completed if t is not None and t in wanted]:
+                completions.append((at, other.run_id, done))
     found: dict[str, str] = {}
     for at, run_id, done in sorted(completions, key=lambda c: c[0]):
         for task in done:
