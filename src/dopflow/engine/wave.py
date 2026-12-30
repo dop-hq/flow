@@ -128,6 +128,7 @@ from dopflow.routing import accounts_cap
 from dopflow.rules import (
     Unit,
     in_dependency_order,
+    is_done,
     parse_intake_filters,
     pool_start_order,
     select_tasks,
@@ -923,15 +924,17 @@ class WaveMixin(EngineHost):
 
     # -------------------------------------------------------------- pools
 
-    def _forget_gone_lane(self, run: LiveRun, nid: str, unit_id: str, kept: dict[str, list[str]]) -> None:
+    def _forget_gone_lane(self, run: LiveRun, nid: str, unit_id: str, kept: dict[str, list[str]]) -> bool:
         """When the workspace provider says the lane of `unit_id` is gone, journal `kept_lane_gone`
         for what earlier unit runs left on it, and take that out of `kept`. A provider without
-        `has_lane`, or one that cannot tell, leaves it to the journals.
+        `has_lane`, or one that cannot tell, leaves it to the journals. A task the board shows as
+        done is not named as lost; one whose status cannot be read counts as not done, so a failing
+        board ends no wave here. True when the event is journaled.
 
         The passes of a unit run of this wave that is still to be continued stay: they are its own."""
         lane = f"lane-{unit_id}"
         if unit_id not in kept or not lane_is_gone(self.workspace, unit_id):
-            return
+            return False
         events = run.journal.read_events()
         ends = [e for e in events if isinstance(e, UnitRunEndedEvent)]
         ended = {e.run_id for e in ends}
@@ -949,19 +952,39 @@ class WaveMixin(EngineHost):
                 own.update(state.passed_tasks)
         gone = [t for t in kept[unit_id] if t not in own]
         if not gone:
-            return
-        kept[unit_id] = [t for t in kept[unit_id] if t in own]
-        if not kept[unit_id]:
-            del kept[unit_id]
+            return False
+        try:
+            self._read_board_again()  # the status may have changed while the wave ran
+        except Exception as exc:  # noqa: BLE001 - the statuses as last read decide
+            log.warning("cannot read the board again for %s: %s: %s", lane, type(exc).__name__, exc)
+        done = [t for t in gone if self._shown_done(t)]
         run.journal.append(
             KeptLaneGoneEvent(
                 node_id=nid,
                 unit=unit_id,
                 lane=lane,
-                tasks=[t for t in gone if t not in on_wave],
+                tasks=[t for t in gone if t not in on_wave and t not in done],
                 on_wave_lane=[t for t in gone if t in on_wave],
+                done=done,
             )
         )
+        # only now: a lane forgotten without its event would still be on the journals
+        kept[unit_id] = [t for t in kept[unit_id] if t in own]
+        if not kept[unit_id]:
+            del kept[unit_id]
+        return True
+
+    def _shown_done(self, task_id: str) -> bool:
+        """Whether the board shows `task_id` as done; a task it does not hold is not."""
+        if self.tasks is None:
+            return False
+        try:
+            return is_done(self.tasks.get_task(task_id))
+        except KeyError:
+            return False
+        except Exception as exc:  # noqa: BLE001 - unknown counts as not done, so the task is named
+            log.warning("cannot read task %s from the board: %s: %s", task_id, type(exc).__name__, exc)
+            return False
 
     def _lanes_to_check(self, units: Iterable[str], kept: dict[str, list[str]], *, over_wave: bool) -> list[str]:
         """The units whose lane a pool looks for: `units`, and in a wave over every unit the intake
@@ -1631,7 +1654,9 @@ class WaveMixin(EngineHost):
                     if stopping and unit_id not in resume_runs:
                         waits[unit_id] = "dop stop: the wave starts no further unit"
                         continue
-                    self._forget_gone_lane(run, nid, unit_id, kept)  # it may have been removed since
+                    # it may have been removed since; the board is read again with it
+                    if self._forget_gone_lane(run, nid, unit_id, kept) and self.tasks is not None:
+                        board = self.tasks.list_tasks()
                     unit_moved = unit_id in moved or any(t.id in moved for t in tasks[unit_id])
                     # a unit run that started is continued whatever the start rule says now
                     why, final = (None, False) if unit_id in resume_runs else self._unit_waits(

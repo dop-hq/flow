@@ -435,3 +435,192 @@ def test_a_wave_leaves_a_kept_lane_of_tasks_its_board_does_not_hold(tmp_path: Pa
     assert outcome.ok and outcome.landed, outcome.error
     assert _gone(outcome) == []
     assert kept_lane_tasks(setup.runs) == {"P": ["T-1"]}
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_a_removed_lane_of_done_tasks_is_named_by_no_wave(
+    tmp_path: Path, taken: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The operator merged the unit lane by hand, set its task done and removed the lane."""
+    setup = Setup(tmp_path, land_per="task")
+    _git(setup.repo, "merge", "-q", "--no-edit", "dop/lane-P")
+    mate: dict[str, str] = {"id": "T-2", "parent_id": "P"} if taken else {"id": "Q-1", "parent_id": "Q"}
+    setup.tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P", "status": "done"}, mate)
+    setup.remove_lane()
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert [u.landed_tasks for u in outcome.units] == [[mate["id"]]]
+    assert kept_lane_tasks(setup.runs) == {}
+    assert [(e.tasks, e.done) for e in _gone(outcome)] == [([], ["T-1"])]
+    printer = _log_printer(setup.runs, log=False, full=False, prefix_task=False)
+    for event in _gone(outcome):
+        printer(event)
+    assert capsys.readouterr().err == ""
+    assert EventJournal(setup.runs / outcome.run_id).reconstruct().warning_events == []
+
+
+def test_a_removed_lane_names_only_the_tasks_the_board_does_not_show_done(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Of the three tasks on the lane, T-1 is done and T-3 is gone from the board."""
+    flags = tmp_path / "flags"
+    flags.mkdir()
+    repo = _repo(tmp_path)
+    board = [{"id": i, "parent_id": "P"} for i in ("T-1", "T-2", "T-3", "T-4")]
+    wf = _workflow(flags, repo, land_per="task")
+    (flags / "fail-T-4").write_text("", encoding="utf-8")
+    (flags / "fail-wave").write_text("", encoding="utf-8")
+    first = _wave(_git_engine(wf, tmp_path, repo, _tasks(tmp_path / "tasks.yaml", *board)))
+    close_run(tmp_path / "runs", first.run_id, reason="given up")
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1", "T-2", "T-3"]}
+    for flag in flags.iterdir():
+        flag.unlink()
+    _git(repo, "worktree", "remove", "--force", str(repo / ".dopflow" / "worktrees" / "lane-P"))
+    _git(repo, "branch", "-D", "dop/lane-P")
+    tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": "done"},
+        {"id": "T-2", "parent_id": "P", "status": "in_review"},
+        {"id": "T-4", "parent_id": "P"},
+    )
+
+    outcome = _wave(_git_engine(wf, tmp_path, repo, tasks))
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert _landed_tasks(outcome) == ["T-4"]
+    (event,) = _gone(outcome)
+    assert (event.tasks, event.done) == (["T-2", "T-3"], ["T-1"])
+    _log_printer(tmp_path / "runs", log=False, full=False, prefix_task=False)(event)
+    warned = " ".join(capsys.readouterr().err.split())
+    assert "T-2, T-3" in warned and "T-1" not in warned
+    assert kept_lane_tasks(tmp_path / "runs") == {}
+
+
+def test_a_removed_lane_is_judged_by_the_board_as_it_is_when_it_is_found_gone(tmp_path: Path) -> None:
+    """The task of the lane is set to done while the wave runs, then the lane is removed."""
+    setup = Setup(tmp_path, land_per="task")
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "A-1"},
+        {"id": "T-1", "parent_id": "P", "status": setup.status_of_t1},
+        {"id": "T-2", "parent_id": "P"},
+    )
+    setup.flag("remove-A-1")
+    synced = setup.tasks.sync
+
+    def sync() -> None:
+        synced()
+        if not setup.lane().exists():
+            setup.tasks.set_status("T-1", "done")
+
+    setup.tasks.sync = sync  # type: ignore[method-assign]
+    setup.tasks.capabilities = setup.tasks.capabilities | {"can_sync"}
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert [(e.tasks, e.done) for e in _gone(outcome)] == [([], ["T-1"])]
+
+
+def _behind_a1(setup: Setup, *, depends: bool = False) -> None:
+    """A board on which the unit P waits behind A-1, whose pass removes the lane of P."""
+    setup.tasks = _tasks(
+        setup.tmp_path / "tasks.yaml",
+        {"id": "A-1"},
+        {"id": "T-1", "parent_id": "P", "status": setup.status_of_t1},
+        {"id": "T-2", "parent_id": "P", **({"dependencies": ["T-1"]} if depends else {})},
+    )
+    setup.flag("remove-A-1")
+
+
+def _fail_reads(setup: Setup, read: str, *, times: int) -> None:
+    """The first `times` calls of the provider's `read` once the lane of P is gone raise."""
+    real = getattr(setup.tasks, read)
+    left = [times]
+
+    def failing(*args: str) -> object:
+        if (read == "sync" or args == ("T-1",)) and not setup.lane().exists() and left[0]:
+            left[0] -= 1
+            raise RuntimeError("board: 502 bad gateway")
+        return real(*args)
+
+    setattr(setup.tasks, read, failing)
+    setup.tasks.capabilities = setup.tasks.capabilities | {"can_sync"}
+
+
+@pytest.mark.parametrize("intake", ["fixed", "live"])
+@pytest.mark.parametrize("read", ["get_task", "sync"])
+@pytest.mark.parametrize("times", [1, 100])
+def test_a_board_read_that_fails_for_a_removed_lane_keeps_the_wave_running(
+    tmp_path: Path, intake: str, read: str, times: int
+) -> None:
+    """A live pool goes on past a failed load, so a removed lane must not be forgotten unsaid."""
+    if read == "sync" and times > 1:
+        pytest.skip("a board that never syncs fails the pool before and after this read")
+    setup = Setup(tmp_path, land_per="task")
+    setup.wf.flows["build"][0].intake = intake  # type: ignore[union-attr]
+    _behind_a1(setup)
+    _fail_reads(setup, read, times=times)
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert {u.unit_id: u.landed_tasks for u in outcome.units} == {"A-1": ["A-1"], "P": ["T-2"]}
+    assert [(e.tasks, e.done) for e in _gone(outcome)] == [(["T-1"], [])]
+    assert {t.id: t.status for t in setup.tasks.list_tasks()}["T-1"] == setup.status_of_t1
+
+
+def test_done_tasks_the_wave_lane_holds_of_a_removed_lane_give_no_warning(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, land_per="task")
+    setup.wf.scheduler.release_landed = False
+    setup.tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": setup.status_of_t1},
+        {"id": "T-2", "parent_id": "P"},
+        {"id": "Z-1"},
+    )
+    setup.flag("park-Z-1")
+    assert setup.wave().parked
+    setup.remove_lane()
+    setup.tasks.set_status("T-1", "done")
+    setup.tasks.set_status("T-2", "done")
+    setup.unflag("park-Z-1")
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    (event,) = _gone(outcome)
+    assert (event.tasks, event.on_wave_lane, event.done) == ([], ["T-1", "T-2"], ["T-1", "T-2"])
+    assert EventJournal(setup.runs / outcome.run_id).reconstruct().warning_events == []
+    assert kept_lane_tasks(setup.runs) == {}
+
+
+def test_the_wave_lane_notice_names_only_the_tasks_not_done() -> None:
+    event = KeptLaneGoneEvent(
+        node_id="n", unit="P", lane="lane-P", tasks=[], on_wave_lane=["T-1", "T-2"], done=["T-1"]
+    )
+    assert event.warns and "T-2" in event.warning and "T-1" not in event.warning
+
+
+def test_a_dependant_of_a_task_found_done_with_its_removed_lane_starts(tmp_path: Path) -> None:
+    """T-1 is set to done while the wave runs; the sync replaces the task, as providers do."""
+    setup = Setup(tmp_path, land_per="task")
+    _behind_a1(setup, depends=True)
+    synced = setup.tasks.sync
+
+    def sync() -> None:
+        synced()
+        if not setup.lane().exists():
+            setup.tasks._tasks = [
+                t.model_copy(update={"status": "done"}) if t.id == "T-1" else t for t in setup.tasks._tasks
+            ]
+
+    setup.tasks.sync = sync  # type: ignore[method-assign]
+    setup.tasks.capabilities = setup.tasks.capabilities | {"can_sync"}
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert {u.unit_id: u.landed_tasks for u in outcome.units} == {"A-1": ["A-1"], "P": ["T-2"]}

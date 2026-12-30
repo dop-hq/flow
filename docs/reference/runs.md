@@ -184,7 +184,9 @@ A wave run that failed, was closed or skipped its land flow brought nothing ther
 A task that a run outside a wave landed is on the base too.
 A lane the engine released (`lane_release` with `released: true`) holds no task, and a unit run you closed keeps on the lane only the passes it landed on a wave lane.
 A lane somebody removed holds no pass from before.
-The wave run that finds it gone journals `kept_lane_gone` (`node_id`, `unit`, `lane`, `tasks`, the tasks whose passes went with the lane, and `on_wave_lane`, those the wave lane of this wave run holds) before a unit run of the unit starts or continues, or when its pool starts for a unit it does not take ([scheduler.md](scheduler.md#a-removed-lane)).
+The wave run that finds it gone journals `kept_lane_gone` (`node_id`, `unit`, `lane`, `tasks`, the tasks whose passes went with the lane, `done`, and `on_wave_lane`, those the wave lane of this wave run holds) before a unit run of the unit starts or continues, or when its pool starts for a unit it does not take ([scheduler.md](scheduler.md#a-removed-lane)).
+Its `done` lists those of the gone tasks that the board shows as done: `tasks` leaves them out, `on_wave_lane` keeps them, and no warning names them.
+An event whose tasks are all in `done` is no warning.
 The tasks in `on_wave_lane` are off the unit lane while that wave run can still bring them to the base, or has.
 Once it is given up, a unit lane cut anew from its wave lane holds them again.
 The unit run that lands a kept lane lists the tasks the lane holds from earlier unit runs in `landed_tasks`, beside its own passes, and the wave applies `landed` to them with the criteria their latest pass met.

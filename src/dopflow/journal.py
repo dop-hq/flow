@@ -469,7 +469,8 @@ class KeptLaneGoneEvent(_BaseEvent):
     runs left passes on it: the workspace provider says the lane was removed. `tasks` are those
     whose work went with it, which the unit lane holds no more. `on_wave_lane` are those the wave
     lane of this run holds: they land with it, and are off the unit lane for as long as this run can
-    still bring them to the base or has done so."""
+    still bring them to the base or has done so. `done` are those of all these that the board shows
+    as done, which the unit lane holds no more and no warning names."""
 
     event: Literal["kept_lane_gone"] = "kept_lane_gone"
     node_id: str
@@ -477,11 +478,19 @@ class KeptLaneGoneEvent(_BaseEvent):
     lane: str
     tasks: list[str]
     on_wave_lane: list[str] = Field(default_factory=list)
+    done: list[str] = Field(default_factory=list)
+
+    @property
+    def warns(self) -> bool:
+        """Whether a person is warned: not when the board shows every task of the lane as done."""
+        return bool(self.tasks or set(self.on_wave_lane) - set(self.done))
 
     @property
     def warning(self) -> str:
+        if not self.warns:
+            return f"lane '{self.lane}' is gone; the board shows {', '.join(self.done)} done"
         if not self.tasks:
-            held = ", ".join(self.on_wave_lane)
+            held = ", ".join(t for t in self.on_wave_lane if t not in self.done)
             return f"lane '{self.lane}' is gone; the wave lane holds {held}, which lands with the wave"
         return (
             f"lane '{self.lane}' is gone, and with it the passes of {', '.join(self.tasks)}, which have not reached "
@@ -2160,7 +2169,8 @@ def reconstruct_state(events: list[JournalEvent]) -> RunState:
             ]
 
         elif isinstance(ev, WarningEvent):
-            state.warning_events.append(ev)
+            if not isinstance(ev, KeptLaneGoneEvent) or ev.warns:
+                state.warning_events.append(ev)
             if isinstance(ev, NodeSkippedEvent):
                 key = node_key(ev.node_id, ev.task_id)
                 seq = flow_sequences.setdefault(scope_key(ev.flow, ev.task_id), [])
@@ -3047,7 +3057,7 @@ def _unit_lanes(
     wave run brought it there (`_reached_base`). A lane the engine released holds nothing. A closed
     unit run keeps only the passes it landed on a wave lane.
 
-    A lane somebody removed holds none of the `tasks` its `kept_lane_gone` names. Those it names
+    A lane somebody removed holds none of the `tasks` and `done` its `kept_lane_gone` names. Those it names
     `on_wave_lane` are off it as long as the wave run that journaled it brought them to the base or
     still can (`awaits_resume`); once that run is given up, a lane cut anew from its wave lane
     carries them again.
@@ -3082,7 +3092,7 @@ def _unit_lanes(
                 changes.append(_LaneChange(at, "release", unit))
             elif isinstance(ev, KeptLaneGoneEvent):
                 holds = reached(journal.run_id) is not None or awaits_resume(state)
-                off = [*ev.tasks, *(ev.on_wave_lane if holds else [])]
+                off = [*ev.tasks, *ev.done, *(ev.on_wave_lane if holds else [])]
                 changes.extend(_LaneChange(at, "gone", ev.unit, t) for t in off)
     lanes: dict[str, dict[str, MetCriteria]] = {}
     for change in sorted(changes, key=lambda c: c.at):

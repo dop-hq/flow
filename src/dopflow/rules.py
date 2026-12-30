@@ -96,6 +96,11 @@ class Rules(StatusRule, Protocol):
         ...
 
 
+def is_done(task: Task) -> bool:
+    """Whether the board shows the work of `task` as done."""
+    return task.status == "done"
+
+
 class BuiltinRules:
     """`Rules` in code: status by map and blocked label, intake by status and labels, units by
     task, parent or label prefix, start by dependencies and (with `hard-paths`) path overlap."""

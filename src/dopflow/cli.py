@@ -1893,6 +1893,8 @@ def _log_printer(
                 highlight=False,
                 soft_wrap=True,
             )
+        elif isinstance(ev, KeptLaneGoneEvent) and not ev.warns:
+            return
         elif isinstance(
             ev,
             WorkflowChangedEvent

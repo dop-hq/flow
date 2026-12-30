@@ -144,6 +144,9 @@ With `--only` it asks only for its own units, and so does a continued wave that 
 For a lane that is gone:
 
 - The wave run journals `kept_lane_gone`, and `dop run` and `dop resume` warn with the tasks whose passes went with the lane, once.
+- A task the board shows as done is not named: the status alone decides, without looking for the commit on the base, so a lane you merged and removed by hand gives no warning once its tasks are done.
+  The lane holds such a task no more, so no later unit run names it in `landed_tasks` or warns about it.
+  A task that is gone from the board, or that the board cannot read at that moment, counts as not done; a failing read ends no wave.
 - A unit run on the new lane names none of them in `landed_tasks`, so the wave applies no `landed` to them.
 - A dependency on one of them does not count as met by the kept lane.
 - Their board status stays as it is: set a task back to `ready` to run it again.
