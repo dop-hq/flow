@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed |
+| **Status** | Accepted |
 | **Date** | 2026-12-29 |
 | **Relates to** | [ADR-0001](0001-architecture.md), P2, P3, P6; [ADR-0010](0010-switch-step.md) |
 | **Task** | FLOW-0449 |

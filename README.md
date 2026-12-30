@@ -107,4 +107,4 @@ In a repository of your own, `dop init` writes a starter workflow under `.dopflo
 - [ADR-0010: A switch step runs one flow per value of an enum output](docs/adr/0010-switch-step.md)
 - [ADR-0011: Runtime state lives outside the repository under the XDG state directory](docs/adr/0011-external-runtime-state.md) (proposed)
 - [ADR-0012: A session learns dopflow's commands from the command and an engine-written contract](docs/adr/0012-session-commands.md) (proposed)
-- [ADR-0013: A parallel step runs several read-only agent modules at the same time](docs/adr/0013-parallel-step.md) (proposed)
+- [ADR-0013: A parallel step runs several read-only agent modules at the same time](docs/adr/0013-parallel-step.md)
