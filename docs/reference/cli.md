@@ -224,7 +224,7 @@ dop move [OPTIONS] {task_id}
 
 ## `dop reset`
 
-Start a task's edge round counts from 1 again on its next run. Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's board spells it; an id the board does not know is refused. The next `dop run` of the task consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round count at 0 (the first edge taken counts as 1).
+Start a task's edge round counts from 1 again on its next run. Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's board spells it; an id the board does not know is refused, and so is a workflow that names `tasks.provider` while no board is found. The next `dop run` of the task consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round count at 0 (the first edge taken counts as 1).
 
 ```text
 dop reset [OPTIONS] {task_id}

@@ -3106,7 +3106,8 @@ def reset(
     """Start a task's edge round counts from 1 again on its next run.
 
     Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's
-    board spells it; an id the board does not know is refused. The next `dop run` of the task
+    board spells it; an id the board does not know is refused, and so is a workflow that names
+    `tasks.provider` while no board is found. The next `dop run` of the task
     consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round
     count at 0 (the first edge taken counts as 1).
     """
@@ -3119,6 +3120,11 @@ def reset(
         task_provider = build_task_provider(wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve())
         if task_provider is not None:
             task_id = task_provider.get_task(task_id).id
+        elif "provider" in wf.tasks.model_fields_set:
+            raise ValueError(
+                f"no task board was found for tasks.provider {wf.tasks.provider}; "
+                "name the repository with --repo or the board with --tasks"
+            )
     except Exception as exc:
         err_console.print(f"[red]reset failed:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc

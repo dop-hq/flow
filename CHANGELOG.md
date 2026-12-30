@@ -55,7 +55,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: rename a board or prompt file whose path holds a literal `$` followed by a letter, `_` or `{`.
 
 - `dop reset` reads the workflow's task board to resolve the id, so it needs the workflow file.
-  Migration: run it where `workflow.yaml` is, or pass `--workflow`.
+  A workflow that names `tasks.provider` and whose board is not found is refused.
+  Migration: run it where `workflow.yaml` is, or pass `--workflow`; outside the repository root, pass `--repo` or set `tasks.options.board`.
 
 - The journal gains the event `step_silent`, written while an agent or `exec` step has logged nothing for longer than `policy.silent_step_after_min` (default 20 minutes, 0 turns it off); an older dopflow cannot read a journal that holds it.
   Migration: none for workflows and policies; a reader of `events.jsonl` that refuses unknown events must accept it.

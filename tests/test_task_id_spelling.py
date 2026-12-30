@@ -209,3 +209,75 @@ def test_dop_reset_without_a_board_records_the_id_as_typed(tmp_path: Path) -> No
 
     assert res.exit_code == 0, res.output
     assert list(open_resets(tmp_path / "runs")) == ["anything"]
+
+
+def _root_board_workflow(tmp_path: Path, tasks: dict[str, Any] | None) -> Path:
+    """A repository with a board of each provider at its root and the workflow in `.dopflow/`."""
+    repo = tmp_path / "repo"
+    (repo / "backlog" / "tasks").mkdir(parents=True)
+    (repo / "backlog" / "tasks" / "task-7 - a.md").write_text(
+        "---\nid: TASK-7\ntitle: a\nstatus: To Do\n---\n", encoding="utf-8"
+    )
+    (repo / "tasks.yaml").write_text("tasks:\n- {id: TASK-7, title: a, status: ready}\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / ".dopflow").mkdir()
+    wf = repo / ".dopflow" / "workflow.yaml"
+    spec: dict[str, Any] = {"name": "t", "modules": {"gate": {"type": "exec", "cmd": "true"}}, "flows": {"build": [{"use": "gate"}]}}
+    if tasks is not None:
+        spec["tasks"] = tasks
+    wf.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    return wf
+
+
+@pytest.mark.parametrize("provider", ["backlog-md", "yaml"])
+@pytest.mark.parametrize("typed", ["task-7", "NOPE-9"])
+def test_dop_reset_refuses_when_the_board_of_the_named_provider_is_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, typed: str
+) -> None:
+    wf = _root_board_workflow(tmp_path, {"provider": provider})
+    monkeypatch.chdir(wf.parent.parent / "src")
+
+    res = _reset(tmp_path, typed, wf)
+
+    assert res.exit_code == 1, res.output
+    assert "no task board was found" in res.output
+    assert read_resets(tmp_path / "runs") == []
+
+
+@pytest.mark.parametrize(("provider", "typed"), [("backlog-md", "task-7"), ("yaml", "TASK-7")])
+def test_dop_reset_finds_the_board_with_repo_from_a_subdirectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, typed: str
+) -> None:
+    wf = _root_board_workflow(tmp_path, {"provider": provider})
+    monkeypatch.chdir(wf.parent.parent / "src")
+    args = ["reset", typed, "-w", str(wf), "--repo", "..", "--runs-dir", str(tmp_path / "runs")]
+
+    res = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
+
+    assert res.exit_code == 0, res.output
+    assert list(open_resets(tmp_path / "runs")) == ["TASK-7"]
+
+
+def test_dop_reset_finds_a_board_the_options_name_from_a_subdirectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf = _root_board_workflow(tmp_path, {"provider": "backlog-md", "options": {"board": ".."}})
+    monkeypatch.chdir(wf.parent.parent / "src")
+
+    res = _reset(tmp_path, "task-7", wf)
+
+    assert res.exit_code == 0, res.output
+    assert list(open_resets(tmp_path / "runs")) == ["TASK-7"]
+
+
+@pytest.mark.parametrize("tasks", [None, {"conflict_rule": "none"}])
+def test_dop_reset_without_a_named_provider_records_the_id_as_typed_when_no_board_is_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tasks: dict[str, Any] | None
+) -> None:
+    wf = _root_board_workflow(tmp_path, tasks)
+    monkeypatch.chdir(wf.parent.parent / "src")
+
+    res = _reset(tmp_path, "task-7", wf)
+
+    assert res.exit_code == 0, res.output
+    assert list(open_resets(tmp_path / "runs")) == ["task-7"]
