@@ -675,3 +675,14 @@ def test_lane_and_commit_diffs_run_no_diff_driver_of_the_git_configuration(tmp_p
     assert not ran.exists()
     for diff in (lane, commit):
         assert diff is not None and "+fresh" in diff.patch
+
+
+def test_the_lane_diff_reads_a_repository_whose_path_holds_a_colon(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / 'a:b "c"\\d' / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    (ws.path / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    diff = provider.lane_diff("lane-1", None, "main")
+
+    assert diff is not None and "+fresh" in diff.patch

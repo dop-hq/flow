@@ -513,6 +513,7 @@ Prompt files are not part of the copy: they are read from their directories as t
 `dop resume` needs no base: when the workflow file no longer loads, it continues with the merged workflow of that run and says so.
 `dop run` picks new tasks too, so it needs the files to load.
 A copy that is missing, changed or no longer valid stops the resume of its run, and `dop close` closes such a run; the other runs continue.
+`dop plan` stops with the same message while it is the run to preview.
 To apply a corrected file to an unfinished run, close the run and start a new one.
 `dop plan` previews the merged workflow of the run it would resume, and `dop wave add` and `dop wave refresh` use that of the running wave.
 

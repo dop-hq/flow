@@ -82,7 +82,7 @@ Which tasks dopflow picks up: a canonical status in `status`, every label in `la
 
 Reusable node definition referenced by flow steps. `outputs` lists the declared output names. An entry is a name (a required output) or a mapping `{name: <key>, optional: true, enum: [...], record: true}`; the names of optional outputs also land in `optional_outputs`, each declared enum in `output_enums`, and the names of recorded outputs in `recorded_outputs`. A missing optional output does not fail the node, and no `when:`, edge condition or findings loop may read one (ADR-0003). `task.park` is always optional: a session that delivers it parks the task and ends the run with the task event `parked`.
 
-- `type` ('exec' | 'agent', required)
+- `type` ('exec' | 'agent', required without `extends`)
 - `description` (string | null)
 - `access` ('read-only' | 'worktree-write' | 'lane-push' | 'base-write')
 - `requires` (string | null)
@@ -123,7 +123,7 @@ One `outputs:` entry written as a mapping: `{name: implement.summary, optional: 
 
 `retry_on_exit` of an exec module: the exit codes that run the command again.
 
-- `codes` (list[integer], required)
+- `codes` (list[integer], required without `extends`)
 - `max` (integer)
 - `wait_seconds` (number)
 
@@ -185,7 +185,7 @@ One node inside a named flow. A `file-tasks` step creates a board task per task 
 
 What dopflow writes to the board on one run event: a canonical status, label changes and a comment rendered with the prompt context plus `transition.event`, `transition.reason`, `transition.kind` (the park's kind, empty for other events), `transition.findings` and the task's latest attempt in the run as `attempt.ref` (`<run>/<node>#<attempt>`), `attempt.runner` and `attempt.label`.
 
-- `to` ('todo' | 'ready' | 'in_progress' | 'in_review' | 'done' | 'blocked', required)
+- `to` ('todo' | 'ready' | 'in_progress' | 'in_review' | 'done' | 'blocked', required without `extends`)
 - `labels` (LabelChange)
 - `comment` (string | null)
 

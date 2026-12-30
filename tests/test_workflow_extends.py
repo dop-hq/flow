@@ -793,7 +793,7 @@ def test_the_published_schema_declares_extends_and_asks_nothing_else_of_such_a_f
     schema = json_schema("workflow")
     assert schema["properties"]["extends"]["type"] == "string"
     assert schema["if"] == {"required": ["extends"]}
-    assert schema["else"] == {"required": ["name", "modules", "flows"]}
+    assert schema["else"]["required"] == ["name", "modules", "flows"]
     assert "required" not in schema
 
 
@@ -2068,3 +2068,28 @@ def test_a_detached_resume_is_not_refused_for_a_run_another_process_runs(
 
     assert (result.exit_code, len(started)) == (0, 1), result.output
     assert _unwrapped("build/ask") not in _unwrapped(result.output), result.output
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_dop_plan_prints_what_dop_resume_prints_for_a_bad_copy_of_the_merged_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    _, child = _resume_layout(tmp_path)
+    run_id = _interrupt_after_prep(tmp_path, child)
+    (copied,) = (tmp_path / "runs" / run_id / "artifacts").glob("workflow-*.yaml")
+    if damage == "missing":
+        copied.unlink()
+    else:
+        copied.write_text("name: other\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(
+        app,
+        ["plan", str(child), "--runs-dir", str(tmp_path / "runs"), "--repo", str(tmp_path),
+         "--tasks", str(_write_tasks(tmp_path / "tasks.yaml")), "--only", "T-1"],
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert f"plan failed: run {run_id}: the merged workflow it started with" in result.stderr
+    assert f"is missing or changed; close the run with dop close {run_id}" in result.stderr

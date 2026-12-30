@@ -56,8 +56,7 @@ def _add_shorthands(name: str, schema: dict[str, Any]) -> None:
     if name == "workflow":
         from dopflow.schema import OutputDecl
 
-        # `extends` is consumed before the models see the file, and a file with it states only
-        # what differs from its base, so no top-level key is required beside it
+        # `extends` is consumed before the models see the file
         schema["properties"] = {
             "extends": {
                 "type": "string",
@@ -68,8 +67,6 @@ def _add_shorthands(name: str, schema: dict[str, Any]) -> None:
             },
             **schema["properties"],
         }
-        schema["if"] = {"required": ["extends"]}
-        schema["else"] = {"required": schema.pop("required")}
 
         defs = schema.setdefault("$defs", {})
         decl = OutputDecl.model_json_schema(ref_template="#/$defs/{model}")
@@ -85,11 +82,12 @@ def _add_shorthands(name: str, schema: dict[str, Any]) -> None:
                 {
                     "type": "object",
                     "properties": {"description": {"type": "string"}, "steps": steps},
-                    "required": ["steps"],
                     "additionalProperties": False,
                 },
             ]
         }
+        schema["if"] = {"required": ["extends"]}
+        schema["else"] = _take_required_of_mappings(schema)
     else:
         routes = schema["properties"]["routes"]["additionalProperties"]
         schema["properties"]["routes"]["additionalProperties"] = {
@@ -99,3 +97,26 @@ def _add_shorthands(name: str, schema: dict[str, Any]) -> None:
         schema["$defs"]["RouteSpec"]["properties"]["after"]["additionalProperties"] = {
             "anyOf": [after, {"type": "array", "items": {"type": "string"}}]
         }
+
+
+def _take_required_of_mappings(schema: dict[str, Any]) -> dict[str, Any]:
+    """Remove the required keys of every mapping of the workflow schema that a file reaches through
+    mappings only, and return the subschema that requires them.
+
+    A file with `extends` merges such a mapping key by key with its base's, so it states only the
+    keys that differ. A list replaces the base's, so what it holds keeps its required keys.
+    """
+    defs = schema["$defs"]
+    module = defs["ModuleSpec"]
+    transitions = defs["TaskTransitions"]["properties"]
+    to = {"required": defs["TaskTransition"].pop("required")}
+    codes = {"required": defs["RetryOnExit"].pop("required")}
+    module_keys = {"required": module.pop("required"), "properties": {"retry_on_exit": codes}}
+    return {
+        "required": schema.pop("required"),
+        "properties": {
+            "modules": {"additionalProperties": module_keys},
+            "flows": {"additionalProperties": {"if": {"type": "object"}, "then": {"required": ["steps"]}}},
+            "tasks": {"properties": {"transitions": {"properties": dict.fromkeys(transitions, to)}}},
+        },
+    }

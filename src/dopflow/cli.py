@@ -1184,23 +1184,27 @@ def plan(
         )
         selected = starting[0] if starting else None
 
-    report = build_plan(
-        wf,
-        router=router,
-        task=selected,
-        workspace=ws_provider,
-        harness_override=harness,
-        on_harness_switch=on_harness_switch,
-        runs_dir=runs_dir,
-        base_ref=base_ref,
-        sandbox=sandbox,
-        withheld=withheld,
-        read_only=read_only,
-        locks=pol.locks if pol is not None else None,
-        check_tasks=[*starting, *(task for task, _ in waiting)],
-        workflow_dir=workflow.resolve().parent,
-        workflow_path=workflow,
-    )
+    try:
+        report = build_plan(
+            wf,
+            router=router,
+            task=selected,
+            workspace=ws_provider,
+            harness_override=harness,
+            on_harness_switch=on_harness_switch,
+            runs_dir=runs_dir,
+            base_ref=base_ref,
+            sandbox=sandbox,
+            withheld=withheld,
+            read_only=read_only,
+            locks=pol.locks if pol is not None else None,
+            check_tasks=[*starting, *(task for task, _ in waiting)],
+            workflow_dir=workflow.resolve().parent,
+            workflow_path=workflow,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
 
     console.print(f"[bold]Workflow:[/bold] {escape(report.workflow)} (entry={escape(report.entry)})")
     if filters:

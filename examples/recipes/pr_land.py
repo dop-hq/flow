@@ -737,10 +737,16 @@ def close_pr(
         return 0, f"Closed PR #{pr_number}"
     if data.get("isCrossRepository"):
         return 0, f"Closed PR #{pr_number}; kept its branch {branch}, which lives in a fork"
-    delete_proc = runner(["git", "push", "-q", remote, "--delete", branch], cwd)
+    failed = f"Closed PR #{pr_number}; deleting its branch {branch} failed"
+    try:
+        delete_proc = runner(["git", "push", "-q", remote, "--delete", branch], cwd)
+    except UnicodeDecodeError as exc:
+        return 0, f"{failed}: git push answered with undecodable output: {exc}"
+    except OSError as exc:
+        return 0, f"{failed}: git push could not be started: {exc}"
     if delete_proc.returncode != 0:
         detail = (delete_proc.stderr or delete_proc.stdout).strip()
-        return 0, f"Closed PR #{pr_number}; deleting its branch {branch} failed: {detail}"
+        return 0, f"{failed}: {detail}"
     return 0, f"Closed PR #{pr_number} and deleted its branch {branch}"
 
 

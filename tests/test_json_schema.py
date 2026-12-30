@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -53,3 +54,33 @@ def test_schema_accepts_files_the_models_accept(name: str, path: Path) -> None:
         jsonschema.Draft202012Validator(json_schema(name)).iter_errors(data), key=lambda e: list(e.absolute_path)
     )
     assert not errors, [f"{list(e.absolute_path)}: {e.message[:120]}" for e in errors]
+
+
+def _schema_errors(data: object) -> list[str]:
+    import jsonschema
+
+    return [e.message for e in jsonschema.Draft202012Validator(json_schema("workflow")).iter_errors(data)]
+
+
+def test_schema_accepts_the_extends_example_of_the_workflow_reference() -> None:
+    import yaml
+
+    page = (ROOT / "docs" / "reference" / "workflow.md").read_text(encoding="utf-8")
+    example = next(block for block in re.findall(r"```yaml\n(.*?)```", page, re.DOTALL) if block.startswith("extends:"))
+    assert _schema_errors(yaml.safe_load(example)) == []
+
+
+_PARTIAL = [
+    {"modules": {"gate": {"cmd": "true"}}},
+    {"modules": {"gate": {"retry_on_exit": {"max": 2}}}},
+    {"tasks": {"transitions": {"start": {"labels": {"add": ["wip"]}}}}},
+    {"flows": {"build": {"description": "The build"}}},
+]
+
+
+@pytest.mark.parametrize("partial", _PARTIAL, ids=["module", "retry_on_exit", "transition", "flow"])
+def test_schema_requires_the_keys_of_a_mapping_only_without_extends(partial: dict[str, object]) -> None:
+    whole = {"name": "w", "modules": {}, "flows": {}}
+
+    assert _schema_errors({"extends": "base.yaml", **partial}) == []
+    assert _schema_errors({**whole, **partial}) != []

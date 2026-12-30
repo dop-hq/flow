@@ -886,3 +886,32 @@ def test_close_returns_the_exit_code_of_a_failed_pr_close(tmp_path: Path) -> Non
 
     assert rc == 4
     assert "gh pr close #42 failed: not permitted" in msg
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (FileNotFoundError(2, "No such file or directory", "git"), "git push could not be started"),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "git push answered with undecodable output"),
+    ],
+)
+def test_close_wave_names_a_faulty_branch_deletion_and_closes_the_next(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, error: Exception, said: str
+) -> None:
+    mod = _module()
+    monkeypatch.setattr(mod, "landed_pull_requests", lambda *_: [(42, "aaa111", "run-1"), (43, "aaa111", "run-3")])
+
+    def runner(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "git" and argv[-1] == "feat/42":
+            raise error
+        if "view" in argv:
+            return _proc(stdout=json.dumps({"state": "OPEN", "headRefOid": "aaa111", "headRefName": f"feat/{argv[3]}"}))
+        return _proc()
+
+    rc = mod.main(["close", "--wave", "wave-1", "--delete-branch", "--repo", str(tmp_path)], runner=runner)
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"Closed PR #42; deleting its branch feat/42 failed: {said}" in out
+    assert "(run run-1)" in out
+    assert "Closed PR #43 and deleted its branch feat/43 (run run-3)" in out

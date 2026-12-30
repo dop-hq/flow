@@ -426,7 +426,7 @@ class GitWorktreeProvider:
             env = {
                 "GIT_INDEX_FILE": str(copy),
                 "GIT_OBJECT_DIRECTORY": str(Path(tmp) / "objects"),
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": _alternate_entry(objects),
             }
             # a file the agent removes or locks meanwhile must not cost the rest of the diff
             added = _git_bytes(["add", "-A", "--ignore-errors"], path, env)
@@ -797,6 +797,13 @@ def _read_git(args: Sequence[str], cwd: Path, env: dict[str, str] | None = None)
         tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-5:]
         raise GitError(f"git {' '.join(args)} failed: {' | '.join(tail)}")
     return proc.stdout.decode("utf-8", "replace")
+
+
+def _alternate_entry(path: str) -> str:
+    """`path` as one entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES`: git splits the list at colons and
+    reads a quoted entry as a C string."""
+    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 _CHECKOUT_KEY = "Dop-Checkout"
