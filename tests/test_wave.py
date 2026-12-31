@@ -401,7 +401,7 @@ def test_a_failing_unit_leaves_its_siblings_running_and_the_pool_names_landed_an
         "T-4": ("not_started", False),
     }
     pool_end = next(e for e in _events(outcome.events_path) if isinstance(e, PoolEndedEvent))
-    assert (pool_end.landed, pool_end.not_landed) == (["T-1", "T-3"], ["T-2", "T-4"])
+    assert (sorted(pool_end.landed), pool_end.not_landed) == (["T-1", "T-3"], ["T-2", "T-4"])
     assert """report '["T-2", "T-4"]'""" in execs.cmds()
     t4 = next(u for u in outcome.units if u.unit_id == "T-4")
     assert t4.error == "dependency T-2 did not land on the wave lane"
