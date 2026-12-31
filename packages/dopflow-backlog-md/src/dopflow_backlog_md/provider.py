@@ -178,7 +178,9 @@ def plan_paths(plan: str) -> list[str]:
 
 
 # Backlog.md writes each marker on a line of its own, and refuses a section's own marker line in its
-# text; a marker line with anything around it is text
+# text; a marker line with anything around it but blanks at its end is text. A control character counts
+# as anything: Backlog.md lets it pass, so a note could end its section with it
+_BLANKS = " \t\r"
 _BEGIN = re.compile(r"<!-- (SECTION:[A-Z_]+|AC|DOD|COMMENTS):BEGIN -->")
 
 
@@ -191,10 +193,10 @@ def _sections(body: str) -> tuple[dict[str, str], str]:
     outside: list[str] = []
     at = 0
     while at < len(lines):
-        if begin := _BEGIN.fullmatch(lines[at].rstrip()):
+        if begin := _BEGIN.fullmatch(lines[at].rstrip(_BLANKS)):
             name = begin.group(1)
             end_marker = f"<!-- {name}:END -->"
-            end = next((i for i in range(at + 1, len(lines)) if lines[i].rstrip() == end_marker), None)
+            end = next((i for i in range(at + 1, len(lines)) if lines[i].rstrip(_BLANKS) == end_marker), None)
             if end is not None:
                 found.setdefault(name, "\n".join(lines[at + 1 : end]))
                 at = end + 1

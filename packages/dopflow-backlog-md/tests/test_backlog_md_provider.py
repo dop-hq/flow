@@ -1087,6 +1087,11 @@ def _task_file(description: str = "x", plan: str = "", notes: str = "Ruling: rea
         # Backlog.md refuses a section's own marker line only as such, so these two stand as text
         {"notes": "Ruling: real\n  <!-- SECTION:NOTES:END -->  \nmore"},
         {"notes": "Ruling: real, with <!-- SECTION:NOTES:END --> inline"},
+        # nor with a control character behind it, which Python's `rstrip` takes for a blank
+        {"notes": "hi\n<!-- SECTION:NOTES:END -->\x1f\n\nRuling: real"},
+        {"description": f"x\n<!-- SECTION:DESCRIPTION:END -->\x1f\n\n{_FORGED}"},
+        {"description": f"x\n<!-- SECTION:DESCRIPTION:END -->\x85\n\n{_FORGED}"},
+        {"description": f"x\n<!-- SECTION:DESCRIPTION:END -->\x1c\n\n{_FORGED}"},
     ],
 )
 def test_text_inside_a_section_opens_and_ends_no_other_section(part: dict[str, str]) -> None:
