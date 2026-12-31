@@ -9,11 +9,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
 from dopflow.cli import app
 from dopflow.compare import merge_journals, wave_trends
+from dopflow.compare_html import _chart, _scale, _tick
 from dopflow.feedback import FeedbackLine, read_feedback
 from dopflow.journal import (
     EventJournal,
@@ -232,6 +234,39 @@ def test_the_page_draws_an_unknown_value_as_a_gap(tmp_path: Path) -> None:
     html = _page(tmp_path)
     assert "gap" in html and "no value" in html.lower()
     assert "NaN" not in html and "None" not in html
+
+
+@pytest.mark.parametrize(
+    ("known", "is_share", "expected"),
+    [
+        ([0.03, 0.13], True, ["0%", "5%", "10%", "15%"]),
+        ([0.021], True, ["0%", "1%", "2%", "3%"]),
+        ([0.95], True, ["0%", "25%", "50%", "75%", "100%"]),
+        ([1.0], True, ["0%", "25%", "50%", "75%", "100%"]),
+        ([13.0], False, ["0", "5", "10", "15"]),
+        ([295.0, 12.0], False, ["0", "100", "200", "300"]),
+        ([1.4], False, ["0.0", "0.5", "1.0", "1.5"]),
+        ([0.0, 0.0], False, ["0"]),
+    ],
+)
+def test_a_chart_s_axis_ends_at_the_first_round_value_above_its_data(
+    known: list[float], is_share: bool, expected: list[str]
+) -> None:
+    ticks = _scale(known)
+    step = ticks[1] if len(ticks) > 1 else 1.0
+    assert [_tick(t, step, is_share) for t in ticks] == expected
+    assert ticks[-1] >= max(known)
+
+
+def test_a_measure_that_is_0_in_every_wave_says_so() -> None:
+    trends = {
+        "waves": [{"run_id": "20260101-0000-aaaa"}],
+        "marks": [],
+        "series": [{"name": "all", "points": [{"rework": 0.0, "tasks": 3}]}],
+    }
+    svg = _chart("Rework", "rework", "$", False, trends, {"all": "#000"})
+    assert "0 in every wave with a value" in svg
+    assert svg.count('class="axis"') == 1
 
 
 def test_compare_json_still_reads_several_runs_directories(tmp_path: Path) -> None:

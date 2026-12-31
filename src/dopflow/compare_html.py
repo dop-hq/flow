@@ -8,6 +8,7 @@ and charts.
 
 from __future__ import annotations
 
+import math
 from html import escape
 from typing import Any
 
@@ -112,6 +113,28 @@ def _table(data: dict[str, Any], name: str, exp: dict[str, Any], per: str | None
     )
 
 
+def _scale(known: list[float]) -> list[float]:
+    """The ticks of a chart's axis, from 0 to the first round value that holds every known one.
+
+    Three to five ticks, each a multiple of 1, 2, 2.5 or 5 times a power of ten, so the axis
+    of a share ends at 1 at the latest.
+    Without a value above 0 the axis has the one tick 0."""
+    highest = max(known, default=0.0)
+    if highest <= 0:
+        return [0.0]
+    power = 10.0 ** math.floor(math.log10(highest / 4))
+    step = next(m * power for m in (1, 2, 2.5, 5, 10) if m * power * 4 >= highest * (1 - 1e-9))
+    count = math.ceil(highest / step - 1e-9)
+    return [round(step * i, 10) for i in range(max(count, 2) + 1)]
+
+
+def _tick(value: float, step: float, is_share: bool) -> str:
+    """A tick's text with as many decimals as its step needs, so no two ticks read alike."""
+    shown = step * 100 if is_share else step
+    digits = next((d for d in range(6) if abs(round(shown, d) - shown) < 1e-9), 6)
+    return f"{value * 100:.{digits}f}%" if is_share else f"{value:.{digits}f}"
+
+
 def _chart(
     title: str,
     key: str,
@@ -131,19 +154,21 @@ def _chart(
             f'aria-label="{escape(title)}: no value yet"><text class="empty" x="8" y="34">'
             "no value in any wave: a gap, not 0</text></svg></div>"
         )
-    top_value = 1.0 if is_share else (max(known) * 1.1 or 1.0)
+    ticks = _scale(known)
+    top_value = ticks[-1] or 1.0
 
     def y(v: float) -> float:
         return top + (height - top - bottom) * (1 - v / top_value)
 
-    def tick(v: float) -> str:
-        return f"{v:.0%}" if is_share else (f"{v:.2f}" if top_value < 10 else f"{v:.0f}")
+    def exact(v: float) -> str:
+        return f"{v:.1%}" if is_share else f"{v:.2f}"
 
     out = [f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{escape(title)}">']
-    for frac in (0, 0.5, 1):
-        v = top_value * frac
+    for v in ticks:
         out.append(f'<line class="axis" x1="{left}" x2="{width - right}" y1="{y(v):.1f}" y2="{y(v):.1f}"/>')
-        out.append(f'<text x="{left - 4}" y="{y(v) + 3:.1f}" text-anchor="end">{tick(v)}</text>')
+        out.append(f'<text x="{left - 4}" y="{y(v) + 3:.1f}" text-anchor="end">{_tick(v, top_value if len(ticks) == 1 else ticks[1], is_share)}</text>')
+    if len(ticks) == 1:
+        out.append(f'<text class="empty" x="{left + 6}" y="{top + 12}">0 in every wave with a value</text>')
     for i, wave in enumerate(waves):
         if all(p[key] is None for s in trends["series"] for p in [s["points"][i]]):
             out.append(
@@ -170,7 +195,7 @@ def _chart(
             v = p[key]
             if v is None:
                 continue
-            tip = f"{s['name']} · {wave_id(waves, i)} · {tick(v)}{'' if is_share else ' ' + unit} · {p['tasks']} tasks"
+            tip = f"{s['name']} · {wave_id(waves, i)} · {exact(v)}{'' if is_share else ' ' + unit} · {p['tasks']} tasks"
             out.append(
                 f'<circle cx="{xs[i]:.1f}" cy="{y(v):.1f}" r="3" fill="{colour}"><title>{escape(tip)}</title></circle>'
             )

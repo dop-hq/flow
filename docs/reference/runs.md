@@ -1251,6 +1251,7 @@ The page shows each experiment with its arms side by side (samples, outcomes, me
 A series is `all` and, for an experiment with two or more arms, one line per arm (`<experiment>:<arm>`).
 
 Every charted value is normalised: cost and time per task, cost per size (with `--per`), the share of attempts that failed a gate, review rounds per task, the share of judged tasks with a defect, and rework cost and human minutes per judged task (the last three with a feedback file).
+Each chart has its own axis: it starts at 0 and ends at the first round value above the highest one drawn, for a share as well, so compare charts by their ticks and not by their height.
 A value no source gave is a gap, never `0`: a dash in a table and a break in a line.
 A wave whose judged tasks are all `ok` has no rework, `0`; a `defect` verdict with no recorded minutes or rework leaves that wave's point a gap.
 
