@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from test_wave import FakeHarness, _data, _engine, _events, _git, _repo, _tasks, _transitions, _wave
 from test_wave_isolation import _git_engine
 from test_wave_units import CriteriaExecs, _criteria_board, _unit_data
@@ -41,7 +42,7 @@ from dopflow.journal import (
 from dopflow.plugins import build_workspace_provider
 from dopflow.protocols import EventCallback, RateWindow, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
-from dopflow.schema import PolicySpec, WorkflowSpec
+from dopflow.schema import PolicySpec, WorkflowSpec, load_workflow
 from dopflow.testing import FakeRunnerAdapter, FakeTaskProvider, FakeWorkspaceProvider
 
 pytestmark = [pytest.mark.usefixtures("pool_order"), pytest.mark.order_free]
@@ -137,8 +138,12 @@ class Setup:
         for name in names:
             (self.flags / name).unlink()
 
-    def wave(self) -> WaveOutcome:
-        return _wave(_git_engine(self.wf, self.tmp_path, self.repo, self.tasks))
+    def wave(self, file: Path | None = None) -> WaveOutcome:
+        """One wave; with `file`, the one the workflow was read from, its run journals a copy of it."""
+        engine = _git_engine(self.wf, self.tmp_path, self.repo, self.tasks)
+        if file is not None:
+            engine.workflow_path, engine.workflow_source = file, file.read_bytes()
+        return _wave(engine)
 
     def status(self, task_id: str) -> str:
         return self.tasks.get_task(task_id).status
@@ -231,6 +236,58 @@ def test_a_lane_that_still_exists_lands_its_kept_tasks(tmp_path: Path, land_per:
     assert "T-1" in setup.commits_on_main()
     assert setup.status("T-1") == "done"
     assert _gone(outcome) == []
+
+
+@pytest.mark.parametrize("then", ["parked on T-2", "kept from a closed wave"])
+def test_a_lane_whose_branch_was_renamed_still_exists(tmp_path: Path, then: str) -> None:
+    if then == "parked on T-2":
+        setup, _ = _parked_on_t2(tmp_path)
+        setup.unflag("park-T-2")
+    else:
+        setup = Setup(tmp_path, land_per="unit")
+    _git(setup.lane(), "branch", "-m", "feature/p")
+
+    outcome = setup.wave()
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert sorted(_landed_tasks(outcome)) == ["T-1", "T-2"]
+    assert setup.status("T-1") == "done" and _gone(outcome) == []
+
+
+@pytest.mark.parametrize("code", [1, 75])
+@pytest.mark.parametrize("then", ["reopened", "lane removed"])
+def test_a_wave_that_stopped_after_its_merge_brought_its_tasks_to_the_base(
+    tmp_path: Path, code: int, then: str
+) -> None:
+    """T-1 lands and T-2 fails, so the lane is kept; the wave merges into main, and the step after
+    that fails or parks. A person closes the wave."""
+    setup = Setup(tmp_path, land_per="task", first_wave=False)
+    data = setup.wf.model_dump(mode="json", by_alias=True, exclude_defaults=True)
+    data["modules"]["after"]["cmd"] = (
+        f"case {{{{lane.branch}}}} in *wave-*) test ! -e {setup.flags}/stop-wave || exit {code};; esac"
+    )
+    file = tmp_path / "workflow.yaml"
+    file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    setup.wf = load_workflow(file)
+    setup.flag("stop-wave", "fail-T-2")
+    stopped = setup.wave(file)
+    assert not stopped.ok and "T-1" in setup.commits_on_main()
+    assert kept_lane_tasks(setup.runs) == {}
+    close_run(setup.runs, stopped.run_id, reason="merged, the publish step is broken")
+    assert kept_lane_tasks(setup.runs) == {}
+    setup.unflag("stop-wave", "fail-T-2")
+    setup.tasks.set_status("T-2", "ready")
+    if then == "reopened":
+        setup.tasks.set_status("T-1", "todo")
+    else:
+        setup.remove_lane()
+    before = setup.status("T-1")
+
+    outcome = setup.wave()
+
+    assert outcome.ok, outcome.error
+    assert _landed_tasks(outcome) == ["T-2"] and _gone(outcome) == []
+    assert setup.status("T-1") == before
 
 
 def test_a_continued_unit_run_on_a_removed_lane_names_no_task_of_earlier_unit_runs(tmp_path: Path) -> None:

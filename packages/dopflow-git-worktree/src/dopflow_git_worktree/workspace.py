@@ -251,8 +251,11 @@ class GitWorktreeProvider:
         )
 
     def has_lane(self, lane: str) -> bool | None:
-        """Whether the lane's branch exists, with or without a worktree of it; None when git cannot
-        tell."""
+        """Whether the lane's worktree exists, whatever branch it is on, or else the lane's branch;
+        None when git cannot tell."""
+        path = self.lane_path(lane)
+        if path.exists() and path.resolve() in self._registered_worktrees():
+            return True
         res = self._run(["show-ref", "--verify", "--quiet", f"refs/heads/{self.lane_branch(lane)}"])
         return {0: True, 1: False}.get(res.returncode)
 

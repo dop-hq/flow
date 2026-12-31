@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
 
+import yaml
 from pydantic import BaseModel, Field, TypeAdapter
 
 from dopflow.actor import Actor, git_actor
@@ -24,7 +25,7 @@ from dopflow.ownership import OwnedElsewhere, run_lock
 from dopflow.plain_console import printable
 from dopflow.processes import process_identity
 from dopflow.protocols import TaskPark, TokenUsage
-from dopflow.schema import RouteOverride
+from dopflow.schema import UNCHECKED_PLUGINS, RouteOverride, journaled_workflow_spec
 from dopflow.unit_plan import LeftOut, Package, describe
 
 
@@ -3249,15 +3250,49 @@ def _completed_at(events: Sequence[JournalEvent]) -> datetime | None:
 
 
 def _reached_base(runs_dir: Path, wave_run: str, *, _cache: _RunCache | None = None) -> datetime | None:
-    """When the wave run `wave_run` brought its wave lane to the base: the time it completed, None
-    when it has not, or when its latest start skipped its land flow (`land_skipped`)."""
+    """When the wave run `wave_run` brought its wave lane to the base: the time it completed, or, for
+    one that has not, the time its land flow moved the base (`_moved_base_at`). None when it did
+    neither, or when its latest start skipped its land flow (`land_skipped`)."""
     journal = EventJournal(runs_dir / wave_run)
     events = _cache.events(journal) if _cache is not None else journal.read_events()
     state = _cache.state(journal) if _cache is not None else reconstruct_state(events)
     last_start = max((i for i, ev in enumerate(events) if isinstance(ev, RunStartedEvent)), default=0)
-    if state.status != "completed" or any(isinstance(ev, LandSkippedEvent) for ev in events[last_start:]):
+    if any(isinstance(ev, LandSkippedEvent) for ev in events[last_start:]):
         return None
-    return _completed_at(events)
+    return _completed_at(events) if state.status == "completed" else _moved_base_at(journal.run_dir, events)
+
+
+def _moved_base_at(run_dir: Path, events: list[JournalEvent]) -> datetime | None:
+    """When a `base-write` node of the land flow last moved the base in the latest pass of the run of
+    `events`: a step after it, such as a publish, can fail or park the run though the base has the
+    work. None when none did, or when the workflow the run journaled cannot be read."""
+    flows: dict[str, str] = {}  # the flow of each `base-write` node
+    moved: list[tuple[str, str]] = []  # flow and time
+    for ev in latest_pass(events):
+        if isinstance(ev, NodeStartedEvent) and ev.access == "base-write":
+            flows[ev.node_id] = ev.flow
+        elif isinstance(ev, NodeCompletedEvent) and ev.base_head is not None and ev.node_id in flows:
+            moved.append((flows[ev.node_id], ev.ts))
+    land = _land_flows(run_dir, events) if moved else set()
+    return next((datetime.fromisoformat(ts) for flow, ts in reversed(moved) if flow in land), None)
+
+
+def _land_flows(run_dir: Path, events: list[JournalEvent]) -> set[str]:
+    """The flows the land flow walks in the workflow the run of `events` journaled at its latest
+    start; none without a copy that still reads."""
+    started = [ev for ev in events if isinstance(ev, RunStartedEvent) and ev.workflow_file]
+    if not started or (source := started[-1].workflow_file) is None:
+        return set()
+    copy = (run_dir / source.copy_path).resolve()
+    if not copy.is_relative_to(run_dir.resolve()):
+        return set()
+    try:
+        spec = journaled_workflow_spec(
+            copy.read_bytes(), source.extends or [], context={UNCHECKED_PLUGINS: True}
+        )
+    except (OSError, ValueError, yaml.YAMLError):
+        return set()
+    return set(spec.flows_of(spec.scheduler.land)) if spec.scheduler.land else set()
 
 
 def unended_landed_tasks(

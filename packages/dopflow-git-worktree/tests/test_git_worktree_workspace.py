@@ -295,6 +295,16 @@ def test_has_lane_follows_the_branch_and_not_the_worktree(tmp_path: Path) -> Non
     assert provider.has_lane("lane-h") is False
 
 
+def test_has_lane_knows_a_worktree_whose_branch_was_renamed(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-h", "main")
+    _git(ws.path, "branch", "-m", "feature/p")
+
+    assert provider.has_lane("lane-h") is True
+    assert provider.acquire("lane-h", "main").branch == "feature/p"
+
+
 def test_has_lane_cannot_tell_when_git_fails(tmp_path: Path) -> None:
     assert GitWorktreeProvider(tmp_path).has_lane("lane-h") is None
 

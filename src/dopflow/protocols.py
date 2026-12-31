@@ -486,8 +486,8 @@ class WorkspaceProvider(Protocol):
     commits an earlier wave lane brought onto its lane, and fails the unit when that raises; a
     provider without them takes a kept lane over as it is. `has_lane(lane)` (optional) returns
     whether the lane `lane` exists, so that `acquire` would continue it rather than create it anew,
-    or None when the provider cannot tell; with commits, the lane is its branch, whether or not a
-    worktree of it stands. A pool asks it before it counts on the passes earlier unit runs left on a
+    or None when the provider cannot tell; with commits, the lane is its worktree, whatever branch
+    that is on, and without one its branch. A pool asks it before it counts on the passes earlier unit runs left on a
     unit lane; without it, or on None, the run journals alone decide what a lane holds. It only
     reads. `landing_branch(base_name)` and
     `landing_checkout(branch)` (optional, together) keep a landing on its target:

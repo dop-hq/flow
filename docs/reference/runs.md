@@ -185,7 +185,8 @@ A unit run of several tasks journals `pass_ended` (`task_id`, `landed`, `met_ac`
 A later unit run of the unit reads `pass_ended` to know which tasks a kept lane holds.
 A kept lane holds a task until its latest pass has reached the base.
 The pass of a unit run reaches the base once it landed on a wave lane and that wave run completed without `land_skipped`.
-A wave run that failed, was closed or skipped its land flow brought nothing there, and neither has one that has not ended.
+A wave run that has not completed, because it failed, parked or was closed, brought its lane there only if a `base-write` step of its land flow moved the base; a later step, such as a publish, can fail after that.
+A wave run that skipped its land flow brought nothing there.
 A task that a run outside a wave landed is on the base too.
 A lane the engine released (`lane_release` with `released: true`) holds no task.
 The passes of a unit run you closed stay on the lane, as its branch carries their commits: the next unit run of the unit that lands names them.
