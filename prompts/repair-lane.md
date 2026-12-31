@@ -6,7 +6,7 @@ This is run {{run.id}}. Journals and claude stream logs of this run (`{{run.dir}
 
 The lane was built, gated, reviewed and committed. Meanwhile the base moved, so dopflow rebased the lane branch `{{lane.branch}}` onto `{{base.ref}}`. The rebase went through without a textual conflict. Then the gate failed on the rebased lane. Node `{{failure.node}}` reported:
 
-{{failure.error}}
+{{failure.quoted}}
 
 The gate passed before the rebase, so the failure most likely comes from a semantic conflict: a change on the base and the lane's change merge cleanly but break each other. Examples: the lane renames a module or function that a test or module the base brought in still uses; the base changes a signature the lane calls.
 

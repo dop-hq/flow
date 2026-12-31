@@ -27,6 +27,14 @@ into `cost_usd_estimated`, apart from the measured total, and shown as `~$… es
 both parts counts in both. A session with neither,
 or that was cut off before any attempt of it ended, has an unknown cost: its node is listed under
 `cost_usd.unknown` and counted in `cost_unknown_nodes`, never as $0.
+
+Runner cost is what the commands of `exec` nodes reported (`dopflow.engine.exec_meta`). It is part
+of the totals above, its estimated part among the estimated costs, and `runners` shows it apart
+from the agent cost (`agent_cost_usd`), with the remote runs of each target.
+
+A resumed attempt that an adapter older than its `resumed_usage_since` ran holds the session's totals
+as its own figures; such attempts are listed per task under `overcounted` and counted in
+`overcounted_attempts`, and their figures stay as journaled.
 """
 
 from __future__ import annotations
@@ -38,18 +46,22 @@ from pathlib import Path
 from typing import Any
 
 from dopflow.feedback import FeedbackFile, summarize
+from dopflow.git_read import read_only_git
+from dopflow.harnesses import harness_resumed_usage_since
 from dopflow.journal import (
     BoardTransitionEvent,
     EdgeTakenEvent,
     EventJournal,
     JournalEvent,
     LoopEndedEvent,
+    NodeCancelledEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
     OpenHumanCriteriaEvent,
     PassEndedEvent,
+    RemoteRun,
     RunCompletedEvent,
     RunStartedEvent,
     RunState,
@@ -57,6 +69,7 @@ from dopflow.journal import (
     WorkDiscardedEvent,
     agent_route_text,
     board_task,
+    cost_parts,
     estimate_text,
     format_duration,
     head_state_text,
@@ -69,8 +82,10 @@ from dopflow.journal import (
     without_stale_loop_ends,
 )
 from dopflow.outputs import PARK_KEY, is_findings_key, is_verdicts_key
+from dopflow.plugins import contract_older
 from dopflow.protocols import TaskPark
 from dopflow.schema import EXPERIMENT_PREFIX
+from dopflow.terminal import printable
 from dopflow.wave_view import unit_run_journals
 
 SEVERITIES = ("high", "medium", "low")
@@ -95,8 +110,124 @@ def findings_result(outputs: dict[str, Any]) -> str:
     return "findings: " + (", ".join(parts) or "none")
 
 
+_RUNNER_SUMS = ("runs", "duration_ms", "cost_usd", "cost_usd_estimated", "runs_without_cost", "runs_without_duration")
+_COSTS = ("cost_usd", "cost_usd_estimated")
+_UNKNOWN = (("runs_without_cost", "cost"), ("runs_without_duration", "duration"))
+
+
+def _runner_row(run: RemoteRun) -> dict[str, Any]:
+    """The figures of one remote run."""
+    cost = run.cost_usd or 0.0
+    estimated = run.cost_source == "estimated"
+    return {
+        "runs": 1,
+        "duration_ms": run.duration_ms or 0,
+        "cost_usd": 0.0 if estimated else cost,
+        "cost_usd_estimated": cost if estimated else 0.0,
+        "runs_without_cost": int(run.cost_usd is None),
+        "runs_without_duration": int(run.duration_ms is None),
+    }
+
+
+def _totalled(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The sum of runner figures, with `duration_ms` in minutes as well."""
+    total: dict[str, Any] = {k: sum(r[k] for r in rows) for k in _RUNNER_SUMS}
+    total.update({k: round(float(total[k]), 6) for k in _COSTS})
+    total["minutes"] = round(total["duration_ms"] / 60_000, 1)
+    return total
+
+
+def _sum_runners(figures: list[dict[str, Any]]) -> dict[str, Any]:
+    """The `runners` item over `figures`: the runner cost and remote runs, in total and per target,
+    and the cost no remote run accounts for (`untargeted`)."""
+    targets: dict[str, list[dict[str, Any]]] = {}
+    for figure in figures:
+        for target, row in figure["by_target"].items():
+            targets.setdefault(target, []).append(row)
+    return {
+        **_totalled(figures),
+        "untargeted": {k: round(float(sum(f["untargeted"][k] for f in figures)), 6) for k in _COSTS},
+        "by_target": {
+            target: {"backend": next((r["backend"] for r in rows if r["backend"]), None), **_totalled(rows)}
+            for target, rows in sorted(targets.items())
+        },
+    }
+
+
+def _event_runners(measured: float | None, estimated: float | None, runs: list[RemoteRun]) -> dict[str, Any]:
+    """The `runners` item of one `exec` node event: its cost is the runner cost, which its remote
+    runs split by target."""
+    by_target: dict[str, list[RemoteRun]] = {}
+    for run in runs:
+        by_target.setdefault(printable(run.target), []).append(run)
+    targets = {
+        target: {
+            "backend": next((printable(r.backend) for r in rows if r.backend), None),
+            **_totalled([_runner_row(r) for r in rows]),
+        }
+        for target, rows in by_target.items()
+    }
+    cost = {"cost_usd": measured or 0.0, "cost_usd_estimated": estimated or 0.0}
+    return {
+        **_totalled([_runner_row(r) for r in runs]),
+        **cost,
+        "untargeted": {k: max(0.0, round(cost[k] - sum(t[k] for t in targets.values()), 6)) for k in _COSTS},
+        "by_target": targets,
+    }
+
+
+def _overcounted_attempts(events: list[JournalEvent]) -> dict[str, list[int]]:
+    """Node key -> the attempts whose tokens and cost count their session's earlier attempts again:
+    they continue a session that already booked tokens, and the adapter that ran them is older than
+    its `resumed_usage_since`. Each pass of the run numbers its attempts anew, so a number appears
+    once for every pass that has such an attempt."""
+    started: dict[str, NodeStartedEvent] = {}
+    session: dict[str, str] = {}
+    booked: set[str] = set()
+    found: dict[str, list[int]] = {}
+    counted: set[tuple[str, int, int]] = set()  # node key, pass, attempt
+    passes = 0
+    for ev in events:
+        if isinstance(ev, RunStartedEvent) and not ev.resumed:
+            passes += 1
+        elif isinstance(ev, NodeStartedEvent):
+            started[node_key(ev.node_id, ev.task_id)] = ev
+        elif isinstance(ev, SessionBoundEvent):
+            session[node_key(ev.node_id, ev.task_id)] = ev.session_id
+        elif isinstance(ev, NodeCompletedEvent | NodeFailedEvent | NodeWaitingEvent) and ev.tokens > 0:
+            key = node_key(ev.node_id, ev.task_id)
+            sid, start = session.get(key), started.get(key)
+            if sid is None or start is None or not start.harness:
+                continue
+            if sid in booked:
+                since = harness_resumed_usage_since(start.harness)
+                if since is not None and contract_older(start.adapter_contract, since):
+                    execution = (key, passes, start.attempt)
+                    if execution not in counted:
+                        counted.add(execution)
+                        found.setdefault(key, []).append(start.attempt)
+            booked.add(sid)
+    return found
+
+
+def overcounted_text(count: int) -> str:
+    """The mark behind figures that hold `count` resumed attempts counted too high; empty for none."""
+    if not count:
+        return ""
+    return f" · counted too high: {count} resumed attempt{'s' if count > 1 else ''}"
+
+
 def _ts(iso: str) -> datetime:
     return datetime.fromisoformat(iso)
+
+
+def _git_out(repo: Path, args: list[str]) -> str:
+    """The output of a reading git command in `repo`, or "" when it fails."""
+    try:
+        proc = read_only_git(args, repo, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
 
 
 def _commit_of(repo: Path, task_id: str, start: str, end: str | None) -> dict[str, str] | None:
@@ -107,14 +238,11 @@ def _commit_of(repo: Path, task_id: str, start: str, end: str | None) -> dict[st
     start counts. Reads with `git log` only.
     """
     since = (_ts(start) - timedelta(seconds=1)).isoformat()
-    cmd = ["git", "-C", str(repo), "log", "--all", "--reverse", "--fixed-strings", f"--grep={task_id}"]
+    cmd = ["log", "--all", "--reverse", "--fixed-strings", f"--grep={task_id}"]
     cmd += [f"--since={since}", "--format=%H%x00%s"]
     if end is not None:
         cmd.append(f"--until={(_ts(end) + timedelta(seconds=1)).isoformat()}")
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
+    out = _git_out(repo, cmd)
     if not out:
         return None
     sha, _, subject = out.splitlines()[0].partition("\0")
@@ -125,11 +253,7 @@ def _subject_of(repo: Path | None, sha: str) -> str:
     """The subject of commit `sha` (reachable or not), or "" when git cannot read it."""
     if repo is None:
         return ""
-    cmd = ["git", "-C", str(repo), "log", "-1", "--format=%s", sha, "--"]
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    return _git_out(repo, ["log", "-1", "--format=%s", sha, "--"])
 
 
 def _commit(
@@ -205,6 +329,7 @@ def build_report(
     # a session's measured and estimated parts; a session with neither has an unknown cost, not $0
     session_cost = session_costs(events)
     session_estimate = session_estimates(events)
+    overcounted = _overcounted_attempts(events)
 
     task_ids: list[str | None] = []
     for ev in events:
@@ -246,6 +371,8 @@ def build_report(
         modules: dict[str, str | None] = {}
         node_types: dict[str, str] = {}
         exec_costs: dict[str, float] = {}
+        exec_estimates: dict[str, float] = {}
+        runners: list[dict[str, Any]] = []
         board: dict[str, Any] | None = None
         records: dict[str, Any] = dict.fromkeys(recorded)
         # per review node and findings key, each round's findings with its place in the journal
@@ -258,6 +385,16 @@ def build_report(
                 human += ev.items
             if getattr(ev, "task_id", None) != task_id:
                 continue
+            if (
+                isinstance(ev, NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent | NodeCancelledEvent)
+                and node_types.get(ev.node_id) == "exec"
+            ):
+                measured, estimated = cost_parts(ev)
+                if measured is not None:
+                    exec_costs[ev.node_id] = exec_costs.get(ev.node_id, 0.0) + measured
+                if estimated is not None:
+                    exec_estimates[ev.node_id] = exec_estimates.get(ev.node_id, 0.0) + estimated
+                runners.append(_event_runners(measured, estimated, ev.runs or []))
             if isinstance(ev, NodeStartedEvent):
                 if ev.experiment and ev.arm:
                     experiments[ev.experiment] = ev.arm  # the arm policy.yaml assigned
@@ -286,8 +423,6 @@ def build_report(
                 if commit_start is None and ev.node_type == "exec" and (ev.module or "").startswith("commit"):
                     commit_start, commit_node = ev.ts, ev.node_id
             elif isinstance(ev, NodeWaitingEvent | NodeCompletedEvent | NodeFailedEvent):
-                if node_types.get(ev.node_id) == "exec" and ev.cost_usd is not None:
-                    exec_costs[ev.node_id] = exec_costs.get(ev.node_id, 0.0) + ev.cost_usd
                 open_entry = open_attempt.get(ev.node_id)
                 node = nodes.setdefault(ev.node_id, _node_entry())
                 node["tokens"] += ev.tokens
@@ -417,9 +552,19 @@ def build_report(
                     node_estimates[node_id] = node_estimates.get(node_id, 0.0) + session_estimate[sid]
                 if sid not in session_cost and sid not in session_estimate and node_id not in unknown:
                     unknown.append(node_id)
+        # what the sessions cost, before the runners' cost joins it
+        agent_cost, agent_estimate = sum(node_costs.values()), sum(node_estimates.values())
         for exec_node_id, exec_cost in exec_costs.items():
             node_costs[exec_node_id] = node_costs.get(exec_node_id, 0.0) + exec_cost
+        for exec_node_id, exec_estimate in exec_estimates.items():
+            node_estimates[exec_node_id] = node_estimates.get(exec_node_id, 0.0) + exec_estimate
         outcome, park = _task_outcome(events, state, task_id)
+        too_high = [
+            {"node": node_id, "attempts": attempt_numbers}
+            for nkey, attempt_numbers in overcounted.items()
+            for node_id in nodes
+            if nkey == node_key(node_id, task_id)
+        ]
         # the engine checks criteria on the board only for a task that ended ok
         checked = sorted(
             f"{kind} #{n}"
@@ -439,9 +584,14 @@ def build_report(
                 "estimated_total": round(sum(node_estimates.values()), 6),
                 "unknown": unknown,
             },
+            "agent_cost_usd": round(agent_cost, 6),
+            "agent_cost_usd_estimated": round(agent_estimate, 6),
+            "runners": _sum_runners(runners),
             "tokens": _tokens(
                 sum(n["tokens"] for n in nodes.values()), sum(n["cached_tokens"] for n in nodes.values())
             ),
+            # resumed attempts whose tokens and cost hold their session's earlier attempts again
+            "overcounted": too_high,
             "nodes": nodes,
             "agents": _agent_ranges(agent_attempts, run_id=run_id),
             "duration_ms": {"attempts": attempts, "total": sum(a["duration_ms"] for a in attempts)},
@@ -492,7 +642,11 @@ def build_report(
         "cost_usd": round(sum(t["cost_usd"]["total"] for t in tasks), 6),
         "cost_usd_estimated": round(sum(t["cost_usd"]["estimated_total"] for t in tasks), 6),
         "cost_unknown_nodes": sum(len(t["cost_usd"]["unknown"]) for t in tasks),
+        "agent_cost_usd": round(sum(t["agent_cost_usd"] for t in tasks), 6),
+        "agent_cost_usd_estimated": round(sum(t["agent_cost_usd_estimated"] for t in tasks), 6),
+        "runners": _sum_runners([t["runners"] for t in tasks]),
         "tokens": _tokens(sum(t["tokens"]["total"] for t in tasks), sum(t["tokens"]["cached"] for t in tasks)),
+        "overcounted_attempts": sum(len(o["attempts"]) for t in tasks for o in t["overcounted"]),
         # warnings the run journaled, such as a workflow or policy file that changed under it
         "warnings": list(state.warnings),
         "tasks": tasks,
@@ -614,6 +768,10 @@ def _sum_of(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "cost_usd": round(sum(r["cost_usd"] for r in runs), 6),
         "cost_usd_estimated": round(sum(r["cost_usd_estimated"] for r in runs), 6),
         "cost_unknown_nodes": sum(r["cost_unknown_nodes"] for r in runs),
+        "agent_cost_usd": round(sum(r["agent_cost_usd"] for r in runs), 6),
+        "agent_cost_usd_estimated": round(sum(r["agent_cost_usd_estimated"] for r in runs), 6),
+        "runners": _sum_runners([r["runners"] for r in runs]),
+        "overcounted_attempts": sum(r["overcounted_attempts"] for r in runs),
         "duration_ms": sum(r["duration_ms"] for r in runs),
         "review_rounds": sum(len(t["review_rounds"]) for t in tasks),
         "open_findings": sum(t["open_findings"] for t in tasks),
@@ -696,11 +854,38 @@ def _tokens(total: int, cached: int) -> dict[str, Any]:
 
 def _cost_text(cost: float, unknown: int, estimated: float | None = None) -> str:
     """The measured cost, with the estimated cost (marked as such) and the count of nodes of unknown
-    cost kept apart from it."""
+    cost kept apart from it; a cost that is estimated as a whole shows as the estimate alone."""
     text = f"${cost:.4f}"
     if estimated:
-        text += f" + {estimate_text(estimated)}"
+        text = f"{text} + {estimate_text(estimated)}" if cost else estimate_text(estimated)
     return text + (f" (+{unknown} nodes of unknown cost)" if unknown else "")
+
+
+def _count_text(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _runner_lines(figures: dict[str, Any]) -> list[str]:
+    """The agent cost beside the runner cost, then the runner cost per target; nothing without a
+    runner. `figures` is a run's report, a wave's sum or a total row."""
+    runners = figures["runners"]
+    if not runners["runs"] and not any(runners[k] for k in _COSTS):
+        return []
+    agents = _cost_text(figures["agent_cost_usd"], figures["cost_unknown_nodes"], figures["agent_cost_usd_estimated"])
+    head = f"agents {agents} · runners {_cost_text(runners['cost_usd'], 0, runners['cost_usd_estimated'])}"
+    if runners["runs"]:
+        head += f" · {_count_text(runners['runs'], 'remote run')} · {runners['minutes']:.1f} min"
+    lines = [head]
+    for target, t in runners["by_target"].items():
+        unknown = ", ".join(f"{t[key]} of unknown {what}" for key, what in _UNKNOWN if t[key])
+        lines.append(
+            f"  {target}: {_count_text(t['runs'], 'run')}{f' ({unknown})' if unknown else ''}"
+            f" · {t['minutes']:.1f} min · {_cost_text(t['cost_usd'], 0, t['cost_usd_estimated'])}"
+        )
+    rest = runners["untargeted"]
+    if runners["by_target"] and any(rest[k] >= 0.00005 for k in _COSTS):
+        lines.append(f"  not split by target: {_cost_text(rest['cost_usd'], 0, rest['cost_usd_estimated'])}")
+    return lines
 
 
 def _tokens_text(tok: dict[str, Any]) -> str:
@@ -739,7 +924,8 @@ def _transition_text(tr: dict[str, Any] | None) -> str:
 def render_report(report: dict[str, Any]) -> str:
     """The report as plain text."""
     head = f"Run {report['run_id']} · workflow={report['workflow']} · {report['outcome']}"
-    lines = [head + f" · {format_duration(report['duration_ms'])} · {_cost_text(report['cost_usd'], report['cost_unknown_nodes'], report.get('cost_usd_estimated'))} · {_tokens_text(report['tokens'])}"]
+    lines = [head + f" · {format_duration(report['duration_ms'])} · {_cost_text(report['cost_usd'], report['cost_unknown_nodes'], report.get('cost_usd_estimated'))} · {_tokens_text(report['tokens'])}{overcounted_text(report['overcounted_attempts'])}"]
+    lines += _runner_lines(report)
     if report["error"]:
         lines.append(f"error: {report['error']}")
     lines += [f"warning: {w}" for w in report.get("warnings", [])]
@@ -749,7 +935,9 @@ def render_report(report: dict[str, Any]) -> str:
             f"Wave sum · {s['runs'] - 1} unit runs · {s['tasks']} tasks · {format_duration(s['duration_ms'])}"
             f" · {_cost_text(s['cost_usd'], s['cost_unknown_nodes'], s.get('cost_usd_estimated'))}"
             f" · {_tokens_text(s['tokens'])} · {s['review_rounds']} review rounds · {s['open_findings']} open findings"
+            f"{overcounted_text(s['overcounted_attempts'])}"
         )
+        lines += _runner_lines(s)
     if "feedback" in report.get("sum", {}):
         lines.append(_feedback_text(report["sum"]["feedback"]))
     elif "feedback" in report:
@@ -802,6 +990,11 @@ def _task_lines(report: dict[str, Any]) -> list[str]:
         lines += [f"    {n}: {estimate_text(c)}" for n, c in cost.get("estimated", {}).items()]
         lines += [f"    {n}: unknown" for n in cost["unknown"]]
         lines.append(f"  {_tokens_text(t['tokens'])}")
+        lines += [
+            f"  counted too high (tokens and cost): {o['node']} attempt {', '.join(map(str, o['attempts']))}"
+            " booked its resumed session's earlier attempts again"
+            for o in t["overcounted"]
+        ]
         lines += [
             f"    {n}: {nd['harness']} · {_route_text(nd)} · {_tokens_text(_tokens(nd['tokens'], nd['cached_tokens']))}"
             for n, nd in t["nodes"].items()
@@ -932,7 +1125,8 @@ def run_summary_note(report: dict[str, Any], task_id: str | None) -> str:
     text = f"cost {_cost_text(cost['total'], len(cost['unknown']), cost.get('estimated_total'))}"
     if cost["unknown"]:
         text += f"; unknown cost: {', '.join(cost['unknown'])}"
-    lines.append(text)
+    too_high = sum(len(o["attempts"]) for o in t["overcounted"])
+    lines.append(text + overcounted_text(too_high))
     agents = t.get("agents", [])
     run_id = report["run_id"]
     lines.append("agents:" if agents else "agents: none")
@@ -959,11 +1153,13 @@ def render_reports(reports: dict[str, Any]) -> str:
     """Several runs as plain text: one block per run, then the total row."""
     blocks = [render_report(r) for r in reports["runs"]]
     t = reports["total"]
-    blocks.append(
+    total = (
         f"Total · {t['runs']} runs · {t['tasks']} tasks · {t['failed']} failed · {t['parked']} parked"
         f" · {format_duration(t['duration_ms'])} · {_cost_text(t['cost_usd'], t['cost_unknown_nodes'], t.get('cost_usd_estimated'))}"
         f" · {_tokens_text(t['tokens'])} · {t['review_rounds']} review rounds · {t['open_findings']} open findings"
+        f"{overcounted_text(t['overcounted_attempts'])}"
     )
+    blocks.append("\n".join([total, *_runner_lines(t)]))
     if "feedback" in t:
         blocks.append(_feedback_text(t["feedback"]))
     return "\n\n".join(blocks)

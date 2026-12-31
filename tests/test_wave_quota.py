@@ -10,16 +10,21 @@ import pytest
 from test_limit_retry import T0
 
 pytestmark = pytest.mark.usefixtures("pool_order")
-from test_wave import Execs, _data, _events, _tasks, _unit_runs, _wave
+from test_wave import Execs, FakeHarness, _data, _events, _tasks, _unit_runs, _wave
+from test_wave import _engine as _wave_engine
+from test_wave_lane_gone import VanishingLanes
 from waits import journaled, until
 
 from dopflow.engine import StepEngine, interrupted_waves
 from dopflow.journal import (
+    KeptLaneGoneEvent,
     PoolEndedEvent,
     RunCompletedEvent,
+    StartDroppedEvent,
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
+    kept_lane_tasks,
 )
 from dopflow.protocols import EventCallback, RateWindow, SessionRequest, SessionResult
 from dopflow.routing import PolicyRouter
@@ -208,3 +213,56 @@ def test_a_wait_of_zero_minutes_holds_a_parked_unit_run_instead_of_waiting_for_i
     assert harness.sessions() == [("T-1", None)]
     events = _events(outcome.events_path)
     assert [(e.unit, e.waits) for e in events if isinstance(e, UnitRunParkedEvent)] == [("T-1", False)]
+
+
+@pytest.mark.parametrize("slow_s", [15 * 60, 35 * 60], ids=["the pool waits", "the reset has passed"])
+def test_a_lane_removed_while_its_unit_run_is_held_is_seen_before_it_continues(tmp_path: Path, slow_s: int) -> None:
+    data = _data()
+    data["units"] = {"by": "parent"}
+    data["modules"]["impl"]["requires"] = "llm(task:{{task.tier}})"
+    wf = WorkflowSpec.model_validate(data)
+    tasks = _tasks(
+        tmp_path / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "tier": "a"},
+        {"id": "T-2", "parent_id": "P", "tier": "a"},
+        {"id": "S-1", "tier": "b", "status": "todo"},
+    )
+    lanes = VanishingLanes(tmp_path / "lanes")
+    router = PolicyRouter(_policy())
+    first = _wave(_wave_engine(wf, tmp_path, tasks, FakeHarness(fail={"T-2"}), Execs(), router=router, workspace=lanes))
+    assert kept_lane_tasks(tmp_path / "runs") == {"P": ["T-1"]}, first.error
+
+    tasks.set_status("T-2", "ready")
+    tasks.set_status("S-1", "ready")
+    clock = Clock()
+    # the reset lies 30 min away, so the pool holds P; once S-1 ends, it waits for what is left of it
+    reset_in = 30 * 60
+    harness = QuotaHarness(clock, limited="T-2", reset_in=reset_in, slow="S-1", slow_s=slow_s)
+    harness.runs_dir = tmp_path / "runs"
+    # the lane goes during the wait, or, with no wait left, once S-1 ended
+    lanes.gone = (
+        (lambda: clock.slept)
+        if slow_s < reset_in
+        else (lambda: journaled(tmp_path / "runs", UnitRunEndedEvent, unit="S-1"))
+    )
+    engine = StepEngine(
+        wf,
+        runs_dir=tmp_path / "runs",
+        router=PolicyRouter(_policy(), clock=clock),
+        tasks=tasks,
+        workspace=lanes,
+        harness_factory=lambda name: harness,
+        exec_runner=Execs(),
+        sleep_fn=clock.sleep,
+        on_harness_switch="park",
+    )
+    outcome = _wave(engine)
+
+    assert outcome.ok and outcome.landed, outcome.error
+    assert bool(clock.slept) == (slow_s < reset_in)
+    assert {u.unit_id: u.landed_tasks for u in outcome.units} == {"S-1": ["S-1"], "P": ["T-2"]}
+    assert [e.tasks for e in _events(outcome.events_path) if isinstance(e, KeptLaneGoneEvent)] == [["T-1"]]
+    # the session T-2 parked in wrote to the removed lane: T-2 goes on in a new one
+    assert harness.sessions()[-1] == ("T-2", None)
+    unit_run = _unit_runs(outcome)["P"]
+    assert [e.session_id for e in unit_run.read_events() if isinstance(e, StartDroppedEvent)] == ["s-T-2"]

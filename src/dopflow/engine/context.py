@@ -295,6 +295,15 @@ DIFF_OUTPUTS = sorted(k for k in ENGINE_DEFINED_OUTPUTS if k.startswith("diff.")
 """Outputs a node may declare for the `diff` section when the workspace provider has no `diff_stats`."""
 
 
+def _quoted_block(text: str) -> str:
+    """`text` as a Markdown code block it cannot end: its `~` fence is longer than any run of `~`
+    in the text."""
+    longest = max((len(run) for run in re.findall(r"~+", text)), default=0)
+    fence = "~" * max(4, longest + 1)
+    body = text.rstrip("\r\n")
+    return f"{fence}\n{body}\n{fence}"
+
+
 def _delivered(outputs: dict[str, Any]) -> dict[str, Any]:
     """The declared outputs delivered so far, as the context seeds them: without the engine-owned
     keys (`failure.*`, the `diff.*` figures, `task.park`), each deprecated output also under the
@@ -341,7 +350,11 @@ def _task_context(
                 **{m: [] for m in modules},
                 **(journal.snapshots(task.id) if journal and task else {}),
             },
-            "failure": {"node": outputs.get("failure.node", ""), "error": outputs.get("failure.error", "")},
+            "failure": {
+                "node": outputs.get("failure.node", ""),
+                "error": outputs.get("failure.error", ""),
+                "quoted": _quoted_block(outputs.get("failure.error", "")),
+            },
             "diff": {
                 **{k.split(".", 1)[1]: outputs[k] for k in DIFF_OUTPUTS if k in outputs},
                 "touches_tests": bool(outputs.get("diff.touches_tests", False)),
@@ -554,6 +567,7 @@ class ContextMixin(EngineHost):
         attempt: tuple[str, int] | None = None,
         node: tuple[str, ModuleSpec] | None = None,
         reruns: Sequence[int] = (),
+        lane_ws: Workspace | None = None,
     ) -> dict[str, Any]:
         """The template context of `task`, with `wave` in a wave run and its unit runs (a wave
         step's `task` is empty); with `attempt` (the step's name and attempt number) it
@@ -561,10 +575,12 @@ class ContextMixin(EngineHost):
         and its module) `attempt.previous_findings`: the findings output the node's previous attempt
         in this run delivered, `[]` on its first attempt, and `attempt.full_prompt`: the absolute path
         of the prompt file the node last sent in full for this task, empty before the first, and
-        `attempt.start_head`: the lane's HEAD when the node first started since it last completed, so
-        an attempt that repeats an unfinished or failed one reads the HEAD from before it.
+        `attempt.start_head`: the lane's HEAD when the node first started since it last completed or
+        lost that start with a removed lane (`start_dropped`), so an attempt that repeats an
+        unfinished or failed one reads the HEAD from before it.
         `reruns` are the failed attempts this one runs again: the previous attempt is the one
-        before them."""
+        before them. `lane_ws` is the lane when `ws` is a disposable copy of it: `diff` is read
+        from the lane."""
         extra = _lane_context(ws) if ws is not None else {}
         if attempt is not None:
             step_id, number = attempt
@@ -596,8 +612,8 @@ class ContextMixin(EngineHost):
             unit=self._unit_by_run.get(journal.run_id),
         )
         if ws is not None:
-            workspace, paths = self.workspace, self.workflow.diff.test_paths
-            ctx["diff"] = _LazyDiff(ctx.get("diff", {}), lambda: _diff_figures(workspace, ws, paths))
+            workspace, paths, at = self.workspace, self.workflow.diff.test_paths, lane_ws or ws
+            ctx["diff"] = _LazyDiff(ctx.get("diff", {}), lambda: _diff_figures(workspace, at, paths))
         members = self._unit_members_by_run.get(journal.run_id)
         package = self._package_by_run.get(journal.run_id)
         if package and package[0].id != task.id:

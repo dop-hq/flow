@@ -11,6 +11,8 @@ from test_wave import Execs, FakeHarness, _data, _engine, _events, _tasks, _unit
 from test_wave_resume import HangingHarness, _interrupt
 
 from dopflow.engine import ExecResult, ResumeConfigChanged, StepEngine, interrupted_waves
+from dopflow.engine.plan import build_plan
+from dopflow.engine.resume_config import diff_run_config
 from dopflow.journal import (
     BoardTransitionEvent,
     EventJournal,
@@ -898,3 +900,243 @@ def test_a_task_the_split_left_out_is_parked_once_across_a_resume(tmp_path: Path
     parks = [e.task_id for e in events if isinstance(e, BoardTransitionEvent) and e.task_event == "parked"]
     assert parks == ["T-3"]
     assert [tid for tid, status, *_ in tasks.status_updates if status == "blocked"] == ["T-3"]
+
+
+# ------------------------------------------------------------------ templated prompt paths
+
+
+def _templated_unit(tmp_path: Path, module: str, prompt: str) -> tuple[dict[str, Any], Any]:
+    """A unit of T-1 and T-2 under `resume.on_change: stop` whose `module` has the templated path
+    `prompt`, interrupted in T-2."""
+    for name in ("split.md", "split-P.md"):
+        (tmp_path / name).write_text("Split {{unit.tasks}}")
+    for task_id in ("T-1", "T-2"):
+        (tmp_path / f"impl-{task_id}.md").write_text("Implement {{task.id}} " + task_id)
+    data = _split_agent_data()
+    data["modules"][module]["prompt"] = prompt
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    _interrupt(_split_engine(data, tmp_path, tasks, SplitHarness(hang={"T-2"})), hung="T-2")
+    return data, tasks
+
+
+@pytest.mark.parametrize(
+    ("module", "prompt"),
+    [("split", "split-{{unit.id}}.md"), ("impl", "impl-{{task.id}}.md"), ("impl", "impl-{{task.title}}.md")],
+)
+def test_an_unchanged_templated_prompt_path_is_no_change_on_resume(tmp_path: Path, module: str, prompt: str) -> None:
+    data, tasks = _templated_unit(tmp_path, module, prompt)
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness()))
+
+    assert outcome.ok, outcome.error
+    for path in (tmp_path / "runs").glob("*/events.jsonl"):
+        assert not [e for e in _events(path) if isinstance(e, ResumeConfigChangedEvent)]
+
+
+@pytest.mark.parametrize(
+    ("module", "prompt", "file", "node"),
+    [
+        ("split", "split-{{unit.id}}.md", "split-P.md", "node:T-1::unit/split"),
+        ("impl", "impl-{{task.id}}.md", "impl-T-2.md", "node:T-2::unit/impl"),
+    ],
+)
+def test_a_changed_file_behind_a_templated_prompt_path_is_reported_on_resume(
+    tmp_path: Path, module: str, prompt: str, file: str, node: str
+) -> None:
+    data, tasks = _templated_unit(tmp_path, module, prompt)
+    (tmp_path / file).write_text("changed")
+
+    with pytest.raises(ResumeConfigChanged) as err:
+        _wave(_split_engine(data, tmp_path, tasks, FakeHarness()))
+
+    assert [c.item for c in err.value.changes if c.item.startswith("node:")] == [node]
+
+
+def test_a_split_module_deleted_under_a_dead_pool_flow_is_reported_as_removed(tmp_path: Path) -> None:
+    (tmp_path / "split.md").write_text("Split {{unit.tasks}}")
+    data = _split_agent_data()
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    _interrupt(_split_engine(data, tmp_path, tasks, SplitHarness(hang={"T-2"})), hung="T-2")
+    run = EventJournal(tmp_path / "runs" / _events_of_unit(tmp_path))
+
+    del data["modules"]["split"]
+    pool = {k: v for k, v in data["flows"]["build"][0].items() if k != "split"}
+    data["flows"]["main"] = [pool]
+    data["entry"] = "main"
+    changes = diff_run_config(
+        run.read_events(), WorkflowSpec.model_validate(data), workflow_dir=tmp_path, runs_dir=tmp_path / "runs"
+    )
+
+    assert [(c.item, c.new) for c in changes if c.item.startswith("node:")] == [("node:T-1::unit/split", None)]
+
+
+@pytest.mark.parametrize("on_change", ["warn", "stop"])
+@pytest.mark.parametrize("gone", ["T-1", "T-2"])
+def test_a_task_of_an_interrupted_unit_that_left_the_board_does_not_end_the_resume(
+    tmp_path: Path, on_change: str, gone: str
+) -> None:
+    (tmp_path / "split.md").write_text("Split {{unit.tasks}}")
+    for task_id in ("T-1", "T-2"):
+        (tmp_path / f"impl-{task_id}.md").write_text("Implement {{task.id}} " + task_id)
+    data = _split_agent_data()
+    data["resume"] = {"on_change": on_change}
+    data["modules"]["impl"]["prompt"] = "impl-{{task.id}}.md"
+    tasks = _tasks(
+        tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"}, {"id": "X-1"}
+    )
+    _interrupt(_split_engine(data, tmp_path, tasks, SplitHarness(hang={"T-2"})), hung="T-2")
+    tasks._tasks = [t for t in tasks._tasks if t.id != gone]
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness()))
+
+    assert {u.unit_id: u.status for u in outcome.units} == {"P": "not_started", "X-1": "ok"}
+    # `dop plan` previews the same resume
+    plan = build_plan(
+        WorkflowSpec.model_validate(data),
+        task=Task(id="P", title="P"),
+        runs_dir=tmp_path / "runs",
+        workflow_dir=tmp_path,
+        read_task=tasks.get_task,
+    )
+    assert plan.resume_run_id is not None
+
+
+@pytest.mark.parametrize("prompt", ["impl-{{package.id}}.md", "impl-{{package.ids}}.md", "impl-{{triage.kind}}.md"])
+def test_a_prompt_path_of_the_pass_is_no_change_on_resume(tmp_path: Path, prompt: str) -> None:
+    class Triage(PlanExecs):
+        """`triage` delivers the kind of its task: the task's own ID."""
+
+        async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+            if cmd.startswith("triage"):
+                return ExecResult(0, stdout=json.dumps({"triage.kind": cmd.split()[1]}))
+            return await super().__call__(cmd, cwd, env, **kw)
+
+    (tmp_path / "split.md").write_text("Split {{unit.tasks}}")
+    for task_id in ("T-1", "T-2"):
+        (tmp_path / f"impl-{task_id}.md").write_text("Implement {{task.id}} " + task_id)
+    data = _split_agent_data()
+    data["modules"]["triage"] = {"type": "exec", "cmd": "triage {{task.id}}", "outputs": ["triage.kind"]}
+    data["flows"]["unit"].insert(0, {"use": "triage"})
+    data["modules"]["impl"]["prompt"] = prompt
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    execs = Triage(_plan(["T-1"], ["T-2"]))
+    _interrupt(_split_engine(data, tmp_path, tasks, SplitHarness(hang={"T-2"}), execs=execs), hung="T-2")
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness(), execs=Triage(None)))
+
+    assert outcome.ok, outcome.error
+    for path in (tmp_path / "runs").glob("*/events.jsonl"):
+        assert not [e for e in _events(path) if isinstance(e, ResumeConfigChangedEvent)]
+
+
+def test_an_output_of_the_split_node_is_in_no_pass_of_a_resumed_prompt_path(tmp_path: Path) -> None:
+    for name in ("k-.md", "k-split.md"):
+        (tmp_path / name).write_text("Implement {{task.id}} " + name)
+    data = _split_data()
+    data["resume"] = {"on_change": "stop"}
+    data["modules"]["split"]["outputs"] = ["unit.packages", "split.note"]
+    data["modules"]["impl"]["prompt"] = "k-{{split.note}}.md"
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+
+    class Noting(PlanExecs):
+        async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+            if cmd.startswith("split"):
+                return ExecResult(0, stdout=json.dumps({"unit.packages": self.plan, "split.note": "split"}))
+            return await super().__call__(cmd, cwd, env, **kw)
+
+    execs = Noting(_plan(["T-1"], ["T-2"]))
+    _interrupt(_split_engine(data, tmp_path, tasks, HangingHarness(hang={"T-2"}), execs=execs), hung="T-2")
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness(), execs=Noting(None)))
+
+    assert outcome.ok, outcome.error
+
+
+def test_an_optional_output_left_out_on_a_later_round_is_no_change_on_resume(tmp_path: Path) -> None:
+    class OptionalTriage(PlanExecs):
+        n = 0
+
+        async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+            if cmd == "triage T-1":
+                self.n += 1
+                return ExecResult(0, stdout=json.dumps({"triage.kind": "a"} if self.n == 1 else {}))
+            if cmd == "gate T-1" and self.n == 1:
+                return ExecResult(1, stderr="bad")
+            return await super().__call__(cmd, cwd, env, **kw)
+
+    for k in ("", "a"):
+        (tmp_path / f"k-{k}.md").write_text("Implement {{task.id}} file " + k)
+    data = _split_data()
+    data["resume"] = {"on_change": "stop"}
+    data["modules"]["triage"] = {
+        "type": "exec",
+        "cmd": "triage {{task.id}}",
+        "outputs": [{"name": "triage.kind", "optional": True}],
+    }
+    data["modules"]["gate"] = {"type": "exec", "cmd": "gate {{task.id}}"}
+    data["flows"]["unit"][:0] = [{"use": "triage"}, {"use": "gate", "on_fail": {"goto": "triage", "max": 2}}]
+    data["modules"]["impl"]["prompt"] = "k-{{triage.kind}}.md"
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    _interrupt(
+        _split_engine(data, tmp_path, tasks, HangingHarness(hang={"T-2"}), execs=OptionalTriage(_plan(["T-1"], ["T-2"]))),
+        hung="T-2",
+    )
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness(), execs=OptionalTriage(None)))
+
+    assert outcome.ok, outcome.error
+
+
+def test_wave_outputs_in_a_prompt_path_are_no_change_on_resume(tmp_path: Path) -> None:
+    class Prep(PlanExecs):
+        async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+            if cmd == "prepare":
+                return ExecResult(0, stdout=json.dumps({"prep.note": "from-the-wave"}))
+            return await super().__call__(cmd, cwd, env, **kw)
+
+    (tmp_path / "k-from-the-wave.md").write_text("Implement {{task.id}} from wave")
+    data = _split_data()
+    data["resume"] = {"on_change": "stop"}
+    data["modules"]["prepare"] = {"type": "exec", "cmd": "prepare", "outputs": ["prep.note"]}
+    data["flows"][data["entry"]].insert(0, {"use": "prepare"})
+    data["modules"]["impl"]["prompt"] = "k-{{prep.note}}.md"
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    _interrupt(
+        _split_engine(data, tmp_path, tasks, HangingHarness(hang={"T-2"}), execs=Prep(_plan(["T-1"], ["T-2"]))),
+        hung="T-2",
+    )
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness(), execs=Prep(None)))
+
+    assert outcome.ok, outcome.error
+
+
+def test_an_earlier_pass_output_does_not_leak_into_a_later_pass_prompt_path(tmp_path: Path) -> None:
+    class Late(PlanExecs):
+        async def __call__(self, cmd: str, cwd: Path, env: dict[str, str], **kw: Any) -> ExecResult:
+            if cmd == "late T-1":
+                return ExecResult(0, stdout=json.dumps({"late.kind": "a"}))
+            if cmd.startswith("late "):
+                return ExecResult(0, stdout=json.dumps({}))
+            return await super().__call__(cmd, cwd, env, **kw)
+
+    for k in ("", "a"):
+        (tmp_path / f"k-{k}.md").write_text("Implement {{task.id}} " + k)
+    data = _split_data()
+    data["resume"] = {"on_change": "stop"}
+    data["modules"]["late"] = {
+        "type": "exec",
+        "cmd": "late {{task.id}}",
+        "outputs": [{"name": "late.kind", "optional": True}],
+    }
+    data["flows"]["unit"].append({"use": "late"})
+    data["modules"]["impl"]["prompt"] = "k-{{late.kind}}.md"
+    tasks = _tasks(tmp_path / "tasks.yaml", {"id": "T-1", "parent_id": "P"}, {"id": "T-2", "parent_id": "P"})
+    _interrupt(
+        _split_engine(data, tmp_path, tasks, HangingHarness(hang={"T-2"}), execs=Late(_plan(["T-1"], ["T-2"]))),
+        hung="T-2",
+    )
+
+    outcome = _wave(_split_engine(data, tmp_path, tasks, FakeHarness(), execs=Late(None)))
+
+    assert outcome.ok, outcome.error

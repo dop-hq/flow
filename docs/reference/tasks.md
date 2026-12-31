@@ -54,6 +54,7 @@ A provider declares capabilities:
 
 backlog-md reads a task's tier from a `tier:<tier>` label, else from a `Tier: <tier>` line in the implementation plan.
 It reads a task's `paths` from the implementation plan.
+It posts a comment with the author `dopflow`, through `backlog task edit --author`, or `--comment-author` where the CLI refuses `--author` as an unknown option (Backlog.md before 2.1).
 It passes a task's references (the front matter list `references`, written with `backlog task create --ref`) through as `Task.meta['references']`, an empty list without any.
 dopflow reads no key of `meta`: `run_started` journals it whole, and `dop audit` shows it ([runs.md](runs.md#the-journal)).
 Both `yaml` and `backlog-md` store `runs` (the run IDs that ran the task, oldest first) on the task file through `TaskProvider.record_run`, so a new run reads only the latest earlier run's journal.
@@ -96,6 +97,11 @@ backlog-md reads To Do and any board status `status_map` does not name as `todo`
 A task reads `blocked` when its status maps to `blocked`, or when it carries `tasks.blocked_label` and is not `done`.
 `blocked` has no default mapping.
 Writing `blocked` sets the mapped status, else adds the label, else fails naming both settings.
+
+Backlog.md refuses its final status on a task with an unchecked acceptance criterion, and as of 2.1 also with an unchecked definition-of-done item.
+A transition to `done` is the workflow's decision, so backlog-md then repeats the edit with `--force`.
+The task moves and the unmet items stay unchecked.
+A refusal of the final status on a write of any other canonical status fails with the message of the CLI.
 
 ## Intake
 
@@ -210,8 +216,23 @@ flowchart LR
 - The tasks of earlier passes keep `success`, and with `land_per: task` the ones that landed on the wave lane get `landed` when the wave lands.
 - A later wave admits the unit's remaining tasks again and runs them in a unit run on the same lane (`lane-<unit id>`), which holds the change of the passes that ended before and no commits of other work ([scheduler.md](scheduler.md#kept-unit-lanes)).
   The unit run splits those tasks anew, on the lane tip.
-  A dependency of such a task on a task an earlier unit run of the unit passed counts as met, though the board shows that task as `in_review` until the unit lands.
+  A dependency of such a task on a task the kept lane holds counts as met: the lane carries its change, though the board shows that task as `in_review`, or as `blocked` after a wave that failed.
   When that unit run lands, the tasks the kept lane holds from earlier unit runs land with it, and the wave applies `landed` to them as well.
+- The kept lane holds a task until its latest pass has reached the base ([runs.md](runs.md#the-journal)), so a task that is reopened and passes again is on it anew.
+- A lane whose branch you removed holds no task: its tasks keep their board status, and a warning names them ([scheduler.md](scheduler.md#a-removed-lane)).
+
+```mermaid
+stateDiagram-v2
+    state "on the kept lane" as held
+    state "on the base" as base
+    state "no longer on a unit lane" as released
+    [*] --> held: a unit run's pass ends ok
+    held --> held: the wave run fails, is closed or skips its land flow
+    held --> base: the lane lands and its wave run completes
+    held --> released: the engine releases the lane
+    held --> released: somebody removes the lane's branch
+    base --> held: the reopened task passes again
+```
 
 ## Transitions
 
@@ -374,24 +395,41 @@ Available subcommands (each accepts `--json` to print the full JSON response):
   Requires a provider declaring `can_create` and string task IDs in `dependencies`.
 - `dop board comment <text|-> [--task <id>]`: posts a comment through `TaskProvider.add_comment` on the session's task or `--task`.
 - `dop board note <text|-> [--task <id>]`: appends a note through `TaskProvider.append_note` without changing the task's status or labels; fails on a provider without `append_note`.
+  The note names its author ([Who wrote a note](#who-wrote-a-note)).
 - `dop board label [--add <label>] [--remove <label>] [--task <id>]`: edits labels through `TaskProvider.edit_labels`; at least one `--add` or `--remove` is required.
 
 Two subcommands read the board, from any access level:
 
-- `dop board search <words…>`: prints ID, status and title of the tasks whose ID, title and description together hold every word, case aside; the words are plain text, not a pattern.
+- `dop board search <words…>`: prints ID, status, labels and title of the tasks whose ID, title and description together hold every word, case aside; the words are plain text, not a pattern.
+  The labels stand before the title, as `(labels: …)`.
   Open tasks come first, at most 50 are printed, and a last line says how many matches were left out.
   No match prints no task and exits 0.
-- `dop board show <id>`: prints the task with its description, acceptance criteria and [rulings](workflow.md#what-each-side-of-a-wave-reads); of the notes it prints nothing else.
-  The board's text is indented under the headings `Description:`, `Criteria:` and `Rulings:`, so it cannot pass for a section of its own.
+- `dop board show <id>`: prints the task with its labels, description, acceptance criteria and [rulings](workflow.md#what-each-side-of-a-wave-reads), and the note paragraphs that carry the [mark of a session or run](#who-wrote-a-note); of the notes it prints nothing else.
+  The board's text is indented under the headings `Description:`, `Criteria:`, `Rulings:` and `Notes of agent sessions (not rulings):`, so it cannot pass for a section of its own.
   An unknown ID exits 1 with one line.
   An ID holding `/`, `\`, a space or a control character is looked up among the tasks search covers and is never passed to `get_task`.
 
 Both answer from `TaskProvider`, print without control characters, journal nothing, take no board lock and do not sync the board.
 Search covers the tasks of `list_tasks` and, through the optional `TaskProvider.list_done_tasks`, the done tasks a board keeps elsewhere, which never join the tasks of a run.
 `backlog-md` answers it with `completed/` and the done tasks of `archive/tasks/`; `yaml` holds every task in `list_tasks`.
-A last line says how many done tasks could not be read, such as a file that does not parse.
+A line says how many done tasks could not be read, such as a file that does not parse.
+Search says that done tasks were not searched when a folder of them cannot be entered; the other folders are searched all the same.
+Through the optional `TaskProvider.count_unread_tasks`, a line says how many active tasks could not be read, so a search that finds nothing does not mean that no such task exists.
+For `backlog-md` these are the files in `tasks/` that have not parsed since the run read the board; a file that stops parsing later is searched as last read.
+When `tasks/` cannot be entered, search says that active tasks could not be read, `active_unread` is `null`, and the tasks read before are searched as last read.
 With a provider without `list_done_tasks`, search says that done tasks were not searched.
 `show` reads through `get_task`.
+
+### Who wrote a note
+
+An agent session, read-only ones included, can write a note on any task, and later nodes read the notes.
+dopflow therefore writes the run and node into the text of a session's note, as `[run <run-id>, node <node-id>]`, in front of each of its paragraphs, whatever a paragraph starts with.
+A paragraph ends at each line that holds no letter A to Z a reader sees, one that looks blank included.
+A marked paragraph is no ruling, and every prompt that renders the notes shows who wrote it.
+The note's line breaks become `\n`, so that no board reads a paragraph break where dopflow saw none.
+A status note dopflow writes itself can quote gate output or a session's reason: each paragraph of it but the first carries `[run <run-id>]`.
+A note that stands on the board without a mark is a ruling when it starts with `Ruling`, `Operator` or `Author ruling`.
+The mark guards the board channel: a session that can write the board's files is not held by it.
 
 A wave step has no task of its own, so `comment`, `note` and `label` require `--task` there while `create` works as usual.
 The engine serialises all board writes across parallel lanes through one engine-wide lock so concurrent lanes produce no lost or interleaved writes.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import select
@@ -518,7 +519,7 @@ def board_search(
     words: Annotated[list[str], typer.Argument(help="Words a task's ID, title or description all hold")],
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
-    """Search the board's tasks through the running engine: ID, title and status, open ones first."""
+    """Search the board's tasks through the running engine: ID, status, labels and title, open ones first."""
     from pydantic import ValidationError
 
     from dopflow.board import SearchRequest
@@ -533,9 +534,15 @@ def board_search(
         typer.echo(json.dumps(result, ensure_ascii=False))
         return
     for task in result["tasks"]:
-        typer.echo(f"{task['id']}  {task['status']}  {task['title']}")
+        # the labels stand before the title, so a title cannot pass for them
+        labels = f"(labels: {', '.join(task['labels']) if task['labels'] else 'none'})  "
+        typer.echo(f"{task['id']}  {task['status']}  {labels}{task['title']}")
     if result["left_out"]:
         typer.echo(f"{result['left_out']} more matching tasks left out")
+    if result["active_unread"] is None:
+        typer.echo("active tasks could not be read, so some may be missing")
+    elif result["active_unread"]:
+        typer.echo(f"{result['active_unread']} active tasks could not be read and were not searched")
     if result["done_unread"]:
         typer.echo(f"{result['done_unread']} done tasks could not be read and were not searched")
     if not result["done_searched"]:
@@ -552,7 +559,8 @@ def board_show(
     task_id: Annotated[str, typer.Argument(metavar="ID", help="Task ID")],
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON")] = False,
 ) -> None:
-    """Show a task's description, criteria and rulings through the running engine."""
+    """Show a task's labels, description, criteria, rulings and the notes agent sessions signed,
+    through the running engine."""
     from pydantic import ValidationError
 
     from dopflow.board import ShowRequest
@@ -568,6 +576,8 @@ def board_show(
         return
     # only dopflow's own lines start at column 0, so the board's text cannot pass for a section
     typer.echo(f"{result['id']}  {result['status']}  {result['title']}")
+    if result["labels"]:
+        typer.echo(f"labels: {', '.join(result['labels'])}")
     if result["description"]:
         typer.echo(f"\nDescription:\n{_indented(result['description'])}")
     if result["criteria"]:
@@ -580,6 +590,9 @@ def board_show(
     if result["rulings"]:
         typer.echo("\nRulings:")
         typer.echo("\n\n".join(_indented(ruling) for ruling in result["rulings"]))
+    if result["session_notes"]:
+        typer.echo("\nNotes of agent sessions (not rulings):")
+        typer.echo("\n\n".join(_indented(note) for note in result["session_notes"]))
 
 
 @app.command("schema")
@@ -1184,23 +1197,28 @@ def plan(
         )
         selected = starting[0] if starting else None
 
-    report = build_plan(
-        wf,
-        router=router,
-        task=selected,
-        workspace=ws_provider,
-        harness_override=harness,
-        on_harness_switch=on_harness_switch,
-        runs_dir=runs_dir,
-        base_ref=base_ref,
-        sandbox=sandbox,
-        withheld=withheld,
-        read_only=read_only,
-        locks=pol.locks if pol is not None else None,
-        check_tasks=[*starting, *(task for task, _ in waiting)],
-        workflow_dir=workflow.resolve().parent,
-        workflow_path=workflow,
-    )
+    try:
+        report = build_plan(
+            wf,
+            router=router,
+            task=selected,
+            workspace=ws_provider,
+            harness_override=harness,
+            on_harness_switch=on_harness_switch,
+            runs_dir=runs_dir,
+            base_ref=base_ref,
+            sandbox=sandbox,
+            withheld=withheld,
+            read_only=read_only,
+            locks=pol.locks if pol is not None else None,
+            check_tasks=[*starting, *(task for task, _ in waiting)],
+            workflow_dir=workflow.resolve().parent,
+            workflow_path=workflow,
+            read_task=task_provider.get_task if task_provider is not None else None,
+        )
+    except Exception as exc:
+        err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}", highlight=False, soft_wrap=True)
+        raise typer.Exit(code=1) from exc
 
     console.print(f"[bold]Workflow:[/bold] {escape(report.workflow)} (entry={escape(report.entry)})")
     if filters:
@@ -1852,6 +1870,7 @@ def _log_printer(
     file are warned about without it too."""
     from dopflow.journal import (
         DeprecatedTermEvent,
+        KeptLaneGoneEvent,
         LandedDirtyEvent,
         LaneCommitsLeftOutEvent,
         NodeSkippedEvent,
@@ -1874,6 +1893,8 @@ def _log_printer(
                 highlight=False,
                 soft_wrap=True,
             )
+        elif isinstance(ev, KeptLaneGoneEvent) and not ev.warns:
+            return
         elif isinstance(
             ev,
             WorkflowChangedEvent
@@ -1883,7 +1904,8 @@ def _log_printer(
             | NodeSkippedEvent
             | RouteFallbackEvent
             | LandedDirtyEvent
-            | LaneCommitsLeftOutEvent,
+            | LaneCommitsLeftOutEvent
+            | KeptLaneGoneEvent,
         ):
             err_console.print(f"[yellow]warning:[/yellow] {escape(ev.warning)}", highlight=False, soft_wrap=True)
 
@@ -1912,24 +1934,36 @@ def _soft_stop_on_interrupt(runs_dir: Path) -> Callable[[], bool]:
 
 async def _until_signal[T](coro: Coroutine[Any, Any, T], *, soft_stop: Callable[[], bool] | None = None) -> T | None:
     """Await `coro`; SIGINT, SIGTERM or a closed terminal (SIGHUP) cancels it and returns None. With
-    `soft_stop`, the first SIGINT calls it instead and cancels only when it returns False."""
+    `soft_stop`, the first SIGINT calls it instead and cancels only when it returns False. Each signal
+    that cancels is noted in `processes.cancelled_by`."""
     import asyncio
+
+    from dopflow.processes import cancelled_by
+
+    cancelled_by.clear()
     task = asyncio.ensure_future(coro)
     loop = asyncio.get_running_loop()
     interrupted = False
+
+    def cancel(sig: signal.Signals) -> None:
+        cancelled_by.add(sig)
+        task.cancel()
 
     def interrupt() -> None:
         nonlocal interrupted
         first, interrupted = not interrupted, True
         if not (first and soft_stop is not None and soft_stop()):
-            task.cancel()
+            cancel(signal.SIGINT)
 
-    handlers: dict[signal.Signals, Callable[[], object]] = {signal.SIGINT: interrupt, signal.SIGTERM: task.cancel}
+    handlers: dict[signal.Signals, Callable[[], object]] = {
+        signal.SIGINT: interrupt,
+        signal.SIGTERM: functools.partial(cancel, signal.SIGTERM),
+    }
     # node processes run in sessions of their own, so the terminal's hangup reaches only dopflow;
     # under nohup it stays ignored
     hangup: signal.Signals | None = getattr(signal, "SIGHUP", None)
     if hangup is not None and signal.getsignal(hangup) is not signal.SIG_IGN:
-        handlers[hangup] = task.cancel
+        handlers[hangup] = functools.partial(cancel, hangup)
     installed: list[signal.Signals] = []
     for sig, handler in handlers.items():
         try:
@@ -1946,6 +1980,7 @@ async def _until_signal[T](coro: Coroutine[Any, Any, T], *, soft_stop: Callable[
     finally:
         for sig in installed:
             loop.remove_signal_handler(sig)
+        cancelled_by.clear()
 
 
 def _print_pool_order(wf: WorkflowSpec, rules: Rules, board: list[Task], cli_order: PoolOrder | None) -> None:
@@ -2044,7 +2079,7 @@ def _stopped_softly(runs_dir: Path) -> bool:
 @contextlib.contextmanager
 def _naming_runs_left(runs_dir: Path, workflow: Path) -> Iterator[None]:
     """When the block ends, name every unfinished run the workflow file started with `extends` that
-    the block did not continue and no other process runs, unit runs only when later runs completed
+    the block did not continue and no other process runs, unit runs only when other runs completed
     what they had left to do."""
     from dopflow.engine import overtaken_unit_runs, unfinished_extends_runs
     from dopflow.journal import RunStartedEvent, run_hold
@@ -3101,7 +3136,8 @@ def reset(
     """Start a task's edge round counts from 1 again on its next run.
 
     Journals a `rounds_reset` event in `<runs-dir>/resets.jsonl`, under the id as the workflow's
-    board spells it; an id the board does not know is refused. The next `dop run` of the task
+    board spells it; an id the board does not know is refused, and so is a workflow that names
+    `tasks.provider` while no board is found. The next `dop run` of the task
     consumes it, journals `rounds_reset` in its own `events.jsonl`, and starts each edge's round
     count at 0 (the first edge taken counts as 1).
     """
@@ -3114,6 +3150,11 @@ def reset(
         task_provider = build_task_provider(wf, workflow_path=workflow, tasks_path=tasks, repo=repo.resolve())
         if task_provider is not None:
             task_id = task_provider.get_task(task_id).id
+        elif "provider" in wf.tasks.model_fields_set:
+            raise ValueError(
+                f"no task board was found for tasks.provider {wf.tasks.provider}; "
+                "name the repository with --repo or the board with --tasks"
+            )
     except Exception as exc:
         err_console.print(f"[red]reset failed:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
@@ -3176,6 +3217,16 @@ def _running_unit_run(pool: PoolPass, sched: dict[str, Any], unit_id: str) -> st
     info = (sched.get("units") or {}).get(unit_id)
     if isinstance(info, dict) and info.get("status") == "running":
         return str(info.get("run_id") or "") or None
+    return None
+
+
+def _wave_policy(journal: EventJournal) -> Path | None:
+    """The policy file the wave run last started with, None when it named none that is still there."""
+    from dopflow.journal import RunStartedEvent
+    for ev in reversed(journal.read_events()):
+        if isinstance(ev, RunStartedEvent):
+            path = Path(ev.policy_file.path) if ev.policy_file is not None else None
+            return path if path is not None and path.is_file() else None
     return None
 
 
@@ -3283,7 +3334,7 @@ def wave_refresh(
     """Take what the intake admits now into the running pool: new units, new tasks of landed units,
     and parked or otherwise not landed units whose task passes the intake again."""
     from dopflow.engine.wave import WAVE_UNITS
-    from dopflow.journal import kept_lane_tasks
+    from dopflow.journal import existing_lane_tasks
     from dopflow.plugins import build_task_provider
     from dopflow.rules import select_tasks
     from dopflow.wave_commands import (
@@ -3326,7 +3377,12 @@ def wave_refresh(
             }
             if loads
             else None,
-            kept=kept_lane_tasks(runs_dir) if loads and wf.units.by != "task" else None,
+            kept=existing_lane_tasks(
+                runs_dir,
+                _workspace_provider(Path(sched["repo"]) if sched.get("repo") else repo, _wave_policy(journal)),
+            )
+            if loads and wf.units.by != "task"
+            else None,
         )
         new = (
             units_to_load(formed, pool.units, pool.landed_units(), pool.held_tasks())
@@ -4180,12 +4236,16 @@ def compare_command(
         compare as compare_runs,
     )
     from dopflow.compare_html import render_html
-    from dopflow.journal import run_order_key
+    from dopflow.journal import bound_order_key, journal_order_key
     dirs = runs_dir or [_default_runs_dir(None, repo=repo, policy=policy)]
     journals = merge_journals(dirs)
     if after is not None:
-        _require_run_id("--after", after)
-        journals = [j for j in journals if run_order_key(j.run_id) > run_order_key(after)]
+        try:
+            bound = bound_order_key("--after", after, dirs)
+        except ValueError as exc:
+            err_console.print(f"[red]Error:[/red] {escape(str(exc))}", soft_wrap=True)
+            raise typer.Exit(code=2) from None
+        journals = [j for j in journals if journal_order_key(j.run_dir) > bound]
     if last is not None:
         journals = journals[-last:]
     try:

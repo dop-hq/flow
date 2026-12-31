@@ -21,6 +21,7 @@ from typing import Any
 
 from dopflow.diff_command import code_span
 from dopflow.feedback import FeedbackFile
+from dopflow.git_read import read_only_git
 from dopflow.journal import (
     EventJournal,
     JournalEvent,
@@ -62,16 +63,21 @@ class AuditTarget:
     task_ids: tuple[str, ...] = ()  # every task the commit names: a package's tasks, else the one task
 
 
+def _error_of(proc: subprocess.CompletedProcess[bytes]) -> str:
+    """What a failed git call says."""
+    return proc.stderr.decode("utf-8", "replace").strip() or f"git exited {proc.returncode}"
+
+
 def _commit(repo: Path, rev: str) -> tuple[str, dict[str, str]]:
     """The full sha of `rev` and its trailers (`key: value`; the last value of a key counts)."""
-    cmd = ["git", "-C", str(repo), "log", "-1", "--format=%H%n%(trailers:only,unfold)", "--end-of-options", rev, "--"]
+    cmd = ["log", "-1", "--format=%H%n%(trailers:only,unfold)", "--end-of-options", rev, "--"]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30).stdout
-    except subprocess.CalledProcessError as exc:
-        raise AuditError(f"git cannot read commit {rev}: {exc.stderr.strip() or exc}") from None
+        proc = read_only_git(cmd, repo, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         raise AuditError(f"git cannot read commit {rev}: {exc}") from None
-    sha, *lines = out.splitlines()
+    if proc.returncode != 0:
+        raise AuditError(f"git cannot read commit {rev}: {_error_of(proc)}")
+    sha, *lines = proc.stdout.decode("utf-8", "replace").splitlines()
     return sha.strip(), _trailers(lines)
 
 
@@ -207,9 +213,9 @@ def is_range(repo: Path, rev: str) -> bool:
     (`HEAD^{/fix..this}` is one)."""
     if ".." not in rev:
         return False
-    cmd = ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "--end-of-options", rev]
+    cmd = ["rev-parse", "--verify", "--quiet", "--end-of-options", rev]
     try:
-        return subprocess.run(cmd, capture_output=True, check=False, timeout=30).returncode != 0
+        return read_only_git(cmd, repo, timeout=30).returncode != 0
     except (OSError, subprocess.SubprocessError) as exc:
         raise AuditError(f"git cannot read range {rev}: {exc}") from None
 
@@ -220,18 +226,16 @@ def _range_commits(repo: Path, rev: str) -> list[tuple[str, str, dict[str, str]]
     if "..." in rev:
         raise AuditError(f"{rev}: a...b is not supported, give a range a..b: the commits of b that a does not hold")
     cmd = [
-        "git", "-C", str(repo), "log", "--date-order", "--reverse", "--no-show-signature", "--encoding=UTF-8",
+        "log", "--date-order", "--reverse", "--encoding=UTF-8",
         "--format=%H%x00%s%x00%(trailers:only,unfold)%x00", "--end-of-options", rev, "--",
     ]
     try:
-        out = subprocess.run(
-            cmd, capture_output=True, encoding="utf-8", errors="replace", check=True, timeout=120
-        ).stdout
-    except subprocess.CalledProcessError as exc:
-        raise AuditError(f"git cannot read range {rev}: {exc.stderr.strip() or exc}") from None
+        proc = read_only_git(cmd, repo, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:
         raise AuditError(f"git cannot read range {rev}: {exc}") from None
-    fields = out.split("\0")
+    if proc.returncode != 0:
+        raise AuditError(f"git cannot read range {rev}: {_error_of(proc)}")
+    fields = proc.stdout.decode("utf-8", "replace").split("\0")
     return [
         (fields[i].strip(), fields[i + 1], _trailers(fields[i + 2].splitlines()))
         for i in range(0, len(fields) - 2, 3)
@@ -391,7 +395,7 @@ def _render_results(events: list[JournalEvent]) -> list[str]:
             continue
         if isinstance(ev, LoopEndedEvent):
             lines.append(
-                f"{node}{task}: loop ended ({_quoted(ev.reason)} -> {_quoted(ev.outcome)}), "
+                f"{node} attempt {ev.attempt}{task}: loop ended ({_quoted(ev.reason)} -> {_quoted(ev.outcome)}), "
                 f"{len(ev.open_findings)} open findings"
             )
             continue

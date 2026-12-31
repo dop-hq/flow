@@ -8,6 +8,7 @@ Commands to see a workflow:
 
 - `dop init` writes a starter workflow, prompts and yard-tui manifest, and the `paths` of the policy ([policy.md](policy.md#dop-init)).
 - `dop schema workflow` prints the JSON Schema of `workflow.yaml`, generated from the models.
+  In a file with `extends` it requires no key of a mapping that merges with the base's.
   The docs site publishes it at `https://dop-hq.github.io/flow/schemas/v1/workflow.schema.json`, where `v1` is the `version` key of the format.
   An editor with the YAML language server completes and checks a file that starts with `# yaml-language-server: $schema=<that URL>`.
 - `dop validate <workflow.yaml> [--policy <policy.yaml>]` checks it statically.
@@ -27,6 +28,7 @@ A key the format does not declare fails validation, and the error names it with 
 - `tasks`, `intake`, `units`: the board and which tasks run ([tasks.md](tasks.md)).
 - `diff`: `test_paths`, glob patterns (`**` crosses directories) of the paths that count as tests.
   Every node's context holds `diff.files`, `diff.lines` (added plus deleted) and `diff.touches_tests` for the lane against its base, computed by the engine from the workspace provider's `diff_stats`.
+  With `git-worktree`, a [file a filter converts](runs.md#files-a-filter-converts), such as one of Git LFS, counts no lines while git cannot compare it, and is left out when git cannot tell that it changed.
   A provider without it leaves them to a node's outputs.
 - `scheduler`: lanes, concurrency and landing ([scheduler.md](scheduler.md)).
 - `journal`: what the run journals beyond itself.
@@ -46,15 +48,15 @@ A key the format does not declare fails validation, and the error names it with 
 A workflow file with `extends` states only what differs from a base workflow, so several repositories share one development workflow:
 
 ```yaml
-extends: $DOP_HOME/home/dev.dopflow.yaml
+extends: $SHARED_WORKFLOWS/dev.dopflow.yaml
 tasks:
   options:
     board: .              # relative to this file
 intake:
-  labels: ["repo:burst"]  # a list replaces the base's
+  labels: ["repo:api"]  # a list replaces the base's
 modules:
   gate:
-    cmd: sh $DOP_HOME/home/scripts/gate.sh burst  # the gate keeps the base's other keys
+    cmd: sh $SHARED_WORKFLOWS/scripts/gate.sh api  # the gate keeps the base's other keys
 ```
 
 `extends` names one file, relative to the file that states it or absolute.
@@ -62,7 +64,7 @@ A base may extend another base, and the nearer file wins; a chain that reaches a
 
 ```mermaid
 flowchart LR
-    RUN["file being run<br/>home/burst/dopflow.yaml"] -->|extends| BASE["base<br/>home/dev.dopflow.yaml"]
+    RUN["file being run<br/>api/dopflow.yaml"] -->|extends| BASE["base<br/>dev.dopflow.yaml"]
     BASE -->|extends| ROOT["base of the base"]
     ROOT --> MERGED["merged workflow<br/>validated, run, journaled"]
     BASE --> MERGED
@@ -83,7 +85,7 @@ Paths in the merged workflow resolve so:
 - A relative `tasks.options.board` is relative to the file that states it.
 - A relative prompt path is looked up next to the file being run first, then next to each base in turn ([Prompts](#prompts)).
   A prompt file next to the run file therefore replaces the base's file of the same name.
-- A command in `cmd` runs in the lane, not next to the file that states it, so a base calls its own scripts by a path such as `$DOP_HOME/home/scripts/gate.sh`.
+- A command in `cmd` runs in the lane, not next to the file that states it, so a base calls its own scripts by a path such as `$SHARED_WORKFLOWS/scripts/gate.sh`.
 
 A run journals the merged workflow, and a resume of the run runs that copy, so changes to any of the files apply to new runs only ([runs.md](runs.md#resuming-a-workflow-with-extends)).
 
@@ -768,7 +770,7 @@ Don't wrap placeholders in quotes yourself (`echo {{task.title}}`, not `echo '{{
 
 Templates reach the task as `{{task.*}}` (`id`, `title`, `tier`, `description`, `criteria`, `dod`, …), its unit as `{{unit.id}}` and `{{unit.tasks}}` (the task IDs of the unit; one for a unit of one task), and its package as `{{package.*}}` ([Packages](#packages)).
 Agent sessions and exec nodes get the run id as `$DOP_RUN_ID` (a `dop` started with it counts its limits within its own process, [policy.md](policy.md#limits-across-runs)), the task id as `$DOP_TASK_ID`, and the IDs of the tasks of their package, comma-separated, as `$DOP_TASK_IDS`, and agent sessions also get `$DOP_SOCKET` for `dop board` ([tasks.md](tasks.md#agent-board-channel)).
-Exec nodes also get `$DOP_EXEC_META_FILE`, a path inside `$TMPDIR` where an external runner such as `dop-burst` may write `{"cost_usd": <number>}` so the journal and `dop report` include remote compute cost.
+Exec nodes also get `$DOP_EXEC_META_FILE`, a path inside `$TMPDIR` where an external runner may report what the command cost on remote compute ([Runner cost](#runner-cost)).
 They also get `$TMPDIR`, a private directory for each node attempt under the OS temp directory (`<tempdir>/dopflow/<run-id>/<flow>_<node>-<attempt>`), outside the repository and workspace tree, created before the node starts and removed when it ends.
 Parallel lanes never share scratch files in `/tmp`, and tools run inside `$TMPDIR` do not walk up into the repository.
 It changes only the environment of the processes dopflow starts; the operator's shell is untouched.
@@ -779,6 +781,8 @@ A prompt or command can also read:
 - `{{<key>}}`: the latest value of any declared output an earlier node in the run delivered, such as `{{review.findings}}` or `{{security.findings}}`.
 - `{{history.<key>}}`: every attempt's value of that output, such as `{{history.review.findings}}` for the findings of every earlier review attempt.
 - `{{failure.node}}` and `{{failure.error}}`: the failed node and its error, for the node an `on_fail` edge leads to; empty otherwise.
+- `{{failure.quoted}}`: `{{failure.error}}` as a Markdown code block between `~` fences, longer than any run of `~` in the error, so the error cannot end the block; an empty block without a failure.
+  A prompt takes this one: `{{failure.error}}` between fences of its own ends them at a line of `~`.
 - `{{diff.files}}`, `{{diff.lines}}` and `{{diff.touches_tests}}`: the lane's diff against its base ([Top-level keys](#top-level-keys)).
 - `{{attempt.previous_findings}}`: the findings output its own node's previous attempt in this run delivered, `[]` on the first attempt.
   A failed attempt that a [wave resume](runs.md#wave-resume) runs again is passed over.
@@ -786,6 +790,7 @@ A prompt or command can also read:
 - `{{attempt.ref}}`, `{{attempt.node}}` and `{{attempt.number}}`: its own attempt ([runs.md](runs.md)).
 - `{{attempt.start_head}}`: the lane's HEAD when its own node first started since it last completed in this run, empty when the workspace provider resolves none.
   An attempt that a resume repeats, or that follows a failed one, reads the HEAD from before the earlier try, so a command can tell what moved although dopflow died before journaling the end of the command that moved it.
+  A node that had not ended when its unit lane was removed reads it from the new lane ([scheduler.md](scheduler.md#a-removed-lane)).
 - `{{base.ref}}`: the base the lane was cut from, to diff against (`--base-ref`; `HEAD` reads as the branch the base checkout is on when the run starts, and a resumed run keeps it).
 - `{{base.dir}}`: the base checkout; for a `base-write` node and a land flow command that names it, the checkout that has the run's target branch checked out ([scheduler.md](scheduler.md#the-base-of-a-run)).
 - `{{lane.branch}}`: the lane's branch.
@@ -796,6 +801,43 @@ The start of a writing agent node is snapshotted there too, for `--on-harness-sw
 A workspace provider without snapshots leaves the list empty.
 After a node that moved the lane onto a new base (a rebase), git-worktree carries each module's last snapshot onto that base (`git merge-tree`) and appends the carried ref.
 So a diff against the last snapshot shows the lane's own change and not the base's.
+
+### Runner cost
+
+A runner writes one JSON object to `$DOP_EXEC_META_FILE`, and any runner may: dopflow knows the name of no backend.
+The node's event journals it, so [`dop report`](runs.md#dop-report) counts it as runner cost, apart from the agents'.
+
+```json
+{"cost_usd": 0.42, "runs": [{"target": "gcp-spot", "backend": "gcp", "run_id": "b-1", "cost_usd": 0.42, "duration_ms": 180000, "command_ms": 150000, "cpus": 8, "memory_gib": 32, "cost_source": "measured"}]}
+```
+
+- `cost_usd`: what the node's remote runs cost in total (default: the sum of the costs of `runs`).
+- `runs`: one entry per remote run (default: none).
+  It only splits `cost_usd` and adds nothing to it: where the costs of `runs` add up to more, the totals keep `cost_usd` and the target lines show the runs as reported.
+
+The keys of an entry:
+
+- `target`: where it ran, which `dop report` groups by; required.
+- `backend` and `run_id`: names the runner knows the target and the run by.
+- `cost_usd`: what the run cost (default: unknown).
+- `duration_ms`: how long the run took, which `dop report` shows as minutes (default: unknown).
+- `command_ms`, `cpus` and `memory_gib`: journaled for readers of the journal.
+- `cost_source`: `measured` or `estimated` (default `measured`); any other value counts as `estimated`.
+
+The command writes the file, so dopflow trusts no more of it than this, and nothing in it fails the node:
+
+- A file over 1000000 bytes, one that is no JSON object, or a symbolic link in its place reports nothing.
+- An entry is left out when it is no object, has no `target`, holds a name that is no string of 1 to 200 characters, or a number that is negative, above 10<sup>12</sup> or not finite; a `cost_usd` of the file that is such a number counts as absent.
+- The first 500 entries that remain are kept.
+  Without `cost_usd`, the total is the sum over all of them, those past the 500th included.
+- Leaving an entry out drops its target and minutes, and what it marks as `estimated` stays estimated, as far as the total holds it.
+- An unprintable character in a name, such as a terminal escape, is journaled as its escape sequence.
+
+The file is read when the command ends and when the node is cancelled, so what a command had written by then is journaled either way.
+Each call of a command that `retry_on_exit` runs again gets a file of its own, and their reports add up: a runner reports what that call ran, without the calls before it.
+A run whose `run_id` an earlier call of the same attempt already reported counts once (its cost is taken off the later call's `cost_usd`), and each call's estimated part is settled against and capped at that call's own `cost_usd` before the calls are summed.
+A runner that writes the file as its remote runs finish keeps their cost through a cancel.
+What a runner writes on `SIGTERM` is journaled only while the shell of `cmd` still waits for it, as with `exec <runner> …`: once that shell has exited, dopflow kills what is left ([Node processes](runs.md#node-processes)).
 
 ### Deprecated names
 
@@ -1001,7 +1043,13 @@ A failed attempt that a [wave resume](runs.md#wave-resume) runs again is not the
 An ended loop fails the flow (`exhausted: fail`, the default) or lets it go on (`exhausted: pass`).
 With `fail_severity` (`high`, `medium` or `low`, default unset), a loop that ends on `stagnation` or `max` with `exhausted: pass` still fails the flow as exhausted when at least one actionable finding at or above `fail_severity` remains open.
 The journal records the reason (`loop_ended`) and the findings left open, and `dop run` names their count.
-It records them once per attempt: a resume that comes to an ended loop again journals no second `loop_ended`, and journals the one the journal lacks when the run stopped before it.
+A resume that comes to an ended loop again journals a `loop_ended` for the attempt only when the journal lacks one, as after a stop before it, or when the last word on that attempt differs: the reason, the outcome or the residual setting, which an edit of the workflow can change.
+`dop run --only --run-id` of a completed run counts attempts from 1 again, and each pass journals its own `loop_ended`.
+The later event counts.
+An edit can also change which attempt the walk ends the loop on, and so can taking it back.
+The resume then journals the end of the attempt it decided last again, once, as soon as it has passed every journaled attempt, so that the journal's standing end is that decision.
+This holds for an attempt whose own `on_findings` edge was taken; when another node's edge led to the later attempt, that later attempt's findings stand.
+A last attempt without findings then ends with `no_blocking` and nothing open.
 `min_severity`, `stop_on_stagnation`, `exhausted` and `fail_severity` belong to `on_findings` only; on `on_fail` they fail validation.
 
 ### Parking on a failed step

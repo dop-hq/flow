@@ -4,9 +4,9 @@ This is run {{run.id}}. Journals and claude stream logs of this run (`{{run.dir}
 
 # What happened
 
-The lane branch `{{lane.branch}}` was built, reviewed and committed. Its change was reviewed before; it is not under review here. Then dopflow rebased `{{lane.branch}}` onto the moved base `{{base.ref}}` without a textual conflict, and the gate failed on the rebased lane. The failure is in the logs of `land/gate` under `{{run.dir}}/logs/` (`land_gate-<attempt>.log`, the highest attempt is the latest). When the text below is non-empty it is that failure, as node `{{failure.node}}` reported it:
+The lane branch `{{lane.branch}}` was built, reviewed and committed. Its change was reviewed before; it is not under review here. Then dopflow rebased `{{lane.branch}}` onto the moved base `{{base.ref}}` without a textual conflict, and the gate failed on the rebased lane. The failure is in the logs of `land/gate` under `{{run.dir}}/logs/` (`land_gate-<attempt>.log`, the highest attempt is the latest). When the text between the fences below is non-empty it is that failure, as node `{{failure.node}}` reported it:
 
-{{failure.error}}
+{{failure.quoted}}
 
 `git log $(git merge-base {{lane.branch}}@{1} {{base.ref}})..{{base.ref}}` lists the base commits the rebase brought in.
 

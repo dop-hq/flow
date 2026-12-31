@@ -6,7 +6,7 @@ This is run {{run.id}}. Journals and claude stream logs of this run (`{{run.dir}
 
 dopflow rebased the lane branch `{{lane.branch}}` onto `{{base.ref}}`, and the rebase stopped on a conflict. Node `{{failure.node}}` reported:
 
-{{failure.error}}
+{{failure.quoted}}
 
 An agent then resolved the conflicts and finished the rebase. `git log --oneline {{base.ref}}..` lists the rebased lane's commits and `git diff {{base.ref}}...HEAD` shows the lane's change against the base. If non-empty, `{{snapshots.review}}` holds the lane's pre-rebase review snapshot carried onto the new base so you can diff only the resolution against it.
 

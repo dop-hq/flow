@@ -16,7 +16,7 @@ BUILTIN_PLUGINS: dict[str, set[str]] = {
     "agy": {"dopflow_agy.harness", "dopflow_agy.usage"},
     "yaml": {"dopflow_yaml.provider"},
     "backlog-md": {"dopflow_backlog_md.provider"},
-    "git-worktree": {"dopflow_git_worktree.workspace"},
+    "git-worktree": {"dopflow_git_worktree.work_index", "dopflow_git_worktree.workspace"},
     "dir": {"dopflow_dir.workspace"},
     "pm": {
         "dopflow_pm.cli",

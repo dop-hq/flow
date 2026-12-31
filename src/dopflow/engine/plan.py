@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -251,6 +252,7 @@ def build_plan(
     check_tasks: list[Task] | None = None,
     workflow_dir: Path | None = None,
     workflow_path: Path | None = None,
+    read_task: Callable[[str], Task] | None = None,
 ) -> PlanReport:
     """Build a strictly read-only execution plan for `dop plan`.
 
@@ -266,6 +268,7 @@ def build_plan(
     `locks` is policy.yaml's `locks:` map (count per lock name); an unlisted lock counts 1.
     `check_tasks` are the tasks whose agent nodes the report checks for a route (`problems`); the
     planned task is always one of them.
+    `read_task` reads the other tasks of a unit run the plan previews a resume of.
     """
     in_wave = workflow.is_wave  # of the file: the journaled workflow of a run may replace `workflow`
     if runs_dir is not None:
@@ -606,6 +609,7 @@ def build_plan(
                 dopflow_commit=code_commit,
                 cwd=lane_cwd,
                 task=task,
+                read_task=read_task,
             )
             unaccepted = unaccepted_changes(events, resume_changes)
             change_action: Literal["warn", "stop"] = (

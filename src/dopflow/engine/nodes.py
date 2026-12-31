@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
-import math
 import shlex
 import time
 from collections.abc import Awaitable, Callable
@@ -17,6 +15,12 @@ from typing import Any, TypedDict
 
 from dopflow.engine.context import parse_requires, render_template
 from dopflow.engine.errors import _RunParked
+from dopflow.engine.exec_meta import (
+    EXEC_META_FILE_ENV,
+    ExecReport,
+    combine_reports,
+    read_exec_report,
+)
 from dopflow.engine.host import EngineHost
 from dopflow.engine.locks import Hold, TrackedLock
 from dopflow.engine.node_outputs import _absent, _outputs_or_error
@@ -32,6 +36,7 @@ from dopflow.journal import (
     LockHolder,
     LockKind,
     LockWaitingEvent,
+    NodeCancelledEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeSkippedEvent,
@@ -43,7 +48,13 @@ from dopflow.journal import (
     node_key,
 )
 from dopflow.lane_env import lane_environment
-from dopflow.processes import read_into, read_until_exit, start_group
+from dopflow.processes import (
+    read_into,
+    read_until_exit,
+    start_group,
+    start_in_dop_group,
+    wait_or_end,
+)
 from dopflow.protocols import SandboxProvider, Task, Workspace
 from dopflow.sandboxes import (
     NO_SANDBOX,
@@ -55,24 +66,6 @@ from dopflow.sandboxes import (
 )
 from dopflow.schema import ModuleSpec
 from dopflow.slots import RUN_ENV
-
-EXEC_META_FILE_ENV = "DOP_EXEC_META_FILE"
-
-
-def _read_exec_cost_usd(path: Path) -> float | None:
-    """Read optional measured `cost_usd` written to `DOP_EXEC_META_FILE` by an external runner."""
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    raw = data.get("cost_usd")
-    if isinstance(raw, int | float) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
-        return round(float(raw), 6)
-    return None
 
 
 @dataclass(frozen=True)
@@ -99,7 +92,10 @@ async def default_exec_runner(
     stdin, stdout and stderr instead, so its streams come back empty.
 
     A captured command runs in a process group of its own, which ends when the command does or is
-    cancelled: what it left running is ended, and the streams hold what was written until then."""
+    cancelled: what it left running is ended, and the streams hold what was written until then.
+    An interactive command stays in dopflow's process group: a cancel ends the command and every
+    process running below it, after a Ctrl-C once they had the grace to end by themselves, and one
+    whose parent has exited runs on, as when the command does."""
     stream = None if interactive else asyncio.subprocess.PIPE
     start = asyncio.create_subprocess_shell(
         cmd,
@@ -110,10 +106,10 @@ async def default_exec_runner(
         stderr=stream,
         start_new_session=not interactive,  # an interactive command needs the terminal's session
     )
-    proc = await (start if interactive else start_group(start))
+    proc = await (start_in_dop_group(start) if interactive else start_group(start))
     out, err = bytearray(), bytearray()
     if interactive:
-        await proc.wait()
+        await wait_or_end(proc)
     else:
         assert proc.stdout is not None and proc.stderr is not None
         await read_until_exit(
@@ -310,6 +306,7 @@ class NodeMixin(EngineHost):
             # an attempt interrupted before any session of it started runs like one never started
             interrupted_rec = rec if rec.route is not None else None
 
+        self._settle_loop_ends(run)  # the node runs live: the walk is past what it replays
         if run.land_hold is not None:
             run.land_hold.at(nid)
         lock_name = lock or mod.lock
@@ -563,6 +560,21 @@ class NodeMixin(EngineHost):
 
         return watching(log_path, after_s=self.silent_step_after_min * 60, clock=self.silence_clock, report=report)
 
+    def _journal_cancelled(self, journal: EventJournal, nid: str, task_id: str, reported: ExecReport) -> None:
+        """Journal what the command of a cancelled exec node had reported: its remote runs are paid
+        all the same."""
+        if reported.cost_usd is None and reported.runs is None:
+            return
+        event = NodeCancelledEvent(
+            node_id=nid,
+            task_id=task_id,
+            cost_usd=reported.cost_usd,
+            runs=reported.runs,
+            unlisted_estimated_usd=reported.unlisted_estimated_usd,
+        )
+        with contextlib.suppress(OSError):  # the cancel goes on when the journal cannot be written
+            journal.append(event, catch_listener_errors=True)
+
     async def _run_exec(
         self,
         run: LiveRun,
@@ -585,6 +597,7 @@ class NodeMixin(EngineHost):
             attempt=(step_id, attempt),
             node=(nid, mod),
             reruns=run.replay.rerun_attempts(node_key(nid, task.id), attempt),
+            lane_ws=lane_ws,
         )
         assert mod.cmd is not None
         rendered = cmd = render_template(mod.cmd, ctx, quote=shlex.quote)
@@ -672,7 +685,7 @@ class NodeMixin(EngineHost):
             return False, {}, err
         t0 = time.monotonic()
 
-        exec_cost_usd: float | None = None
+        reported = ExecReport()
         setting_up = True
         try:
             with _node_tmp_dir(
@@ -688,7 +701,13 @@ class NodeMixin(EngineHost):
                     "TMPDIR": str(tmp_dir),
                     **_deprecated_env(task.id),
                 }
-                exec_env.setdefault(EXEC_META_FILE_ENV, str(meta_path))
+                meta_file = Path(exec_env.setdefault(EXEC_META_FILE_ENV, str(meta_path)))
+                own_meta = meta_file == meta_path  # else the workspace names the file
+                earlier: list[ExecReport] = []  # what the calls before the current one reported
+
+                def reported_so_far() -> ExecReport:
+                    return combine_reports([*earlier, read_exec_report(meta_file)])
+
                 _exec_log_header(log_path, rendered, cmd)
                 runner_kwargs: dict[str, Any] = {}
                 if withheld is not None:
@@ -715,6 +734,10 @@ class NodeMixin(EngineHost):
                         retries = 0
                         while retry is not None and res.returncode in retry.codes and retries < retry.max:
                             retries += 1
+                            if own_meta:  # a file per call, so that no retry overwrites an earlier report
+                                earlier.append(read_exec_report(meta_file))
+                                meta_file = tmp_dir / f"exec_meta-{retries}.json"
+                                exec_env = {**exec_env, EXEC_META_FILE_ENV: str(meta_file)}
                             with contextlib.suppress(OSError):  # the retry runs without its log line
                                 _append_log(
                                     log_path,
@@ -724,14 +747,18 @@ class NodeMixin(EngineHost):
                             async with watched():
                                 res = await self.exec_runner(cmd, ws.path, exec_env, **runner_kwargs)
                 except OSError:
+                    reported = reported_so_far()
                     raise
                 except BaseException as exc:
                     # the runner returns the streams only when the command ends, so none reach the log here
                     reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                     with contextlib.suppress(OSError):
                         _append_log(log_path, [f"interrupted: {reason}"])
+                    if isinstance(exc, asyncio.CancelledError):
+                        self._journal_cancelled(journal, nid, task.id, reported_so_far())
                     raise
-                exec_cost_usd = _read_exec_cost_usd(Path(exec_env[EXEC_META_FILE_ENV]))
+                # read while the node's temporary directory, which holds the file, still exists
+                reported = reported_so_far()
         except OSError as exc:
             # such as a full disk or a command too large to start: the node ends like any failed command
             with contextlib.suppress(OSError):  # the journal holds the error when the log cannot
@@ -744,6 +771,9 @@ class NodeMixin(EngineHost):
                     task_id=task.id,
                     end_kind="error",
                     error=err,
+                    cost_usd=reported.cost_usd,
+                    runs=reported.runs,
+                    unlisted_estimated_usd=reported.unlisted_estimated_usd,
                     duration_ms=int((time.monotonic() - t0) * 1000),
                     cmd=rendered,
                 )
@@ -768,7 +798,9 @@ class NodeMixin(EngineHost):
                     task_id=task.id,
                     end_kind="error",
                     error=out_err,
-                    cost_usd=exec_cost_usd,
+                    cost_usd=reported.cost_usd,
+                    runs=reported.runs,
+                    unlisted_estimated_usd=reported.unlisted_estimated_usd,
                     duration_ms=elapsed_ms,
                     cmd=rendered,
                     exit_code=res.returncode,
@@ -780,7 +812,9 @@ class NodeMixin(EngineHost):
                 NodeCompletedEvent(
                     node_id=nid,
                     task_id=task.id,
-                    cost_usd=exec_cost_usd,
+                    cost_usd=reported.cost_usd,
+                    runs=reported.runs,
+                    unlisted_estimated_usd=reported.unlisted_estimated_usd,
                     duration_ms=elapsed_ms,
                     outputs=node_out,
                     absent=absent,
@@ -799,7 +833,9 @@ class NodeMixin(EngineHost):
                     node_id=nid,
                     task_id=task.id,
                     reason=err,
-                    cost_usd=exec_cost_usd,
+                    cost_usd=reported.cost_usd,
+                    runs=reported.runs,
+                    unlisted_estimated_usd=reported.unlisted_estimated_usd,
                     duration_ms=elapsed_ms,
                     cmd=rendered,
                     exit_code=res.returncode,
@@ -812,7 +848,9 @@ class NodeMixin(EngineHost):
                 task_id=task.id,
                 end_kind="error",
                 error=err,
-                cost_usd=exec_cost_usd,
+                cost_usd=reported.cost_usd,
+                runs=reported.runs,
+                unlisted_estimated_usd=reported.unlisted_estimated_usd,
                 duration_ms=elapsed_ms,
                 outputs=node_out,
                 absent=absent,

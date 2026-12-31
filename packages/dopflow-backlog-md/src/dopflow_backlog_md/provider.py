@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -61,6 +62,12 @@ def _load_yaml(text: str) -> Any:
 
 _TAKE_OVER = re.compile(r"--take-over (\w+)")
 """The revision Backlog.md names when it guards an existing assignment against `-a`."""
+
+_UNMET_REFUSAL = "use --force to finish"
+"""How Backlog.md refuses a final status while a criterion or definition-of-done item is unchecked."""
+
+_AUTHOR_OPTIONS = ("--author", "--comment-author")
+"""The option that names a comment's author: Backlog.md 2.1 has the first, earlier versions the second."""
 
 
 def _holders(task: Task) -> set[str]:
@@ -170,14 +177,33 @@ def plan_paths(plan: str) -> list[str]:
     return out
 
 
-def _between(body: str, name: str) -> str | None:
-    begin = f"<!-- {name}:BEGIN -->"
-    end = f"<!-- {name}:END -->"
-    b = body.find(begin)
-    e = body.find(end)
-    if b == -1 or e == -1 or e < b:
-        return None
-    return body[b + len(begin) : e]
+# Backlog.md writes each marker on a line of its own, and refuses a section's own marker line in its
+# text; a marker line with anything around it but blanks at its end is text. A control character counts
+# as anything: Backlog.md lets it pass, so a note could end its section with it
+_BLANKS = " \t\r"
+_BEGIN = re.compile(r"<!-- (SECTION:[A-Z_]+|AC|DOD|COMMENTS):BEGIN -->")
+
+
+def _sections(body: str) -> tuple[dict[str, str], str]:
+    """The text of each marked section of a task file's `body` by name, the first one of a name, and
+    the lines outside every section. Sections are read in order, so a marker inside a section, such
+    as in a note, a description or a comment, opens and ends nothing."""
+    lines = body.split("\n")
+    found: dict[str, str] = {}
+    outside: list[str] = []
+    at = 0
+    while at < len(lines):
+        if begin := _BEGIN.fullmatch(lines[at].rstrip(_BLANKS)):
+            name = begin.group(1)
+            end_marker = f"<!-- {name}:END -->"
+            end = next((i for i in range(at + 1, len(lines)) if lines[i].rstrip(_BLANKS) == end_marker), None)
+            if end is not None:
+                found.setdefault(name, "\n".join(lines[at + 1 : end]))
+                at = end + 1
+                continue
+        outside.append(lines[at])
+        at += 1
+    return found, "\n".join(outside)
 
 
 def _checklist(text: str | None) -> list[tuple[int, str, bool]]:
@@ -248,16 +274,16 @@ def parse_task_file(
         raise ValueError("front matter lacks `id:`")
     if not front.get("status"):
         raise ValueError("front matter lacks `status:`")
-    body = "\n".join(lines[close + 1 :])
+    sections, outside = _sections("\n".join(lines[close + 1 :]))
 
-    description = _between(body, "SECTION:DESCRIPTION")
+    description = sections.get("SECTION:DESCRIPTION")
     if description is None:
-        m = re.search(r"^## Description\s*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL)
+        m = re.search(r"^## Description\s*\n(.*?)(?=^## |\Z)", outside, re.MULTILINE | re.DOTALL)
         description = m.group(1) if m else ""
-    plan = (_between(body, "SECTION:PLAN") or "").strip()
-    notes = (_between(body, "SECTION:NOTES") or "").strip()
-    ac = _checklist(_between(body, "AC"))
-    dod = _checklist(_between(body, "DOD"))
+    plan = sections.get("SECTION:PLAN", "").strip()
+    notes = sections.get("SECTION:NOTES", "").strip()
+    ac = _checklist(sections.get("AC"))
+    dod = _checklist(sections.get("DOD"))
 
     raw_status = str(front["status"])
     labels = _as_list(front.get("labels"))
@@ -313,6 +339,13 @@ def _board_config(root: Path, board_dir: Path) -> dict[str, Any]:
     return config
 
 
+def _list_folder(folder: Path) -> None:
+    """Raise when `folder` cannot be listed: `glob` finds nothing in such a folder and says so to
+    nobody. A folder that is not there holds nothing."""
+    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+        os.listdir(folder)
+
+
 def find_backlog_dir(root: Path) -> Path:
     """`<root>/.backlog`, `<root>/backlog` or `<root>` itself — whichever holds `tasks/` or `config.yml`."""
     for cand in (root / ".backlog", root / "backlog", root):
@@ -354,7 +387,7 @@ class BacklogMdProvider:
     """`TaskProvider` over a Backlog.md board."""
 
     name = "backlog-md"
-    contract_version = "4.11"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.17"  # dopflow.plugin contract this adapter is built against
     options_model: ClassVar[type[BaseModel]] = BacklogMdOptions
 
     @classmethod
@@ -404,6 +437,8 @@ class BacklogMdProvider:
         self.blocked_label = blocked_label
         self.rules: StatusRule = rules
         self.comment_author = comment_author
+        self._author_option = _AUTHOR_OPTIONS[0]
+        """The one of `_AUTHOR_OPTIONS` the CLI did not refuse last."""
         self.capabilities: set[str] = {"can_create", "can_sync", "can_comment", "can_claim", "can_check_criteria"}
         if not check_criteria:
             # the setting is off: the provider no longer declares the capability, so the engine never asks
@@ -412,6 +447,7 @@ class BacklogMdProvider:
         self._written: dict[str, str | None] = {}
         """Task key -> the task's file at its first write since the last commit."""
         self.problems: list[tuple[Path, str]] = []
+        self._unread: int | None = 0
         self._tasks: dict[str, Task] = {}
         self.sync()
 
@@ -460,21 +496,33 @@ class BacklogMdProvider:
 
     def sync(self) -> None:
         """Re-read every active task file (drops in-memory overlays). A file that
-        does not parse, such as one another process is writing, keeps the task as last read."""
+        does not parse, such as one another process is writing, keeps the task as last read, and a
+        `tasks/` folder that cannot be entered keeps all of them."""
+        folder = self.board_dir / "tasks"
+        try:
+            _list_folder(folder)
+        except OSError as exc:
+            log.warning("cannot read %s: %s", folder, exc)
+            self._unread = None
+            return
         known = {str(t.meta.get("file")): (key, t) for key, t in self._tasks.items()}
         tasks: dict[str, Task] = {}
-        self.problems = []
+        problems: list[tuple[Path, str]] = []
         for path in self._task_files():
             try:
                 task = self._read_task(path)
             except (ValueError, TypeError, yaml.YAMLError) as exc:
-                self.problems.append((path, str(exc)))
+                problems.append((path, str(exc)))
                 if str(path) in known:
                     key, task = known[str(path)]
                     tasks[key] = task
                 continue
             tasks[self._id_key(task.id)] = task
+        # assigned once the whole board is read: `count_unread_tasks` may be called meanwhile
+        kept = {str(task.meta.get("file")) for task in tasks.values()}
+        self.problems = problems
         self._tasks = tasks
+        self._unread = sum(str(path) not in kept for path, _ in problems)
 
     def list_tasks(self, query: dict[str, Any] | None = None) -> list[Task]:
         q = query or {}
@@ -489,13 +537,28 @@ class BacklogMdProvider:
             out = [t for t in out if t.meta.get("milestone") == milestone]
         return out
 
+    def count_unread_tasks(self) -> int | None:
+        """The active task files `list_tasks` holds nothing of: those that did not parse at the last
+        `sync`, unless an earlier one had read them. None when that `sync` could not enter `tasks/`,
+        so how many are missing is unknown."""
+        return self._unread
+
     def list_done_tasks(self) -> DoneTasks:
         """The tasks in `completed/` and the done ones in `archive/tasks/`, read from the files at
-        each call and kept nowhere. A file that does not read as a task is counted as unread."""
+        each call and kept nowhere. A file that does not read as a task is counted as unread, and a
+        folder that cannot be entered leaves `searched` False."""
         done: list[Task] = []
         unread = 0
+        searched = True
         for directory, archived in ((("completed",), False), (("archive", "tasks"), True)):
-            for path in self._task_files_in(self.board_dir.joinpath(*directory)):
+            folder = self.board_dir.joinpath(*directory)
+            try:
+                _list_folder(folder)
+            except OSError as exc:
+                log.warning("cannot read %s: %s", folder, exc)
+                searched = False
+                continue
+            for path in self._task_files_in(folder):
                 try:
                     task = self._read_task(path)
                 except _UNREADABLE as exc:
@@ -504,7 +567,7 @@ class BacklogMdProvider:
                     continue
                 if not archived or task.status == "done":
                     done.append(task)
-        return DoneTasks(tasks=done, unread=unread)
+        return DoneTasks(tasks=done, unread=unread, searched=searched)
 
     def get_task(self, task_id: str) -> Task:
         key = self._id_key(task_id)
@@ -542,19 +605,27 @@ class BacklogMdProvider:
                 f"it is {board.meta['status_raw']!r} and assigned to {holders}"
             ) from refusal
 
-    def _edit(self, task_id: str, *args: str) -> str:
-        """Run `backlog task edit`. Backlog.md 2.0 refuses `-a` on a task that has an assignee and names
-        a revision; the call repeats with it while the task is as dopflow last read it."""
+    def _edit(self, task_id: str, *args: str, force_unmet: bool = False) -> str:
+        """Run `backlog task edit` and repeat it with the confirmation the CLI asks for.
+
+        Backlog.md 2.0 refuses `-a` on a task that has an assignee and names a revision; the call
+        repeats with it while the task is as dopflow last read it. With `force_unmet`, a final status
+        refused for unchecked items repeats with `--force`, which leaves them unchecked."""
         task = self.get_task(task_id)
         call = ["task", "edit", task_id, *args]
-        try:
-            out = self.command(call, self.root)
-        except BacklogError as exc:
-            guard = _TAKE_OVER.search(str(exc))
-            if guard is None or "-a" not in args:
-                raise
-            self._check_unchanged(task, exc)
-            out = self.command([*call, "--take-over", guard.group(1)], self.root)
+        while True:
+            try:
+                out = self.command(call, self.root)
+                break
+            except BacklogError as exc:
+                guard = _TAKE_OVER.search(str(exc))
+                if guard is not None and "-a" in args and "--take-over" not in call:
+                    self._check_unchanged(task, exc)
+                    call += ["--take-over", guard.group(1)]
+                elif force_unmet and _UNMET_REFUSAL in str(exc) and "--force" not in call:
+                    call.append("--force")
+                else:
+                    raise
         self._mark_written(task)
         return out
 
@@ -603,7 +674,8 @@ class BacklogMdProvider:
             note = _takeover_note(note, task.meta.get("assignees") or [], assignee)
         if note:
             args += ["--append-notes", note]
-        self._edit(task.id, *args)
+        # the workflow decides that the task is done, whether or not every item is checked
+        self._edit(task.id, *args, force_unmet=status == "done")
         task.status = status
         if assignee:
             task.meta["assignees"] = [assignee]
@@ -631,7 +703,14 @@ class BacklogMdProvider:
         task = self.get_task(task_id)
         # Backlog reserves standalone `---` lines inside comments.
         safe = "\n".join("- - -" if ln.strip() == "---" else ln for ln in body.splitlines())
-        self._edit(task.id, "--comment", safe, "--comment-author", self.comment_author)
+        try:
+            self._edit(task.id, "--comment", safe, self._author_option, self.comment_author)
+        except BacklogError as exc:
+            if f"unknown option '{self._author_option}'" not in str(exc):
+                raise
+            other = _AUTHOR_OPTIONS[1 - _AUTHOR_OPTIONS.index(self._author_option)]
+            self._edit(task.id, "--comment", safe, other, self.comment_author)
+            self._author_option = other
         task.meta.setdefault("comments", []).append(safe)
 
     def append_note(self, task_id: str, body: str) -> None:

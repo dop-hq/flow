@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ from dopflow.journal import (
 from dopflow.json_schema import json_schema
 from dopflow.ownership import run_lock
 from dopflow.protocols import Task
+from dopflow.rules import parse_intake_filters
 from dopflow.run_read import read_journaled_workflow, read_workflow
 from dopflow.schema import load_workflow
 from dopflow.validation import validate_workflow
@@ -793,7 +795,7 @@ def test_the_published_schema_declares_extends_and_asks_nothing_else_of_such_a_f
     schema = json_schema("workflow")
     assert schema["properties"]["extends"]["type"] == "string"
     assert schema["if"] == {"required": ["extends"]}
-    assert schema["else"] == {"required": ["name", "modules", "flows"]}
+    assert schema["else"]["required"] == ["name", "modules", "flows"]
     assert "required" not in schema
 
 
@@ -1553,8 +1555,14 @@ def test_a_task_landed_by_a_unit_run_that_parked_afterwards_is_not_run_again(tmp
 
 @pytest.mark.order_free
 @pytest.mark.usefixtures("pool_order")
-@pytest.mark.parametrize("other", [True, False], ids=["another unit lands", "no unit lands"])
-def test_a_closed_unit_run_overtakes_what_it_landed_once_the_wave_landed(tmp_path: Path, other: bool) -> None:
+@pytest.mark.parametrize(
+    ("other", "land"),
+    [(True, True), (False, True), (False, False)],
+    ids=["another unit lands", "the closed unit alone", "land flow skipped"],
+)
+def test_a_closed_unit_run_overtakes_what_it_landed_once_the_wave_landed(
+    tmp_path: Path, other: bool, land: bool
+) -> None:
     base, args, single = _single_run_then_pool(tmp_path)
     _group_pool(tmp_path, "parent", "T-2")
     if other:
@@ -1581,12 +1589,14 @@ def test_a_closed_unit_run_overtakes_what_it_landed_once_the_wave_landed(tmp_pat
     (tmp_path / "inside").touch()
     before = _events_of(tmp_path, single)
 
+    if not land:
+        runner.invoke(app, ["run", *args, "--no-land"])  # continues the wave
     result = runner.invoke(app, ["resume", *args])
 
     assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
-    assert (_events_of(tmp_path, single) == before) is other, result.output
-    assert ("land_skipped" in _events_of(tmp_path, wave)) is not other
-    if other:
+    assert (_events_of(tmp_path, single) == before) is land, result.output
+    assert ("land_skipped" in _events_of(tmp_path, wave)) is not land
+    if land:
         assert _unwrapped(f"run {unit_run} completed T-1 after it") in _unwrapped(result.output), result.output
 
 
@@ -2068,3 +2078,791 @@ def test_a_detached_resume_is_not_refused_for_a_run_another_process_runs(
 
     assert (result.exit_code, len(started)) == (0, 1), result.output
     assert _unwrapped("build/ask") not in _unwrapped(result.output), result.output
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_dop_plan_prints_what_dop_resume_prints_for_a_bad_copy_of_the_merged_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    _, child = _resume_layout(tmp_path)
+    run_id = _interrupt_after_prep(tmp_path, child)
+    (copied,) = (tmp_path / "runs" / run_id / "artifacts").glob("workflow-*.yaml")
+    if damage == "missing":
+        copied.unlink()
+    else:
+        copied.write_text("name: other\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(
+        app,
+        ["plan", str(child), "--runs-dir", str(tmp_path / "runs"), "--repo", str(tmp_path),
+         "--tasks", str(_write_tasks(tmp_path / "tasks.yaml")), "--only", "T-1"],
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert f"plan failed: run {run_id}: the merged workflow it started with" in result.stderr
+    assert f"is missing or changed; close the run with dop close {run_id}" in result.stderr
+
+# ------------------------------------------------------------------ overtaken by when the task was done
+
+
+def _hold_of(tmp_path: Path, run_id: str) -> tuple[str, bool] | None:
+    hold = run_hold(tmp_path / "runs", EventJournal(tmp_path / "runs" / run_id), resume=True)
+    return None if hold is None else (hold.run_id, hold.overtaken)
+
+
+def _parked_wave_then_parked_run(tmp_path: Path, *, unit: str) -> tuple[list[str], str, str, str]:
+    """A wave whose unit run of `T-1` parks (`open`) or completes before the wave parks
+    (`completed`), then a run of `T-1` outside a wave that parks until `inside2` exists: the options
+    of `dop resume`, and the ids of the wave run, the unit run and the run outside the wave."""
+    pool = _pool_doc(tmp_path)
+    if unit == "completed":
+        pool["modules"]["after"] = _park_until(tmp_path / "after")
+        pool["flows"]["build"].append({"use": "after"})
+        (tmp_path / "inside").touch()
+    base, _child, args = _layout(tmp_path, pool, "T-1")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])
+    (wave,) = _run_of(tmp_path, "wave")
+    (unit_run,) = _run_of(tmp_path, "T-1")
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().status == (
+        "interrupted" if unit == "open" else "completed"
+    )
+    single = _single_doc(tmp_path)
+    single["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    _unit_run, outside = _run_of(tmp_path, "T-1")
+    for flag in ("inside", "inside2", "after"):
+        (tmp_path / flag).touch()
+    return args, wave, unit_run, outside
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("unit", ["open", "completed"])
+def test_a_wave_that_completes_after_a_run_started_overtakes_it_though_its_unit_run_is_older(
+    tmp_path: Path, unit: str
+) -> None:
+    args, wave, unit_run, outside = _parked_wave_then_parked_run(tmp_path, unit=unit)
+    journal = EventJournal(tmp_path / "runs" / outside)
+    assert overtaking_run(tmp_path / "runs", journal) is None  # the wave has brought nothing yet
+    assert _hold_of(tmp_path, outside) == (wave, False)
+    before = _events_of(tmp_path, outside)
+
+    first = runner.invoke(app, ["resume", *args])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", first.output
+    assert overtaking_run(tmp_path / "runs", journal) == unit_run
+    second = runner.invoke(app, ["resume", *args])
+    for result in (first, second):
+        assert result.exit_code == 0, result.output
+        assert _unwrapped(f"run {unit_run} completed T-1 after it") in _unwrapped(result.output), result.output
+        assert _unwrapped(f"dop close {outside}") in _unwrapped(result.output), result.output
+    assert _events_of(tmp_path, outside) == before
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("unit", ["open", "completed"])
+def test_a_wave_that_skips_its_land_flow_overtakes_no_run(tmp_path: Path, unit: str) -> None:
+    args, wave, _unit_run, outside = _parked_wave_then_parked_run(tmp_path, unit=unit)
+
+    result = runner.invoke(app, ["resume", *args, "--no-land"])
+
+    assert result.exit_code == 0, result.output
+    assert "land_skipped" in _events_of(tmp_path, wave), result.output
+    assert EventJournal(tmp_path / "runs" / outside).reconstruct().status == "completed", result.output
+
+
+@pytest.mark.order_free
+def test_a_run_outside_a_wave_that_completes_after_another_started_overtakes_it_though_it_is_older(
+    tmp_path: Path,
+) -> None:
+    base, _child, args = _layout(tmp_path, _single_doc(tmp_path), "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (old,) = _run_of(tmp_path, "T-1")
+    single = _single_doc(tmp_path)
+    single["name"] = "w2"
+    single["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    _old, new = _run_of(tmp_path, "T-1")
+    _write(base, _single_doc(tmp_path))
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside").touch()
+    finished = runner.invoke(app, ["run", *args, "--only", "T-1", "--run-id", old])
+    assert EventJournal(tmp_path / "runs" / old).reconstruct().status == "completed", finished.output
+    (tmp_path / "inside2").touch()
+    before = _events_of(tmp_path, new)
+
+    assert _hold_of(tmp_path, new) == (old, True)
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, new) == before, result.output
+    assert _unwrapped(f"dop close {new}") in _unwrapped(result.output), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("done_by", ["run", "wave"])
+def test_a_run_of_a_reopened_task_is_not_overtaken_by_the_completion_before_it(tmp_path: Path, done_by: str) -> None:
+    single = _single_doc(tmp_path)
+    single["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    base, _child, args = _layout(tmp_path, single if done_by == "run" else _pool_doc(tmp_path), "T-1")
+    for flag in ("before", "inside", "inside2"):
+        (tmp_path / flag).touch()
+    runner.invoke(app, ["run", *args, *(["--only", "T-1"] if done_by == "run" else [])])
+    assert set(_runs(tmp_path).values()) == {"completed"}
+    (tmp_path / "inside2").unlink()
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")  # a person reopens the task
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    again = _run_of(tmp_path, "T-1")[-1]
+    assert EventJournal(tmp_path / "runs" / again).reconstruct().status == "interrupted"
+    (tmp_path / "inside2").touch()
+
+    assert _hold_of(tmp_path, again) is None
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / again).reconstruct().status == "completed", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("wave_end", ["completed", "unfinished"])
+def test_a_task_a_closed_unit_run_landed_from_the_kept_lane_is_not_run_again(tmp_path: Path, wave_end: str) -> None:
+    base, args, single = _single_run_then_pool(tmp_path)
+    _group_pool(tmp_path, "parent", "T-2")
+    _fail_t2_until_t2ok(tmp_path, base)
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # T-1 passes, T-2 fails: T-1 stays on the kept lane of P
+    (first,) = _run_of(tmp_path, "wave")
+    _write_tasks(
+        tmp_path / "repo" / "tasks.yaml",
+        {"id": "T-1", "parent_id": "P", "status": "done"},
+        {"id": "T-2", "parent_id": "P"},
+        {"id": "T-3", "parent_id": "P"},
+        {"id": "T-4"},
+    )
+    doc = yaml.safe_load(base.read_text(encoding="utf-8"))
+    cmd = "test {{task.id}} != T-3 || exit 75"
+    doc["modules"]["inside"] = {"type": "exec", "cmd": cmd, "park_on_exit": 75}
+    doc["flows"]["build"][1]["land_per"] = "task"
+    if wave_end == "unfinished":
+        doc["modules"]["after"] = _park_until(tmp_path / "after")
+        doc["flows"]["build"].append({"use": "after"})
+    _write(base, doc)
+    runner.invoke(app, ["run", *args])  # T-2 lands and carries T-1, T-3 parks
+    (wave,) = [r for r in _run_of(tmp_path, "wave") if r != first]
+    (unit_run,) = _unit_runs_of(tmp_path, "P", wave)
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+    (tmp_path / "inside").touch()
+    before = _events_of(tmp_path, single)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert _events_of(tmp_path, single) == before, result.output
+    status = "completed" if wave_end == "completed" else "interrupted"
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == status, result.output
+    assert _hold_of(tmp_path, single) == ((unit_run, True) if wave_end == "completed" else (wave, False))
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_later_wave_that_skips_its_land_flow_overtakes_no_run(tmp_path: Path) -> None:
+    _base, args, single = _single_run_then_pool(tmp_path)
+    _ready(tmp_path)
+    (tmp_path / "before").touch()
+    (tmp_path / "inside2").touch()
+    result = runner.invoke(app, ["run", *args, "--no-land"])
+    (wave,) = _run_of(tmp_path, "wave")
+    assert "land_skipped" in _events_of(tmp_path, wave), result.output
+    (tmp_path / "inside").touch()
+
+    assert _hold_of(tmp_path, single) is None
+    resumed = runner.invoke(app, ["resume", *args])
+
+    assert resumed.exit_code == 0, resumed.output
+    assert EventJournal(tmp_path / "runs" / single).reconstruct().status == "completed", resumed.output
+
+
+def _landing_doc(tmp_path: Path, doc: dict[str, Any]) -> dict[str, Any]:
+    """`doc` with a land flow that appends to the file `merged`."""
+    doc["scheduler"] = {"land": "land"}
+    doc["modules"]["merge"] = {"type": "exec", "access": "base-write", "lock": "base", "cmd": f"echo >> {tmp_path}/merged"}
+    doc["flows"]["land"] = [{"use": "merge"}]
+    doc["tasks"]["transitions"] = {"success": {"to": "in_review"}, "landed": {"to": "done"}}
+    return doc
+
+
+def _merges(tmp_path: Path) -> int:
+    merged = tmp_path / "merged"
+    return len(merged.read_text(encoding="utf-8").splitlines()) if merged.exists() else 0
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize("flags", [["--no-land"], []], ids=["no_land", "land"])
+def test_a_run_outside_a_wave_overtakes_only_once_it_landed(tmp_path: Path, flags: list[str]) -> None:
+    single = _landing_doc(tmp_path, _single_doc(tmp_path))
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (old,) = _run_of(tmp_path, "T-1")
+    renamed = _landing_doc(tmp_path, _single_doc(tmp_path))
+    renamed["name"] = "w2"
+    renamed["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    _write(base, renamed)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    _old, new = _run_of(tmp_path, "T-1")
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside").touch()
+    finished = runner.invoke(app, ["run", *args, "--only", "T-1", "--run-id", old, *flags])
+    assert EventJournal(tmp_path / "runs" / old).reconstruct().status == "completed", finished.output
+    assert ("land_skipped" in _events_of(tmp_path, old)) is bool(flags)
+    (tmp_path / "inside2").touch()
+
+    assert _hold_of(tmp_path, new) == (None if flags else (old, True))
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _merges(tmp_path) == 1, result.output
+    status = "completed" if flags else "interrupted"
+    assert EventJournal(tmp_path / "runs" / new).reconstruct().status == status, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_wave_lands_a_task_that_a_run_outside_it_completed_without_landing(tmp_path: Path) -> None:
+    single = _landing_doc(tmp_path, _single_doc(tmp_path))
+    pool = _landing_doc(tmp_path, _pool_doc(tmp_path))
+    pool["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (outside,) = _run_of(tmp_path, "T-1")
+    _write(base, pool)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "before").touch()
+    runner.invoke(app, ["run", *args])  # its unit run parks
+    (wave,) = _run_of(tmp_path, "wave")
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1", "--no-land"])  # continues the older run
+    assert EventJournal(tmp_path / "runs" / outside).reconstruct().status == "completed"
+    assert _merges(tmp_path) == 0
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside2").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert _merges(tmp_path) == 2, result.output  # the unit run onto the wave lane, the wave onto the base
+    assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+
+
+def _units_done_by_runs_beside(tmp_path: Path, *, first: str) -> tuple[list[str], str]:
+    """A wave whose one unit of `T-1` and `T-2` has `T-1` completed by a run outside the wave,
+    started before (`run`) or after (`unit`) the unit run, then has its unit run pass `T-1` again
+    and park on `T-2`, which another run outside the wave completes: both tasks are done. The
+    options of `dop resume`, and the id of the unit run."""
+    pool = _pool_doc(tmp_path)
+    cmd = f"test -e {tmp_path}/unit-{{{{task.id}}}} || exit 75"
+    pool["modules"]["inside"] = {"type": "exec", "cmd": cmd, "park_on_exit": 75}
+    pool["tasks"]["transitions"]["success"] = {"to": "done"}
+    single = _single_doc(tmp_path)
+    for doc in (pool, single):
+        doc["intake"] = {"status": ["ready", "in_progress"]}
+    base, _child, args = _layout(tmp_path, pool, "T-1", "T-2")
+    _group_pool(tmp_path, "parent", "T-2")
+    units = yaml.safe_load(base.read_text(encoding="utf-8"))
+    (tmp_path / "before").touch()
+    if first == "run":
+        _write(base, single)
+        runner.invoke(app, ["run", *args, "--only", "T-1"])  # parks
+        _write(base, units)
+    runner.invoke(app, ["run", *args])  # its unit run parks on T-1
+    (wave,) = _run_of(tmp_path, "wave")
+    (unit_run,) = _unit_runs_of(tmp_path, "P", wave)
+    (tmp_path / "inside").touch()
+    _write(base, single)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (tmp_path / "unit-T-1").touch()
+    _write(base, units)
+    runner.invoke(app, ["resume", *args])  # passes T-1 again, parks on T-2
+    _write(base, single)
+    runner.invoke(app, ["run", *args, "--only", "T-2"])
+    _write(base, units)
+    assert _task_statuses(tmp_path) == {"T-1": "done", "T-2": "done"}
+    assert EventJournal(tmp_path / "runs" / unit_run).reconstruct().passed_tasks == ["T-1"]
+    return args, unit_run
+
+
+def _task_statuses(tmp_path: Path) -> dict[str, str]:
+    rows = yaml.safe_load((tmp_path / "repo" / "tasks.yaml").read_text(encoding="utf-8"))["tasks"]
+    return {row["id"]: row["status"] for row in rows}
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+@pytest.mark.parametrize("first", ["unit", "run"])
+def test_a_pass_a_closed_unit_run_never_landed_does_not_fail_a_done_task(tmp_path: Path, first: str) -> None:
+    args, unit_run = _units_done_by_runs_beside(tmp_path, first=first)
+    closed = runner.invoke(app, ["close", unit_run, "--runs-dir", str(tmp_path / "runs")])
+    assert closed.exit_code == 0, closed.output
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _task_statuses(tmp_path) == {"T-1": "done", "T-2": "done"}, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_an_interrupted_unit_run_lands_a_task_it_passed_again(tmp_path: Path) -> None:
+    args, unit_run = _units_done_by_runs_beside(tmp_path, first="unit")
+    (tmp_path / "unit-T-2").touch()
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    state = EventJournal(tmp_path / "runs" / unit_run).reconstruct()
+    assert state.status == "completed" and "T-1" in state.landed_tasks, result.output
+
+
+def _post_landing_doc(tmp_path: Path, doc: dict[str, Any], steps: list[Any], *, git: bool = False) -> dict[str, Any]:
+    """`_landing_doc` with the land flow `steps` of `merge`, which appends to `merged`, or in a git
+    repo fast-forwards the base; `post`, which parks until `post` exists; `check`, `post` as a
+    `base-write` node; and `prepare`, a `base-write` node that leaves the base as it is."""
+    doc = _landing_doc(tmp_path, doc)
+    if git:
+        cmd = f"git -C {{{{base.dir}}}} merge -q --ff-only {{{{lane.branch}}}} && echo >> {tmp_path}/merged"
+        doc["modules"]["merge"]["cmd"] = cmd
+        doc["modules"]["change"] = {"type": "exec", "cmd": "git commit -q --allow-empty -m change"}
+        doc["flows"]["build"].append({"use": "change"})
+    doc["modules"]["post"] = _park_until(tmp_path / "post")
+    doc["modules"]["check"] = {**_park_until(tmp_path / "post"), "access": "base-write"}
+    doc["modules"]["prepare"] = {"type": "exec", "access": "base-write", "cmd": "true"}
+    doc["flows"]["land"] = [{"use": step} if isinstance(step, str) else step for step in steps]
+    return doc
+
+
+def _finished_with_no_land(
+    tmp_path: Path,
+    steps: list[Any],
+    *,
+    git: bool = False,
+    merge_parks: bool = False,
+    flows: dict[str, Any] | None = None,
+    modules: dict[str, Any] | None = None,
+    edit: Callable[[dict[str, Any]], None] | None = None,
+    extends: bool = True,
+) -> tuple[list[str], str, str]:
+    """A parked run `old` of `T-1`, then a run `new` that stops in its land flow `steps` and is
+    finished with `--no-land`: the options of `dop resume`, and the ids of `old` and `new`."""
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), steps, git=git)
+    single["modules"]["pick"] = {
+        "type": "exec",
+        "cmd": """echo '{"pick.way": "merge"}'""",
+        "outputs": [{"name": "pick.way", "enum": ["merge", "other"]}],
+    }
+    single["flows"].update(flows or {})
+    single["modules"].update(modules or {})
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    if not extends:
+        args[0] = str(base)  # a resume of a file without `extends` reads it as it is now
+    if git:
+        _git_repo(tmp_path / "repo")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (old,) = _run_of(tmp_path, "T-1")
+    single["name"] = "w2"
+    single["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    if merge_parks:
+        cmd = f"test -e {tmp_path}/merge-ok || exit 75; {single['modules']['merge']['cmd']}"
+        single["modules"]["merge"].update(cmd=cmd, park_on_exit=75)
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside2").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    _old, new = _run_of(tmp_path, "T-1")
+    assert EventJournal(tmp_path / "runs" / new).reconstruct().status == "interrupted"
+    if edit is not None:
+        edit(single)
+        _write(base, single)
+        _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    finished = runner.invoke(app, ["run", *args, "--only", "T-1", "--run-id", new, "--no-land"])
+    assert EventJournal(tmp_path / "runs" / new).reconstruct().status == "completed", finished.output
+    (tmp_path / "merge-ok").touch()
+    (tmp_path / "post").touch()
+    (tmp_path / "inside").touch()
+    return args, old, new
+
+
+def _git_repo(repo: Path) -> None:
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for command in (["init", "-q", "-b", "main"], ["config", "user.name", "t"], ["config", "user.email", "t@example.com"]):
+        subprocess.run(["git", "-C", str(repo), *command], check=True)
+    (repo / ".gitignore").write_text(".dopflow/\ntasks.yaml\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), *identity, "commit", "-q", "-m", "init"], check=True)
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("steps", "git"),
+    [(["merge", "post"], False), (["prepare", "merge", "post"], False), (["merge", "check"], True)],
+    ids=["a later step parks", "with a base-write step before", "a later base-write step parks"],
+)
+def test_a_run_finished_with_no_land_after_its_merge_still_overtakes(
+    tmp_path: Path, steps: list[str], git: bool
+) -> None:
+    args, old, new = _finished_with_no_land(tmp_path, steps, git=git)
+    assert "land_skipped" not in _events_of(tmp_path, new)
+    before = _events_of(tmp_path, old)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _merges(tmp_path) == 1, result.output
+    assert _events_of(tmp_path, old) == before, result.output
+    assert _unwrapped(f"dop close {old}") in _unwrapped(result.output), result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("steps", "git"),
+    [(["merge"], False), (["prepare", "merge"], False), (["prepare", "post", "merge"], False), (["merge"], True)],
+    ids=["the merge parks", "after a base-write step", "before the merge starts", "the merge parks in a repo"],
+)
+def test_a_run_finished_with_no_land_that_never_merged_overtakes_nothing(
+    tmp_path: Path, steps: list[str], git: bool
+) -> None:
+    merge_parks = "post" not in steps
+    args, old, new = _finished_with_no_land(tmp_path, steps, git=git, merge_parks=merge_parks)
+    assert "land_skipped" in _events_of(tmp_path, new)
+    assert _merges(tmp_path) == 0
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / old).reconstruct().status == "completed", result.output
+
+
+_WHEN_MERGE = {"use": "merge", "when": "run.id != ''"}
+_SWITCH = {"id": "route", "type": "switch", "by": "pick.way", "cases": {"merge": "merging", "other": "idle"}}
+_MERGING = {"merging": [{"use": "merge"}], "idle": [{"use": "inside"}]}
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("steps", "flows"),
+    [
+        (["prepare", "post", _WHEN_MERGE], None),
+        (["prepare", "post", {"type": "subflow", "run": "merging", "when": "run.id != ''"}], _MERGING),
+        (["pick", "prepare", "post", _SWITCH], _MERGING),
+        (["prepare", "post", {"type": "subflow", "run": "merging"}], {"merging": [_WHEN_MERGE]}),
+    ],
+    ids=["when", "subflow with when", "switch", "when in a subflow"],
+)
+def test_a_run_finished_with_no_land_before_a_conditional_merge_overtakes_nothing(
+    tmp_path: Path, steps: list[Any], flows: dict[str, Any] | None
+) -> None:
+    args, old, new = _finished_with_no_land(tmp_path, steps, git=True, flows=flows)
+    assert "land_skipped" in _events_of(tmp_path, new)
+    assert _merges(tmp_path) == 0
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / old).reconstruct().status == "completed", result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("steps", "flows"),
+    [
+        (["prepare", _WHEN_MERGE, "post"], None),
+        (["prepare", {"use": "merge", "when": "run.id == ''"}, "post"], None),
+        (["pick", _SWITCH, "post"], _MERGING),
+        (["pick", {**_SWITCH, "cases": {"merge": "idle", "other": "merging"}}, "prepare", "post"],
+         {"merging": [{"use": "merge"}], "idle": [{"use": "prepare"}]}),
+    ],
+    ids=["behind when", "when decided false", "in a switch case", "switch case not chosen"],
+)
+def test_a_run_finished_with_no_land_past_its_conditional_steps_still_overtakes(
+    tmp_path: Path, steps: list[Any], flows: dict[str, Any] | None
+) -> None:
+    args, old, new = _finished_with_no_land(tmp_path, steps, flows=flows)
+    assert "land_skipped" not in _events_of(tmp_path, new)
+    before = _events_of(tmp_path, old)
+
+    result = runner.invoke(app, ["resume", *args])
+
+    assert result.exit_code == 0, result.output
+    assert _events_of(tmp_path, old) == before, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.parametrize(
+    ("edge", "after"),
+    [
+        ({"goto": "gate"}, []),
+        ({"call": "fix", "then": "gate"}, []),
+        ({"goto": "after", "then": "gate"}, [{"id": "after", "use": "fix"}]),
+    ],
+    ids=["goto", "call then", "goto a later step then"],
+)
+def test_an_edge_back_takes_back_the_skip_of_a_conditional_merge(
+    tmp_path: Path, edge: dict[str, str], after: list[dict[str, str]]
+) -> None:
+    looped = tmp_path / "looped"
+    flaky = {"use": "flaky", "on_fail": {**edge, "max": 1}}
+    steps: list[Any] = ["prepare", {"use": "gate"}, {"use": "merge", "when": "run.id == ''"}, flaky, *after]
+    modules = {
+        "gate": {"type": "exec", "cmd": f"test ! -e {looped} || exit 75", "park_on_exit": 75},
+        "flaky": {"type": "exec", "cmd": f"touch {looped}; false"},
+        "fix": {"type": "exec", "cmd": "true"},
+    }
+
+    _args, _old, new = _finished_with_no_land(tmp_path, steps, modules=modules)
+
+    assert "land_skipped" in _events_of(tmp_path, new)
+
+
+@pytest.mark.order_free
+def test_a_no_land_finish_ends_after_the_chosen_case_flow_is_renamed(tmp_path: Path) -> None:
+    flows = {"merging": [{"use": "post"}, {"use": "merge"}], "idle": [{"use": "inside"}]}
+
+    def rename(doc: dict[str, Any]) -> None:
+        doc["flows"]["merging2"] = doc["flows"].pop("merging")
+        doc["flows"]["land"][-1]["cases"] = {"merge": "merging2", "other": "idle"}
+
+    _args, _old, new = _finished_with_no_land(
+        tmp_path, ["pick", "prepare", _SWITCH], flows=flows, edit=rename, extends=False
+    )
+
+    assert "land_skipped" in _events_of(tmp_path, new)
+
+
+@pytest.mark.order_free
+def test_a_no_land_finish_ends_on_land_subflows_that_form_a_cycle(tmp_path: Path) -> None:
+    steps: list[Any] = ["prepare", "post", {"type": "subflow", "run": "again"}]
+    flows = {"again": [{"type": "subflow", "run": "land"}]}
+
+    _args, _old, new = _finished_with_no_land(tmp_path, steps, flows=flows)
+
+    assert "land_skipped" not in _events_of(tmp_path, new)
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_wave_finished_with_no_land_before_a_conditional_merge_overtakes_nothing(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"])
+    steps: list[Any] = ["prepare", "post", {"use": "merge", "when": "run.id == wave.id"}]
+    pool = _post_landing_doc(tmp_path, _pool_doc(tmp_path), steps)
+    pool["modules"]["post"]["cmd"] = f"test {{{{run.id}}}} != {{{{wave.id}}}} || test -e {tmp_path}/post || exit 75"
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (outside,) = _run_of(tmp_path, "T-1")
+    _write(base, pool)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    _open(tmp_path)
+    runner.invoke(app, ["run", *args])  # the wave prepares and parks in `post`
+    (wave,) = _run_of(tmp_path, "wave")
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+
+    result = runner.invoke(app, ["run", *args, "--no-land"])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert "land_skipped" in _events_of(tmp_path, wave), result.output
+    assert _merges(tmp_path) == 0
+    assert _hold_of(tmp_path, outside) is None, result.output
+
+
+@pytest.mark.order_free
+@pytest.mark.usefixtures("pool_order")
+def test_a_wave_finished_with_no_land_after_its_merge_still_overtakes(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"])
+    pool = _post_landing_doc(tmp_path, _pool_doc(tmp_path), ["merge", "post"])
+    pool["modules"]["post"]["cmd"] = f"test {{{{run.id}}}} != {{{{wave.id}}}} || test -e {tmp_path}/post || exit 75"
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (outside,) = _run_of(tmp_path, "T-1")
+    _write(base, pool)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    _open(tmp_path)
+    runner.invoke(app, ["run", *args])  # the wave merges and parks in `post`
+    (wave,) = _run_of(tmp_path, "wave")
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "interrupted"
+
+    result = runner.invoke(app, ["run", *args, "--no-land"])
+
+    assert EventJournal(tmp_path / "runs" / wave).reconstruct().status == "completed", result.output
+    assert "land_skipped" not in _events_of(tmp_path, wave), result.output
+    hold = _hold_of(tmp_path, outside)
+    assert hold is not None and hold[1], result.output
+
+
+@pytest.mark.usefixtures("pool_order")
+def test_a_continued_wave_of_an_edited_base_keeps_the_intake_filters_it_started_with(tmp_path: Path) -> None:
+    doc = wave_tests._data()
+    doc["flows"]["build"][1]["intake"] = "live"
+    base = _write(tmp_path / "root" / "base.yaml", doc)
+    child = _write(tmp_path / "repo" / "dopflow.yaml", {"extends": "../root/base.yaml"})
+    tasks = wave_tests._tasks(
+        tmp_path / "tasks.yaml", {"id": "T-1"}, {"id": "T-2"}, {"id": "T-3", "labels": ["later"]}
+    )
+
+    def engine_of(harness: Any, execs: Any) -> StepEngine:
+        engine = wave_tests._engine(load_workflow(child), tmp_path, tasks, harness, execs)
+        engine.workflow_path = child
+        return engine
+
+    class Hanging(wave_tests.FakeHarness):
+        async def _run_session(self, req: Any, on_event: Any) -> Any:
+            if req.env["DOP_TASK_ID"] == "T-2":
+                if on_event is not None:
+                    on_event({"type": "session", "session_id": "s-T-2"})
+                await asyncio.sleep(3600)
+            return await super()._run_session(req, on_event)
+
+    first = engine_of(Hanging(), wave_tests.Execs())._with_intake(parse_intake_filters(["label!=later"]))
+    run_id = _interrupt(first, hung="T-2", ended=("T-1",))
+    doc["intake"] = {"exclude_labels": ["unused"]}  # the files now merge differently
+    _write(base, doc)
+
+    execs = wave_tests.Execs()
+    outcome = asyncio.run(engine_of(wave_tests.FakeHarness(), execs).run_wave())
+
+    assert outcome.run_id == run_id and outcome.ok, outcome.error
+    assert any(c.startswith("commit T-2") for c in execs.cmds())
+    assert not [c for c in execs.cmds() if "T-3" in c]
+
+
+@pytest.mark.order_free
+def test_a_second_pass_with_no_land_skips_the_land_flow_and_overtakes_nothing(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"], git=True)
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    _git_repo(tmp_path / "repo")
+    (tmp_path / "inside").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands
+    (first,) = _run_of(tmp_path, "T-1")
+    assert _merges(tmp_path) == 1
+    single["name"] = "w2"
+    single["modules"]["inside"] = _park_until(tmp_path / "inside2")
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # the reopened task parks
+    _first, reopened = _run_of(tmp_path, "T-1")
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    (tmp_path / "inside2").touch()
+
+    again = runner.invoke(app, ["run", *args, "--only", "T-1", "--run-id", first, "--no-land"])
+
+    assert again.exit_code == 0, again.output
+    assert "land_skipped" in _events_of(tmp_path, first), again.output
+    assert _merges(tmp_path) == 1
+    result = runner.invoke(app, ["resume", *args])
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / reopened).reconstruct().status == "completed", result.output
+    assert _merges(tmp_path) == 2, result.output
+
+
+@pytest.mark.order_free
+def test_a_second_pass_finished_with_no_land_after_its_merge_skips_nothing(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge", "post"])
+    _base, _child, args = _layout(tmp_path, single, "T-1")
+    (tmp_path / "inside").touch()
+    (tmp_path / "post").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands
+    (run_id,) = _run_of(tmp_path, "T-1")
+    (tmp_path / "post").unlink()
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    again = ["run", *args, "--only", "T-1", "--run-id", run_id]
+    runner.invoke(app, again)  # the second pass merges and parks in `post`
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "interrupted"
+    assert _merges(tmp_path) == 2
+    (tmp_path / "post").touch()
+
+    result = runner.invoke(app, [*again, "--no-land"])
+
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "completed", result.output
+    assert "land_skipped" not in _events_of(tmp_path, run_id), result.output
+
+
+@pytest.mark.order_free
+def test_passes_of_a_completed_run_overtake_one_by_one(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge", "post"], git=True)
+    single["modules"]["inside"] = _park_until(tmp_path / "inside_b")
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    _git_repo(tmp_path / "repo")
+    (tmp_path / "post").touch()
+
+    def define(name: str, inside: dict[str, Any]) -> None:
+        single["name"] = name
+        single["modules"]["inside"] = inside
+        _write(base, single)
+        _write_tasks(tmp_path / "repo" / "tasks.yaml")
+
+    def overtaking(run_id: str) -> str | None:
+        return overtaking_run(tmp_path / "runs", EventJournal(tmp_path / "runs" / run_id))
+
+    passing = {"type": "exec", "cmd": "true"}
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    (before_first,) = _run_of(tmp_path, "T-1")
+    define("w2", passing)
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands
+    _before, landed = _run_of(tmp_path, "T-1")
+    again = ["run", *args, "--only", "T-1", "--run-id", landed]
+    assert overtaking(before_first) == landed
+
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    runner.invoke(app, [*again, "--no-land"])  # a pass that lands nothing keeps the landed one
+    assert "land_skipped" in _events_of(tmp_path, landed)
+    assert overtaking(before_first) == landed
+
+    define("w3", _park_until(tmp_path / "inside_c"))
+    runner.invoke(app, ["run", *args, "--only", "T-1"])
+    before_third = _run_of(tmp_path, "T-1")[-1]
+    define("w3", passing)
+    (tmp_path / "post").unlink()
+    runner.invoke(app, again)  # merges, parks in `post`
+    runner.invoke(app, [*again, "--no-land"])
+
+    assert overtaking(before_third) == landed
+
+
+@pytest.mark.order_free
+def test_a_resume_of_a_second_pass_runs_the_workflow_that_pass_started_with(tmp_path: Path) -> None:
+    single = _post_landing_doc(tmp_path, _single_doc(tmp_path), ["merge"], git=True)
+    base, _child, args = _layout(tmp_path, single, "T-1")
+    _git_repo(tmp_path / "repo")
+    (tmp_path / "inside").touch()
+    runner.invoke(app, ["run", *args, "--only", "T-1"])  # lands through `land`
+    (run_id,) = _run_of(tmp_path, "T-1")
+    single["scheduler"] = {"land": "land2"}
+    single["flows"]["land2"] = [{"use": "merge"}, {"use": "post"}]
+    single["resume"] = {"on_change": "stop"}
+    _write(base, single)
+    _write_tasks(tmp_path / "repo" / "tasks.yaml")
+    again = ["run", *args, "--only", "T-1", "--run-id", run_id]
+    runner.invoke(app, again)  # the second pass merges and parks in `land2/post`
+    assert _merges(tmp_path) == 2
+
+    result = runner.invoke(app, again)  # its resume runs `land2/post` again, which parks
+
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "interrupted", result.output
+
+    result = runner.invoke(app, [*again, "--no-land"])
+
+    assert result.exit_code == 0, result.output
+    assert EventJournal(tmp_path / "runs" / run_id).reconstruct().status == "completed", result.output
+    assert "land_skipped" not in _events_of(tmp_path, run_id), result.output

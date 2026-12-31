@@ -44,7 +44,7 @@ from pydantic import (
 from dopflow.journal import BoardWriteEvent, EventJournal
 from dopflow.plain_console import printable
 from dopflow.protocols import CreatedTask, DoneTasks, Task, TaskProvider, TaskSpec
-from dopflow.rulings import rulings
+from dopflow.rulings import marked, rulings, signed
 
 SOCKET_ENV = "DOP_SOCKET"
 """Environment variable naming the running session's board broker Unix domain socket."""
@@ -249,7 +249,12 @@ def _line(value: str) -> str:
 
 
 def _summary(task: Task) -> dict[str, Any]:
-    return {"id": _line(task.id), "title": _line(task.title), "status": task.status}
+    return {
+        "id": _line(task.id),
+        "title": _line(task.title),
+        "status": task.status,
+        "labels": [_line(label) for label in task.labels],
+    }
 
 
 def _listed(tasks: TaskProvider) -> tuple[dict[str, Task], set[str], DoneTasks | None]:
@@ -270,6 +275,7 @@ def _search(tasks: TaskProvider, words: Sequence[str]) -> dict[str, Any]:
     """The tasks whose id, title or description holds every one of `words`, case aside: open ones
     first, at most `_MAX_MATCHES`, `left_out` counting the rest."""
     found, kept, done = _listed(tasks)
+    count_unread = getattr(tasks, "count_unread_tasks", None)
     wanted = [word.casefold() for word in words]
     matches = [
         task
@@ -280,13 +286,15 @@ def _search(tasks: TaskProvider, words: Sequence[str]) -> dict[str, Any]:
     return {
         "tasks": [_summary(task) for task in matches[:_MAX_MATCHES]],
         "left_out": max(0, len(matches) - _MAX_MATCHES),
-        "done_searched": done is not None,
+        "done_searched": done is not None and done.searched,
         "done_unread": done.unread if done is not None else 0,
+        "active_unread": count_unread() if count_unread is not None else 0,
     }
 
 
 def _show(tasks: TaskProvider, task_id: str) -> dict[str, Any]:
-    """One task with its description, criteria and rulings.
+    """One task with its description, criteria, rulings and the paragraphs of its notes that name
+    the session or run that wrote them.
 
     Raises:
         BoardError: the board holds no task `task_id`.
@@ -309,6 +317,7 @@ def _show(tasks: TaskProvider, task_id: str) -> dict[str, Any]:
             {"number": c.number, "text": _clean(c.text), "checked": c.checked} for c in task.criteria
         ],
         "rulings": [_clean(r) for r in rulings(task.meta.get("notes"))],
+        "session_notes": [_clean(p) for p in marked(task.meta.get("notes"))],
     }
 
 
@@ -622,7 +631,7 @@ class BoardBroker:
             append_note = getattr(self._tasks, "append_note", None)
             if append_note is None:
                 raise BoardError(f"task provider '{self._tasks.name}' cannot append notes (no append_note)")
-            append_note(target, req.body)
+            append_note(target, signed(req.body, self._journal.run_id, self._node_id))
             return {"task_id": target}, target, []
         self._tasks.edit_labels(target, req.add, req.remove)
         return {"task_id": target, "added": list(req.add), "removed": list(req.remove)}, target, []

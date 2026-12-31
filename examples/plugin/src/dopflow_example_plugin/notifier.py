@@ -19,7 +19,7 @@ class LogNotifier:
     """
 
     name = "example-log"
-    contract_version = "4.11"  # the plugin contract this notifier is built against
+    contract_version = "4.17"  # the plugin contract this notifier is built against
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or Path(os.environ.get("DOP_EXAMPLE_LOG") or DEFAULT_LOG)

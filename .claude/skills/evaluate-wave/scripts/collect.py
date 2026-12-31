@@ -32,7 +32,7 @@ from dopflow.audit import _parse_trailer
 from dopflow.cli import _default_runs_dir, _load_optional_policy
 from dopflow.compare import compare
 from dopflow.feedback import read_feedback
-from dopflow.journal import _RENAMED_FIELDS, EventJournal, check_run_id, run_order_key
+from dopflow.journal import _RENAMED_FIELDS, EventJournal, bound_order_key, journal_order_key
 from dopflow.report import unit_tasks
 
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -643,6 +643,7 @@ def collect_run(run_dir: Path, repo: Path, access: dict[str, str], feedback: Pat
             "cost_unknown": cost["unknown"],
             # the part of cost_usd that commands reported, such as the remote runs of a gate
             "cost_exec_usd": round(sum(v for k, v in cost["nodes"].items() if k in exec_nodes), 4),
+            "cost_exec_usd_estimated": round(sum(v for k, v in cost["estimated"].items() if k in exec_nodes), 4),
             "cost_by_node": {k: round(v, 4) for k, v in cost["nodes"].items()},
             "cost_by_node_estimated": {k: round(v, 4) for k, v in cost["estimated"].items()},
             "tokens": _tokens(evs, unit),
@@ -726,8 +727,9 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
         for n, c in [*t["cost_by_node"].items(), *t["cost_by_node_estimated"].items()]:
             node_cost[n.split("/", 1)[-1]] = node_cost.get(n.split("/", 1)[-1], 0) + c
     exec_usd = round(sum(t.get("cost_exec_usd") or 0 for t in work), 4)
+    exec_estimated = round(sum(t.get("cost_exec_usd_estimated") or 0 for t in work), 4)
     # the journal's exec costs give way to the runs dop-burst recorded, so no remote run counts twice
-    agents = (round(measured - exec_usd, 4), estimated, unknown)
+    agents = (round(measured - exec_usd, 4), round(estimated - exec_estimated, 4), unknown)
     known_rows = [r["runner_rows"] for r in runs if r.get("runner_rows") is not None]
     runners = runner_figures([row for rows in known_rows for row in rows]) if known_rows else None
     first = min((r["start"] for r in runs if r["start"]), default=None)
@@ -741,7 +743,9 @@ def summary(runs: list[dict], repo: Path) -> dict[str, Any]:
         "cost_total_usd_estimated": estimated_cost(*totals),
         "cost_unknown_nodes": unknown,
         "cost_agents_usd": measured_cost(*agents),
+        "cost_agents_usd_estimated": estimated_cost(*agents),
         "cost_exec_journaled_usd": exec_usd,
+        "cost_exec_journaled_usd_estimated": exec_estimated,
         "cost_with_runners_usd": known_cost(agents[0] + runners["cost_usd"], *agents[1:]) if runners else None,
         "runners": runners,
         "cost_estimated_share": round(estimated / total, 3) if total else None,
@@ -807,8 +811,8 @@ def _hist(values: list[int]) -> dict[str, int]:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--after", help="take runs whose id sorts after this run id (exclusive)")
-    p.add_argument("--until", help="... up to this run id (inclusive)")
+    p.add_argument("--after", help="take the runs that started after this run (exclusive)")
+    p.add_argument("--until", help="... up to this run (inclusive)")
     p.add_argument("--runs", nargs="*", help="explicit run ids instead of a range")
     p.add_argument("--workflow", default="dopflow.yaml")
     p.add_argument("--repo", default=".")
@@ -822,27 +826,22 @@ def main() -> None:
     runs_dir = _default_runs_dir(
         Path(a.runs_dir) if a.runs_dir else None, repo=repo, policy=Path(a.policy) if a.policy else None
     ).resolve()
-    def _bound(option: str, value: str | None) -> tuple[datetime, str] | None:
+    def _bound(option: str, value: str | None) -> tuple[datetime, str, str] | None:
         if value is None:
             return None
         try:
-            check_run_id(value, option)
+            return bound_order_key(option, value, [runs_dir])
         except ValueError as exc:
             p.error(str(exc))
-        return run_order_key(value)
 
-    # both run id forms order by the UTC time they name (dopflow.journal.run_order_key), not as strings
+    # runs are bounded and ordered by the time they started (dopflow.journal.journal_order_key)
     after = _bound("--after", a.after)
     until = _bound("--until", a.until)
-    ids = a.runs or sorted(
-        (
-            d.name for d in runs_dir.iterdir()
-            if (d / "events.jsonl").exists()
-            and (after is None or run_order_key(d.name) > after)
-            and (until is None or run_order_key(d.name) <= until)
-        ),
-        key=run_order_key,
-    )
+    ids = a.runs or [
+        d.name
+        for key, d in sorted((journal_order_key(d), d) for d in runs_dir.iterdir() if (d / "events.jsonl").exists())
+        if (after is None or key > after) and (until is None or key <= until)
+    ]
     access = module_access(Path(a.workflow))
     fb_path = Path(a.feedback).resolve() if a.feedback else resolved_feedback(repo, a.policy)
     runs = [collect_run(runs_dir / i, repo, access, fb_path) for i in ids]

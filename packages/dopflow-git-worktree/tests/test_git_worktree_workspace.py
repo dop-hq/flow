@@ -283,6 +283,32 @@ def test_release_keeps_dirty_or_unmerged_lanes_and_removes_clean_merged_lanes(tm
     assert not _git(repo, "branch", "--list", ws.branch or "")
 
 
+def test_has_lane_follows_the_branch_and_not_the_worktree(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    assert provider.has_lane("lane-h") is False
+    ws = provider.acquire("lane-h", "main")
+    assert provider.has_lane("lane-h") is True
+    _git(repo, "worktree", "remove", "--force", str(ws.path))
+    assert provider.has_lane("lane-h") is True
+    _git(repo, "branch", "-D", ws.branch or "")
+    assert provider.has_lane("lane-h") is False
+
+
+def test_has_lane_knows_a_worktree_whose_branch_was_renamed(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-h", "main")
+    _git(ws.path, "branch", "-m", "feature/p")
+
+    assert provider.has_lane("lane-h") is True
+    assert provider.acquire("lane-h", "main").branch == "feature/p"
+
+
+def test_has_lane_cannot_tell_when_git_fails(tmp_path: Path) -> None:
+    assert GitWorktreeProvider(tmp_path).has_lane("lane-h") is None
+
+
 def test_release_deletes_branch_where_base_is_checked_out(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     _git(repo, "branch", "release-base")
@@ -493,6 +519,23 @@ def test_restore_brings_back_head_and_uncommitted_work_of_a_snapshot(tmp_path: P
     assert kept, "what the lane held beyond the snapshot stays on keep refs"
 
 
+def test_restore_keeps_an_ignored_file_whose_rule_head_lacks(tmp_path: Path) -> None:
+    """Neither the snapshot nor a keep ref holds an ignored file, so a restore must not delete it."""
+    provider, repo = _lane(tmp_path)
+    (repo / ".gitignore").write_text("*.o\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore objects")
+    ws = provider.acquire("lane", "main")
+    (ws.path / ".gitignore").write_text("*.o\n.env\n", encoding="utf-8")
+    (ws.path / ".env").write_text("local\n", encoding="utf-8")
+    snap = provider.snapshot(ws, "run/T/start")
+    assert snap is not None
+
+    provider.restore(ws, snap, "run-lane-T")
+
+    assert (ws.path / ".env").read_text(encoding="utf-8") == "local\n"
+
+
 def _conflicting_rebase(provider: GitWorktreeProvider, repo: Path) -> Workspace:
     """A lane stopped in a rebase with `README.md` in conflict."""
     ws = provider.acquire("lane", "main")
@@ -675,3 +718,76 @@ def test_lane_and_commit_diffs_run_no_diff_driver_of_the_git_configuration(tmp_p
     assert not ran.exists()
     for diff in (lane, commit):
         assert diff is not None and "+fresh" in diff.patch
+
+
+def test_the_lane_diff_reads_a_repository_whose_path_holds_a_colon(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / 'a:b "c"\\d' / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    (ws.path / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    diff = provider.lane_diff("lane-1", None, "main")
+
+    assert diff is not None and "+fresh" in diff.patch
+
+
+def test_diff_stats_start_no_filter_and_no_monitor_of_the_git_configuration(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\ncat\n", encoding="utf-8")
+    program.chmod(0o755)
+    _git(repo, "config", "filter.x.clean", str(program))
+    _git(repo, "config", "core.fsmonitor", str(program))
+    (ws.path / ".gitattributes").write_text("*.txt filter=x\n", encoding="utf-8")
+    (ws.path / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    stats = provider.diff_stats(ws)
+
+    assert not ran.exists()
+    assert stats == [(".gitattributes", 1, 0), ("new.txt", 0, 0)]  # filtered: no lines
+
+
+def test_diff_stats_start_no_filter_of_a_nested_repository(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\ncat\n", encoding="utf-8")
+    program.chmod(0o755)
+    sub = _init_repo(ws.path / "sub")
+    (sub / ".gitattributes").write_text("*.md filter=x\n", encoding="utf-8")
+    _git(ws.path, "add", "sub")
+    _git(sub, "config", "filter.x.clean", str(program))
+    (sub / "README.md").write_text("HELLO\n", encoding="utf-8")  # same size: git reads the content
+
+    stats = provider.diff_stats(ws)
+
+    assert not ran.exists()
+    assert stats == [("sub", 1, 0)]
+
+
+def test_diff_stats_start_no_filter_below_a_moved_work_tree(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    provider = GitWorktreeProvider(repo)
+    ws = provider.acquire("lane-1", "main")
+    ran = tmp_path / "ran"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\necho ran >> '{ran}'\ncat\n", encoding="utf-8")
+    program.chmod(0o755)
+    sub = _init_repo(ws.path / "sub")
+    _git(ws.path, "add", "sub")
+    other = ws.path / "other"
+    deep = _init_repo(other / "deep")
+    (deep / ".gitattributes").write_text("*.md filter=x\n", encoding="utf-8")
+    _git(sub, "config", "core.worktree", str(other))
+    _git(sub, "add", "deep")
+    _git(deep, "config", "filter.x.clean", str(program))
+    (deep / "README.md").write_text("HELLO\n", encoding="utf-8")  # same size: git reads the content
+
+    provider.diff_stats(ws)
+
+    assert not ran.exists()

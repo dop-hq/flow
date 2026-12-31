@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from git_traps import Traps
 from typer.testing import CliRunner
 
 from dopflow.cli import app
@@ -316,3 +317,41 @@ def test_range_markdown_says_a_task_no_run_started_with_is_not_journaled(tmp_pat
     text = _audit(tmp_path, "v1.1..HEAD").output
     assert "- Task meta of `T-1`: ``" in text
     assert "- Task meta of `T-2`: not journaled" in text
+
+
+@pytest.mark.parametrize("rev", ["v1.1..HEAD", "HEAD"])
+def test_audit_checks_no_signature(tmp_path: Path, rev: str) -> None:
+    repo = _init(tmp_path)
+    traps = Traps(tmp_path / "traps", repo)
+    _record(tmp_path / "runs")
+    # a commit node without a journaled HEAD: the report searches `git log` for the task's commit,
+    # from the node's start on
+    journal = EventJournal(tmp_path / "runs" / RUN)
+    journal.append(
+        NodeStartedEvent(node_id="build/commit", flow="build", step_id="commit", module="commit",
+                         node_type="exec", task_id="T-1", attempt=1)
+    )
+    sha = traps.signed_commit(message=f"signed\n\nDopflow: T-1 | {RUN}")
+    journal.append(NodeCompletedEvent(node_id="build/commit", task_id="T-1"))
+    _git(repo, "reset", "-q", "--soft", sha)
+    traps.signature_check()
+
+    result = _audit(tmp_path, rev, "--json")
+
+    assert result.exit_code == 0, result.output
+    assert traps.ran() == []
+    data = json.loads(result.output)
+    (audit,) = data if isinstance(data, list) else [data]
+    assert audit["report"]["tasks"][0]["commit"]["sha"] == sha  # the search read the signed commit
+
+
+@pytest.mark.parametrize("rev", ["1" * 40, f"{'1' * 40}..HEAD"])
+def test_audit_fetches_no_missing_commit(tmp_path: Path, rev: str) -> None:
+    repo = _init(tmp_path)
+    traps = Traps(tmp_path / "traps", repo)
+    traps.promisor_remote()
+
+    result = _audit(tmp_path, rev)
+
+    assert result.exit_code == 1, result.output
+    assert traps.ran() == []

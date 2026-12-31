@@ -451,9 +451,6 @@
           "type": "string"
         }
       },
-      "required": [
-        "type"
-      ],
       "title": "ModuleSpec",
       "type": "object"
     },
@@ -500,9 +497,6 @@
           "type": "number"
         }
       },
-      "required": [
-        "codes"
-      ],
       "title": "RetryOnExit",
       "type": "object"
     },
@@ -966,9 +960,6 @@
           "title": "Comment"
         }
       },
-      "required": [
-        "to"
-      ],
       "title": "TaskTransition",
       "type": "object"
     },
@@ -1202,9 +1193,6 @@
                 "type": "array"
               }
             },
-            "required": [
-              "steps"
-            ],
             "additionalProperties": false
           }
         ]
@@ -1232,6 +1220,72 @@
       "name",
       "modules",
       "flows"
-    ]
+    ],
+    "properties": {
+      "modules": {
+        "additionalProperties": {
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "retry_on_exit": {
+              "required": [
+                "codes"
+              ]
+            }
+          }
+        }
+      },
+      "flows": {
+        "additionalProperties": {
+          "if": {
+            "type": "object"
+          },
+          "then": {
+            "required": [
+              "steps"
+            ]
+          }
+        }
+      },
+      "tasks": {
+        "properties": {
+          "transitions": {
+            "properties": {
+              "start": {
+                "required": [
+                  "to"
+                ]
+              },
+              "success": {
+                "required": [
+                  "to"
+                ]
+              },
+              "landed": {
+                "required": [
+                  "to"
+                ]
+              },
+              "failure": {
+                "required": [
+                  "to"
+                ]
+              },
+              "exhausted": {
+                "required": [
+                  "to"
+                ]
+              },
+              "parked": {
+                "required": [
+                  "to"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }

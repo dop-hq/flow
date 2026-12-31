@@ -7,6 +7,7 @@ A harness without a decoder shows its log lines raw.
 
 from __future__ import annotations
 
+import errno
 import json
 import stat
 import time
@@ -87,13 +88,14 @@ class _Session:
 
 def may_be_file(path: Path) -> bool:
     """Whether `path` is a file, or may be one that cannot be examined, such as one below a folder
-    that cannot be entered; reading that one raises the error."""
+    that cannot be entered, behind a dead mount or behind a link that loops; reading that one raises
+    the error."""
     try:
         return stat.S_ISREG(path.stat().st_mode)
-    except PermissionError:
-        return True
-    except (OSError, ValueError):
+    except ValueError:  # such as a null byte: no path at all
         return False
+    except OSError as exc:  # only these say that nothing is there
+        return exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG)
 
 
 def session_log_path(run_dir: Path, log_path: str) -> Path:

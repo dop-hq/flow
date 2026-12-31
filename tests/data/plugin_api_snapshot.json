@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.11",
+  "contract_version": "4.17",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -386,6 +386,11 @@
     },
     "DoneTasks": {
       "fields": {
+        "searched": {
+          "default": "True",
+          "required": false,
+          "type": "bool"
+        },
         "tasks": {
           "default_factory": "list",
           "required": false,
@@ -579,6 +584,11 @@
           "default_factory": "list",
           "required": false,
           "type": "list[dopflow.protocols.FileChange]"
+        },
+        "not_compared": {
+          "default_factory": "list",
+          "required": false,
+          "type": "list[str]"
         },
         "patch": {
           "default": "''",
@@ -800,6 +810,45 @@
       },
       "kind": "model"
     },
+    "NodeCancelledEvent": {
+      "fields": {
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "event": {
+          "default": "'node_cancelled'",
+          "required": false,
+          "type": "typing.Literal['node_cancelled']"
+        },
+        "node_id": {
+          "required": true,
+          "type": "str"
+        },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
+        "task_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "ts": {
+          "default_factory": "utc_now_iso",
+          "required": false,
+          "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        }
+      },
+      "kind": "model"
+    },
     "NodeCompletedEvent": {
       "fields": {
         "absent": {
@@ -881,6 +930,11 @@
           "required": false,
           "type": "dict[str, typing.Any]"
         },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
         "task_id": {
           "default": "None",
           "required": false,
@@ -895,6 +949,11 @@
           "default_factory": "utc_now_iso",
           "required": false,
           "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
         },
         "usage": {
           "default": "None",
@@ -979,6 +1038,11 @@
           "required": false,
           "type": "dict[str, typing.Any]"
         },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
         "task_id": {
           "default": "None",
           "required": false,
@@ -993,6 +1057,11 @@
           "default_factory": "utc_now_iso",
           "required": false,
           "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
         },
         "usage": {
           "default": "None",
@@ -1010,6 +1079,11 @@
           "type": "str | None"
         },
         "account": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "adapter_contract": {
           "default": "None",
           "required": false,
           "type": "str | None"
@@ -1218,6 +1292,11 @@
           "required": false,
           "type": "int | None"
         },
+        "runs": {
+          "default": "None",
+          "required": false,
+          "type": "list[dopflow.journal.RemoteRun] | None"
+        },
         "task_id": {
           "default": "None",
           "required": false,
@@ -1232,6 +1311,11 @@
           "default_factory": "utc_now_iso",
           "required": false,
           "type": "str"
+        },
+        "unlisted_estimated_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
         },
         "usage": {
           "default": "None",
@@ -1400,6 +1484,55 @@
           "default": "'allowed'",
           "required": false,
           "type": "typing.Literal['allowed', 'allowed_warning', 'rejected']"
+        }
+      },
+      "kind": "model"
+    },
+    "RemoteRun": {
+      "fields": {
+        "backend": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "command_ms": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "cost_source": {
+          "default": "'measured'",
+          "required": false,
+          "type": "typing.Literal['measured', 'estimated']"
+        },
+        "cost_usd": {
+          "default": "None",
+          "required": false,
+          "type": "float | None"
+        },
+        "cpus": {
+          "default": "None",
+          "required": false,
+          "type": "int | float | None"
+        },
+        "duration_ms": {
+          "default": "None",
+          "required": false,
+          "type": "int | None"
+        },
+        "memory_gib": {
+          "default": "None",
+          "required": false,
+          "type": "int | float | None"
+        },
+        "run_id": {
+          "default": "None",
+          "required": false,
+          "type": "str | None"
+        },
+        "target": {
+          "required": true,
+          "type": "str"
         }
       },
       "kind": "model"
@@ -2935,6 +3068,10 @@
     "read_journaled_workflow": {
       "kind": "function",
       "signature": "def (runs_dir: Path, run_id: str, policy_path: Path | None = None) -> WorkflowFileRead | None"
+    },
+    "read_only_git": {
+      "kind": "function",
+      "signature": "def (args: Sequence[str], cwd: Path, *, env: Mapping[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[bytes]"
     },
     "read_report": {
       "kind": "function",

@@ -185,7 +185,7 @@ def test_dop_board_comment_note_and_label_apply_live_and_journal(tmp_path: Path)
     # Verify live effects on the board
     assert ("TASK-1", "Live comment from session") in board.comments
     assert ("TASK-9", "Multi-line\ncomment") in board.comments
-    assert "Live note from session" in board.get_task("TASK-1").meta.get("notes", [])
+    assert any(n.endswith("node build/work] Live note from session") for n in board.get_task("TASK-1").meta["notes"])
     assert board.get_task("TASK-1").labels == ["blocked", "urgent"]
     created_json = json.loads(results[-1][2])
     assert created_json["id"] == "TASK-10"
@@ -451,7 +451,7 @@ def test_resumed_session_does_not_repeat_journaled_board_writes(tmp_path: Path) 
     assert board.comments == [("TASK-1", "First comment")]
     assert board.label_edits == [("TASK-1", ["wip"], [])]
     notes_before = list(board.get_task("TASK-1").meta.get("notes", []))
-    assert notes_before.count("First note") == 1
+    assert sum(n.endswith("] First note") for n in notes_before) == 1
 
     # Now resume with a fresh StepEngine: the resumed session repeats all four writes and adds one new write.
     class ResumingHarness:
@@ -494,7 +494,7 @@ def test_resumed_session_does_not_repeat_journaled_board_writes(tmp_path: Path) 
     assert [c.task.id for c in board.created] == ["TASK-2", "TASK-3"]
     assert board.comments == [("TASK-1", "First comment")]
     assert board.label_edits == [("TASK-1", ["wip"], [])]
-    assert board.get_task("TASK-1").meta.get("notes", []).count("First note") == 1
+    assert sum(n.endswith("] First note") for n in board.get_task("TASK-1").meta["notes"]) == 1
 
     # Journal has 5 distinct BoardWriteEvent records (no duplicate events for the 4 replayed calls).
     events = EventJournal(runs_dir / outcome.run_id).read_events()
@@ -682,7 +682,7 @@ def test_dop_board_works_with_backlog_md_provider_without_leaking_backlog_cwd(tm
     assert created_id == ["TASK-0002"]
     assert any(c[:2] == ["task", "create"] for c in calls)
     assert any("--comment" in c and "From agent" in c for c in calls)
-    assert any("--append-notes" in c and "Agent note" in c for c in calls)
+    assert any("--append-notes" in c and c[-1].endswith("node build/work] Agent note") for c in calls)
     assert any("--add-label" in c and "reviewed" in c for c in calls)
 
 
@@ -1036,10 +1036,11 @@ def test_dop_board_note_leaves_backlog_md_raw_status_and_labels_unchanged(tmp_pa
     assert outcome.ok, outcome.error
 
     note_calls = [c for c in calls if "--append-notes" in c and c[2] in {"TASK-0002", "TASK-0003"}]
-    assert note_calls == [
-        ["task", "edit", "TASK-0002", "--append-notes", "Keep custom status"],
-        ["task", "edit", "TASK-0003", "--append-notes", "Keep blocked task untouched"],
+    assert [c[:4] for c in note_calls] == [
+        ["task", "edit", "TASK-0002", "--append-notes"],
+        ["task", "edit", "TASK-0003", "--append-notes"],
     ]
+    assert [c[4].split("] ", 1)[1] for c in note_calls] == ["Keep custom status", "Keep blocked task untouched"]
     assert provider.get_task("TASK-0002").meta["status_raw"] == "Custom Triage"
     assert provider.get_task("TASK-0002").labels == ["custom"]
     assert provider.get_task("TASK-0003").meta["status_raw"] == "Custom Triage"
@@ -1073,7 +1074,8 @@ def test_dop_board_note_uses_append_note_without_set_status_and_refuses_provider
     assert outcome.ok, outcome.error
     # Only start (in_progress) and success (in_review) called set_status — never the note write!
     assert [u[2] for u in board.status_updates if u[2] == "Pure note"] == []
-    assert ("TASK-1", "Pure note") in board.notes
+    [(noted, note)] = [n for n in board.notes if n[1].endswith("] Pure note")]
+    assert noted == "TASK-1" and note.startswith("[run ")
     assert board.get_task("TASK-1").labels == ["keep"]
 
     # Provider without append_note fails cleanly rather than rewriting status

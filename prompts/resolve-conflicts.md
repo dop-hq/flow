@@ -6,7 +6,7 @@ This is run {{run.id}}. Journals and claude stream logs of this run (`{{run.dir}
 
 dopflow ran `git rebase {{base.ref}}` in this worktree, on the lane branch `{{lane.branch}}`, and the rebase stopped. Node `{{failure.node}}` reported:
 
-{{failure.error}}
+{{failure.quoted}}
 
 # How to work
 

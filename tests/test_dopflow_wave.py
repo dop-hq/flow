@@ -109,7 +109,7 @@ def _set_gate(doc: dict[str, Any], cmd: str) -> None:
     modules = doc["modules"]
     modules["gate"]["cmd"] = cmd
     assert "sh check.sh" in modules["wave-gate"]["cmd"]
-    modules["wave-gate"]["cmd"] = modules["wave-gate"]["cmd"].replace("sh check.sh", f"({cmd}\n)")
+    modules["wave-gate"]["cmd"] = modules["wave-gate"]["cmd"].replace("sh check.sh", f"sh -c {shlex.quote(cmd)}")
 
 
 def _policy(path: Path) -> None:
@@ -785,7 +785,7 @@ def _wave_gate(repo: Path, check: str) -> subprocess.CompletedProcess[str]:
     """dopflow.yaml's `wave-gate` command in `repo`, with `check` in place of its checks."""
     cmd = _module_cmd("wave-gate")
     assert "sh scripts/gate.sh" in cmd
-    cmd = cmd.replace("sh scripts/gate.sh", f"({check}\n)")
+    cmd = cmd.replace("sh scripts/gate.sh", f"sh -c {shlex.quote(check)}")
     return subprocess.run(["sh", "-c", cmd], check=False, cwd=repo, capture_output=True, text=True, timeout=60)
 
 

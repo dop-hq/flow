@@ -260,6 +260,110 @@ def test_dop_compare_refuses_an_unreadable_after_run_id(tmp_path: Path, bad_id: 
         assert bad_id in res.output
 
 
+def _started_at(runs: Path, run_id: str, ts: str) -> None:
+    """Set the time of the run's first journal event."""
+    path = runs / run_id / "events.jsonl"
+    first, rest = path.read_text(encoding="utf-8").split("\n", 1)
+    path.write_text(json.dumps({**json.loads(first), "ts": ts}) + "\n" + rest, encoding="utf-8")
+
+
+def _same_minute_runs(runs: Path) -> None:
+    """Three runs of one minute whose id suffixes sort opposite to their start times."""
+    for run_id, task, second in [
+        ("20261224-1235-f3fa", "T-1", "01"),
+        ("20261224-1235-eb09", "T-2", "05"),
+        ("20261224-1235-5a23", "T-3", "45"),
+    ]:
+        _run(runs, run_id, task, arm="solo")
+        _started_at(runs, run_id, f"2026-12-24T12:35:{second}.000000Z")
+
+
+def _compared_tasks(data: dict[str, Any]) -> tuple[int, int]:
+    return data["runs"], data["tasks"]
+
+
+def test_dop_compare_after_takes_the_runs_that_started_after_a_bound_of_the_same_minute(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    _same_minute_runs(runs)
+    args = ["compare", "--runs-dir", str(runs), "--after", "20261224-1235-eb09", "--json"]
+    res = runner.invoke(app, args)
+    assert res.exit_code == 0, res.output
+    assert _compared_tasks(json.loads(res.output)) == (1, 1)
+    report = json.loads(runner.invoke(app, [*args[:-3], "--after", "20261224-1235-f3fa", "--json"]).output)
+    assert _compared_tasks(report) == (2, 2)
+
+
+def test_dop_compare_after_takes_a_bound_from_any_runs_directory(tmp_path: Path) -> None:
+    old, new = tmp_path / "old", tmp_path / "new"
+    _run(old, "20261224-1235-eb09", "T-1", arm="solo")
+    _run(new, "20261225-0900-aaaa", "T-2", arm="solo")
+    res = runner.invoke(
+        app,
+        ["compare", "--runs-dir", str(new), "--runs-dir", str(old), "--after", "20261224-1235-eb09", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    assert _compared_tasks(json.loads(res.output)) == (1, 1)
+
+
+@pytest.mark.parametrize("journal", [None, ""])
+def test_dop_compare_refuses_an_after_run_without_a_journal(tmp_path: Path, journal: str | None) -> None:
+    first, second = tmp_path / "runs-a", tmp_path / "runs-b"
+    _run(first, "20261224-1235-f3fa", "T-1", arm="solo")
+    second.mkdir()
+    if journal is not None:
+        (second / "20261224-1235-eb09").mkdir()
+        (second / "20261224-1235-eb09" / "events.jsonl").write_text(journal)
+    res = runner.invoke(
+        app,
+        ["compare", "--runs-dir", str(first), "--runs-dir", str(second), "--after", "20261224-1235-eb09"],
+    )
+    assert res.exit_code == 2, res.output
+    output = res.output.replace("\n", "")
+    assert "--after 20261224-1235-eb09" in output
+    assert str(first) in output
+    assert str(second) in output
+
+
+def _collect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runs: Path, *args: str) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        ["collect.py", "--runs-dir", str(runs), "--repo", str(REPO), "--out", str(tmp_path / "out.json"),
+         "--feedback", str(tmp_path / "none.jsonl"), "--burst-history", str(tmp_path / "none-history.jsonl"), *args],
+    )
+    _collector().main()
+
+
+def test_collector_bounds_and_orders_runs_of_one_minute_by_start_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    _same_minute_runs(runs)
+
+    def ids(*args: str) -> list[str]:
+        _collect(monkeypatch, tmp_path, runs, *args)
+        return [r["run_id"][-4:] for r in json.loads((tmp_path / "out.json").read_text())["runs"]]
+
+    assert ids() == ["f3fa", "eb09", "5a23"]
+    assert ids("--after", "20261224-1235-eb09") == ["5a23"]
+    assert ids("--until", "20261224-1235-eb09") == ["f3fa", "eb09"]
+    assert ids("--after", "20261224-1235-f3fa", "--until", "20261224-1235-eb09") == ["eb09"]
+
+
+@pytest.mark.parametrize("option", ["--after", "--until"])
+def test_collector_refuses_a_bound_without_a_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    runs = tmp_path / "runs"
+    _same_minute_runs(runs)
+    with pytest.raises(SystemExit) as exc:
+        _collect(monkeypatch, tmp_path, runs, option, "20261224-1235-0000")
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert f"{option} 20261224-1235-0000" in err
+    assert str(runs) in err
+    assert not (tmp_path / "out.json").exists()
+
+
 def test_task_with_two_arms_counts_only_in_the_committing_runs_arm(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     # earlier run in as-written failed without committing; later run in reviewed landed

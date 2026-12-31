@@ -94,7 +94,7 @@ A unit run that parks without an account limit, through an `exec` module's `park
 - Once nothing else can run, the wave run parks, naming each unit set aside with the reason.
 - A resume continues a unit run set aside after the pool's other units.
   When it parks again, the pool sets it aside again.
-- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`, unless later runs completed all its unit had left to do ([Units that later runs completed](runs.md#units-that-later-runs-completed)).
+- `dop close <unit run id>` leaves it out of the wave: after the next `dop resume` it counts as not landed and its task gets `failure`, unless other runs completed all its unit had left to do ([Units that other runs completed](runs.md#units-that-other-runs-completed)).
 
 A unit run that parks on an account limit ([Accounts, quotas and limits](#accounts-quotas-and-limits)) is resumable, and its pool decides what follows:
 
@@ -131,10 +131,45 @@ Before the first node of a unit run, the engine leaves those commits out, so the
 - When a commit of the unit does not apply without those left out, the unit has a merge commit on the lane, or uncommitted work is in the way, the lane stays as it is and the unit run fails, naming the foreign commits.
 - A workspace provider without `commits_beyond_base` and `drop_commits` takes a kept lane over as it is.
 
+#### A removed lane
+
+The lane is its branch.
+With the worktree of a kept lane removed and its branch left, the next unit run checks the branch out again and lands the tasks the lane holds.
+Removing the branch as well (`git worktree remove --force <path>`, `git branch -D dop/lane-<unit id>`) gives up the work on the lane.
+
+A pool asks the workspace provider whether a kept lane still exists (`has_lane`) before it counts on it: as the pool starts, as it reads the board for new units, and before it starts or continues a unit run, also one it held or waited with for a quota reset.
+`dop wave refresh`, and `dop resume` as it compares the configuration, ask it too.
+A pool over `wave.units` also asks for a unit it does not take, when the board holds one of the tasks that unit's kept lane held.
+With `--only` it asks only for its own units, and so does a continued wave that started with `--only`.
+It asks the same for the lane of a unit run it continues, whatever `units.by`, also when no pass of it has ended.
+For a lane that is gone:
+
+- The wave run journals `kept_lane_gone`, and `dop run` and `dop resume` warn with the tasks whose passes went with the lane, once.
+- A task the board shows as done is not named: the status alone decides, without looking for the commit on the base, so a lane you merged and removed by hand gives no warning once its tasks are done.
+  The lane holds such a task no more, so no later unit run names it in `landed_tasks` or warns about it.
+  A task that is gone from the board, or that the board cannot read at that moment, counts as not done; a failing read ends no wave.
+- A unit run on the new lane names none of them in `landed_tasks`, so the wave applies no `landed` to them.
+- A dependency on one of them does not count as met by the kept lane.
+- Their board status stays as it is: set a task back to `ready` to run it again.
+- A task that the wave lane of this wave run holds already lands with the wave, also one that a landing of an unfinished unit run carried there.
+  A land flow that merged and has yet to end carried the passes of earlier unit runs on the kept lane too: they are not lost, and the continued unit run names them when it lands.
+
+Such a task depends on that wave run, also one the board shows as done: once you close it instead, a unit lane cut anew from its wave lane carries the task on, and the unit run that lands it names it.
+Without such a lane the next wave names it among those whose passes went with the lane, unless the board shows it as done.
+An intake that admits no task starts no wave, so nothing asks for a removed lane until a wave starts.
+An interrupted unit run that its wave continues loses the passes that had not reached the wave lane like any other: they are among the `tasks` of `kept_lane_gone`, and the unit run names none of them in `landed_tasks`.
+
+A pass that had not ended loses its work too when a step that writes the lane had ended and the land flow had not merged the pass onto the wave lane.
+Its tasks are also in `under_way`, and the continued unit run fails at that pass, so they get `failure`: set them back to `ready` to run them again on the new lane.
+A pass without such a step runs on the new lane.
+There a node that had not ended starts over (`start_dropped`), as what it started on and what its session wrote went with the lane: it starts a new session on its route, and a restart goes back to the state of the new lane, never the removed one.
+A `takeover` of such a node hands nothing over: the new session gets the node's prompt without the handover header and the old log.
+A workspace provider without `has_lane`, or one that cannot tell, leaves this to the run journals, which count the tasks as held.
+
 ## Lanes and concurrency
 
 The scheduler first continues interrupted runs of the workflow, oldest first.
-It leaves a unit run of a wave to its wave run, and a run that a later one overtook as it is ([runs.md](runs.md#resuming-a-workflow-with-extends)).
+It leaves a unit run of a wave to its wave run, and a run that another one overtook as it is ([runs.md](runs.md#resuming-a-workflow-with-extends)).
 Then it starts every unit the intake admits and the start rules let start ([tasks.md](tasks.md)).
 Its own lanes and the board's `in_progress` tasks count as running, as in `dop plan`.
 It runs at most `scheduler.concurrency` (an integer of at least 1) units at once, else 1.
@@ -184,6 +219,8 @@ A run that parks without `task.park`, such as on an account limit or through `pa
 A run that fails, runs out of attempts or parks its task keeps the worktree and branch, and so does a run with `--no-land` or without `scheduler.land`.
 A wave run with a land flow (`scheduler.land`, without `--no-land`) in which no unit landed journals `land_skipped`, and its wave lane is released like a landed one.
 A wave run with `--no-land` journals `land_skipped` too, once its entry flow ends ok, and keeps its wave lane.
+A run outside a wave with a land flow and `--no-land` journals `land_skipped` once its entry flow ends ok, and keeps its lane.
+Neither journals it when its land flow wrote the base in an earlier start of the same pass, and both keep their lane then too ([runs.md](runs.md#the-journal)).
 [Lane release](#lane-release) describes when a landed or skipped lane is released and when it stays.
 A unit run lands on the wave lane whatever `--no-land` says.
 

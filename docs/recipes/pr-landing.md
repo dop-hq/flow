@@ -130,6 +130,7 @@ Run `close` only after the wave itself lands on the base branch (`when: "run.id 
 It also leaves open, with a message, a pull request the forge does not close, and goes on with the next one.
 With `--pr`, a forge CLI that cannot be started, or a `pr view` that answers without readable JSON, exits `75` with a message, as a moved head does.
 `--reference-branch <branch>` names the pull request opened from that branch in the closing comment, and `--delete-branch` deletes each closed pull request's branch on `--remote` (default `origin`) when it lives in the same repository, never a local branch; the forge keeps its commits reachable as `pull/<nr>/head`.
+A deletion that fails or whose outcome is unknown (a `git push` that cannot be started or answers with undecodable output) is named beside the closed pull request, and `close --wave` goes on with the next one.
 
 How the wave lands decides when closing is safe:
 

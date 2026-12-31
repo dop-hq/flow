@@ -89,6 +89,7 @@ from pathlib import Path
 child = subprocess.Popen(sys.argv[sys.argv.index("--") + 1 :], start_new_session=True)
 
 def stop(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # as dop-burst: only the first signal counts
     time.sleep(1)
     os.killpg(child.pid, signal.SIGKILL)
     os.waitpid(child.pid, 0)  # not child.wait(): the interrupted one holds its lock
@@ -117,7 +118,7 @@ def _lane(tmp_path: Path, uv: str) -> tuple[Path, Path]:
     subprocess.run(["git", "-C", str(repo), *identity, "commit", "-qm", "base"], check=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("sh", "git", "sleep", "touch", "mv"):
+    for tool in ("sh", "git", "env", "sleep", "touch", "mv"):
         found = shutil.which(tool)
         assert found
         (bin_dir / tool).symlink_to(found)
@@ -176,11 +177,10 @@ def test_a_cancelled_gate_lets_dop_burst_end_the_checks(tmp_path: Path, module: 
                 os.kill(pid, signal.SIGKILL)
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["term", "int"])
-def test_a_signalled_wave_gate_waits_for_green_checks_and_fails(tmp_path: Path, sig: signal.Signals) -> None:
-    started, ended = tmp_path / "started", tmp_path / "ended"
-    uv = f'[ "$3" != pytest ] || {{ touch "{started}"; sleep 1; touch "{ended}"; }}'
-    repo, bin_dir = _lane(tmp_path, uv)
+def _signalled_wave_gate(
+    tmp_path: Path, bin_dir: Path, repo: Path, sig: signal.Signals, *, once: Path
+) -> tuple[int, str]:
+    """The exit code and output of `wave-gate` whose shell alone gets `sig` once `once` exists."""
     env = {"PATH": str(bin_dir), "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
     # a shell cannot trap a signal it starts with ignored, as SIGINT is in a background job; a caught
     # signal is back at its default in the shell
@@ -198,12 +198,59 @@ def test_a_signalled_wave_gate_waits_for_green_checks_and_fails(tmp_path: Path, 
     finally:
         signal.signal(sig, previous)
     try:
-        asyncio.run(_until(started.exists))
-        proc.send_signal(sig)  # the shell of the node alone: the checks go on and pass
-        out, _ = proc.communicate(timeout=60)
+        asyncio.run(_until(once.exists))
+        proc.send_signal(sig)
+        out, _ = proc.communicate(timeout=30)
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-    assert ended.exists()
-    assert proc.returncode > 0
+    return proc.returncode, out
+
+
+# a signal that arrives while the shell forks, before the checks are executed, reaches the shell alone
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["term", "int"])
+def test_a_wave_gate_ends_checks_that_lost_its_signal(tmp_path: Path, sig: signal.Signals) -> None:
+    started, ended = tmp_path / "started", tmp_path / "ended"
+    uv = f'[ "$3" != pytest ] || {{ touch "{started}"; sleep 20; touch "{ended}"; }}'
+    repo, bin_dir = _lane(tmp_path, uv)
+
+    code, out = _signalled_wave_gate(tmp_path, bin_dir, repo, sig, once=started)
+
+    assert not ended.exists()
+    assert code > 0
     assert "gate.tree" not in out
+
+
+# `wave-gate` asks git for the state of the lane before and after its checks
+@pytest.mark.parametrize("call", [1, 2], ids=["before-the-checks", "after-green-checks"])
+def test_a_wave_gate_signalled_beside_its_checks_fails(tmp_path: Path, call: int) -> None:
+    asked, first, called = tmp_path / "asked", tmp_path / "first", tmp_path / "called"
+    repo, bin_dir = _lane(tmp_path, f'touch "{called}"')
+    git = bin_dir / "git"
+    real = git.resolve()
+    git.unlink()
+    block = f'touch "{asked}"; sleep 1'
+    if call == 2:
+        block = f'if [ -e "{first}" ]; then {block}; else touch "{first}"; fi'
+    _stub(git, f'if [ "$1" = status ]; then {block}; fi\nexec "{real}" "$@"')
+
+    code, out = _signalled_wave_gate(tmp_path, bin_dir, repo, signal.SIGTERM, once=asked)
+
+    assert called.exists() == (call == 2)
+    assert code > 0
+    assert "gate.tree" not in out
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="reads ignored signals from /proc")
+def test_the_checks_of_wave_gate_do_not_start_with_sigint_ignored(tmp_path: Path) -> None:
+    ignored = tmp_path / "ignored"
+    uv = f'while read -r key value; do [ "$key" != SigIgn: ] || echo "$value" > "{ignored}"; done </proc/self/status'
+    repo, bin_dir = _lane(tmp_path, uv)
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        subprocess.run([str(bin_dir / "sh"), "-c", _module_cmd("wave-gate")], check=True, cwd=repo, env=env, timeout=60)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert not int(ignored.read_text(encoding="utf-8"), 16) & (1 << (signal.SIGINT - 1))

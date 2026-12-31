@@ -99,12 +99,28 @@ def _type_of(node: dict[str, Any]) -> str:
     return str(t)
 
 
-def _model_section(title: str, node: dict[str, Any], out: list[str]) -> None:
+def _required_without_extends(
+    overlay: dict[str, Any], node: dict[str, Any], schema: dict[str, Any], title: str
+) -> dict[str, set[str]]:
+    """The keys `overlay`, the schema's `else` for `node`, requires, by the title of their section."""
+    found = {title: set(overlay.get("required", []))}
+    children = [(sub, node["properties"][key]) for key, sub in overlay.get("properties", {}).items()]
+    if "additionalProperties" in overlay:
+        children.append((overlay["additionalProperties"], node["additionalProperties"]))
+    for sub, child in children:
+        ref = next((n["$ref"] for n in (child, *child.get("anyOf", [])) if "$ref" in n), None)
+        name = ref.rsplit("/", 1)[-1] if ref else title
+        target = schema["$defs"][name] if ref else child
+        for section, keys in _required_without_extends(sub, target, schema, name).items():
+            found.setdefault(section, set()).update(keys)
+    return found
+
+
+def _model_section(title: str, node: dict[str, Any], conditional: set[str], out: list[str]) -> None:
     out.append(f"### {title}\n")
     if node.get("description"):
         out.append(_first_line(node["description"]) + "\n")
     required = set(node.get("required", []))
-    conditional = set(node.get("else", {}).get("required", []))  # required of a file without `extends`
     for key, prop in node.get("properties", {}).items():
         req = ", required" if key in required else ", required without `extends`" if key in conditional else ""
         desc = _first_line(prop.get("description"))
@@ -128,10 +144,11 @@ def render_format() -> str:
         schema = json_schema(name)
         out.append(f"## {name}.yaml\n")
         out.append(f"Schema: `{schema_url(name)}`\n")
-        _model_section("Top level", schema, out)
+        conditional = _required_without_extends(schema.get("else", {}), schema, schema, "Top level")
+        _model_section("Top level", schema, conditional.get("Top level", set()), out)
         for def_name, node in sorted(schema.get("$defs", {}).items()):
             if node.get("properties"):
-                _model_section(def_name, node, out)
+                _model_section(def_name, node, conditional.get(def_name, set()), out)
     return "\n".join(out)
 
 

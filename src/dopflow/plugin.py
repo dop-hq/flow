@@ -28,6 +28,9 @@ Each adapter kind and what it implements:
   `notifiers`; it receives `RoundStarted`, `UnitEnded`, `VerifyResults`, `RoundEnded` and `RunLanded`
   (`NotifierEvent`).
 
+`read_only_git(args, cwd)` runs a git command that reads, such as a diff or a log, and starts no program
+the git configuration names: a workspace provider shows a lane through it.
+
 `resolve_runs_dir(repo, policy_path)` is the runs directory `paths.runs` of the policy file sets for
 `repo`: a companion that reads run journals finds them where `dop` writes them. A companion that
 shows runs reads them through `read_wave`, `read_run`, `read_attempt_prompt` and `read_attempt_log`
@@ -36,7 +39,7 @@ shows runs reads them through `read_wave`, `read_run`, `read_attempt_prompt` and
 policy's experiments as `ExperimentRead`s, the arms of a run's tasks being in `RunRead.experiments`.
 A companion that reports on runs reads a run's journal through `read_events` as event models
 (`RunStartedEvent`, `NodeStartedEvent`, `NodeWaitingEvent`, `NodeCompletedEvent`, `NodeFailedEvent`,
-`UnitRunParkedEvent`, `UnitRunEndedEvent`, `RunCompletedEvent`, `RunClosedEvent`) and the data of
+`NodeCancelledEvent`, `UnitRunParkedEvent`, `UnitRunEndedEvent`, `RunCompletedEvent`, `RunClosedEvent`) and the data of
 `dop report` through `read_report`; `run_is_live(runs_dir, run_id)` tells whether a process runs
 that run now.
 A companion that shows a workflow for review reads it through `read_workflow(path, policy_path)`, or
@@ -54,6 +57,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from dopflow.git_read import read_only_git
 from dopflow.harnesses.base import (
     MAX_ARGUMENT_BYTES,
     TIER_EFFORTS,
@@ -66,10 +70,12 @@ from dopflow.harnesses.base import (
     tier_effort,
 )
 from dopflow.journal import (
+    NodeCancelledEvent,
     NodeCompletedEvent,
     NodeFailedEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
+    RemoteRun,
     RunClosedEvent,
     RunCompletedEvent,
     RunStartedEvent,
@@ -215,6 +221,7 @@ __all__ = [
     "LogStep",
     "ModuleRead",
     "ModuleRouteRead",
+    "NodeCancelledEvent",
     "NodeCompletedEvent",
     "NodeFailedEvent",
     "NodeStartedEvent",
@@ -227,6 +234,7 @@ __all__ = [
     "ProcessResult",
     "ProcessSpawner",
     "RateWindow",
+    "RemoteRun",
     "RetryOnExitRead",
     "RoundEnded",
     "RoundStarted",
@@ -270,6 +278,7 @@ __all__ = [
     "read_events",
     "read_experiments",
     "read_journaled_workflow",
+    "read_only_git",
     "read_report",
     "read_run",
     "read_wave",

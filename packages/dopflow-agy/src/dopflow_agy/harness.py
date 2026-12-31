@@ -3,6 +3,11 @@
 A failed session counts as an account limit only when agy's own report says so (`LIMIT_TEXT` in
 the result's `error` or on stderr); the model's answer is no such signal.
 
+agy reports the usage of a result event cumulatively for the conversation, also after a resume, and
+the usage of each step for that step alone. An attempt holds the result's figures less the `prior_*`
+totals of the session's earlier attempts, and never less than the sum of its own steps; without a
+result event it holds that sum.
+
 A prompt too large for one argument (`fits_one_argument`) reaches `agy` on stdin, as a
 `--input-format stream-json` user message.
 
@@ -111,6 +116,10 @@ def agy_usage_of(usage: dict[str, Any] | None) -> TokenUsage:
     )
 
 
+def _less(a: TokenUsage, b: TokenUsage) -> TokenUsage:
+    return TokenUsage(**{k: max(0, getattr(a, k) - getattr(b, k)) for k in TokenUsage.model_fields})
+
+
 def _larger(a: TokenUsage, b: TokenUsage) -> TokenUsage:
     return TokenUsage(**{k: max(getattr(a, k), getattr(b, k)) for k in TokenUsage.model_fields})
 
@@ -202,16 +211,37 @@ class AgyStreamSummary:
         if isinstance(body, dict) and body.get("model"):
             self.model = str(body["model"])
 
-    def result(self, *, returncode: int = 0, stderr: str = "") -> SessionResult:
+    def result(
+        self,
+        *,
+        returncode: int = 0,
+        stderr: str = "",
+        prior_tokens: int = 0,
+        prior_cached_tokens: int = 0,
+        prior_usage: TokenUsage | None = None,
+    ) -> SessionResult:
+        """The session so far as a `SessionResult` of this attempt; `prior_*` are the totals of the
+        conversation's earlier attempts."""
         last = self.last
         texts = list(self.texts)
         if not texts and self.reply.strip():
             texts.append(self.reply.strip())
         text = "\n".join(texts).strip()
         if last is not None:
-            total = max(agy_tokens_of(last.get("usage")), self.step_tokens)
-            cached = max(int((last.get("usage") or {}).get("cache_read_tokens") or 0), self.step_cached)
-            usage = _larger(agy_usage_of(last.get("usage")), self.step_usage)
+            # the result's figures are the conversation's totals, the steps' this attempt's own
+            total = max(agy_tokens_of(last.get("usage")) - prior_tokens, self.step_tokens)
+            reported_cached = int((last.get("usage") or {}).get("cache_read_tokens") or 0)
+            cached = max(reported_cached - prior_cached_tokens, self.step_cached)
+            # a journal can hold a split that misses some of the journaled tokens
+            split = prior_usage
+            if split is not None and split.input + split.cache_read + split.output < prior_tokens:
+                split = None
+            if split is not None:
+                usage = _larger(_less(agy_usage_of(last.get("usage")), split), self.step_usage)
+            elif prior_tokens or prior_cached_tokens:
+                usage = self.step_usage  # no split to subtract: only the steps' is this attempt's own
+            else:
+                usage = _larger(agy_usage_of(last.get("usage")), self.step_usage)
             is_error = str(last.get("status") or "") in FAILED_STATUS or bool(last.get("error"))
             error = str(last.get("error") or last.get("status")) if is_error else None
         else:
@@ -249,7 +279,15 @@ class AgyStreamSummary:
         )
 
 
-def summarize_agy_stream(lines: list[str], *, returncode: int = 0, stderr: str = "") -> SessionResult:
+def summarize_agy_stream(
+    lines: list[str],
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+    prior_tokens: int = 0,
+    prior_cached_tokens: int = 0,
+    prior_usage: TokenUsage | None = None,
+) -> SessionResult:
     summary = AgyStreamSummary()
     for line in lines:
         try:
@@ -258,12 +296,21 @@ def summarize_agy_stream(lines: list[str], *, returncode: int = 0, stderr: str =
             continue
         if isinstance(ev, dict):
             summary.feed(ev)
-    return summary.result(returncode=returncode, stderr=stderr)
+    return summary.result(
+        returncode=returncode,
+        stderr=stderr,
+        prior_tokens=prior_tokens,
+        prior_cached_tokens=prior_cached_tokens,
+        prior_usage=prior_usage,
+    )
 
 
 def agy_session_stats(lines: Sequence[str]) -> SessionStats | None:
     """Tokens, usage, model and duration of an agy `stream-json` log; None when the lines hold no
-    agy session. agy reports no dollar cost, so `cost_usd` stays None."""
+    agy session. agy reports no dollar cost, so `cost_usd` stays None.
+
+    The log of a resumed conversation (`num_turns` above 1) holds the sum of its steps: its result
+    event counts the earlier attempts too."""
     summary = AgyStreamSummary()
     for line in lines:
         try:
@@ -275,6 +322,8 @@ def agy_session_stats(lines: Sequence[str]) -> SessionStats | None:
     if summary.last is None and summary.step_tokens == 0:
         return None
     res = summary.result()
+    if summary.last is not None and (summary.last.get("num_turns") or 0) > 1:
+        res = res.model_copy(update={"tokens": summary.step_tokens, "usage": summary.step_usage})
     duration_ms: int | None = None
     if summary.last is not None and isinstance(summary.last.get("duration_seconds"), int | float):
         duration_ms = int(float(summary.last["duration_seconds"]) * 1000)
@@ -424,7 +473,9 @@ class AgyHarness:
     """`RunnerAdapter` for the Antigravity CLI (solo: no subagents)."""
 
     name = "agy"
-    contract_version = "4.11"  # dopflow.plugin contract this adapter is built against
+    contract_version = "4.17"  # dopflow.plugin contract this adapter is built against
+    # attempts of a resumed session journaled under an older contract hold the conversation's totals
+    resumed_usage_since = "4.14"
     supports_subagents = False
     applies_sandbox = True
     withholds_credentials = True
@@ -503,7 +554,14 @@ class AgyHarness:
         finally:
             if log_fh is not None:
                 log_fh.close()
-        return summarize_agy_stream(proc.lines, returncode=proc.returncode, stderr=proc.stderr)
+        return summarize_agy_stream(
+            proc.lines,
+            returncode=proc.returncode,
+            stderr=proc.stderr,
+            prior_tokens=req.prior_tokens,
+            prior_cached_tokens=req.prior_cached_tokens,
+            prior_usage=req.prior_usage,
+        )
 
     def read_usage(self, bucket: str | None = None) -> RateWindow | None:
         """The window of `bucket` in `agy usage`; None without a bucket: agy's report has no

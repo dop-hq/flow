@@ -107,6 +107,7 @@ WHEN_VARIABLES: dict[str, Any] = {
     "runs.dir": T.STRING,
     "failure.node": T.STRING,
     "failure.error": T.STRING,
+    "failure.quoted": T.STRING,
     "diff.touches_tests": T.BOOL,
     "diff.files": T.DYN,
     "diff.lines": T.DYN,

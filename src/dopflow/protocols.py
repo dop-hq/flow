@@ -30,7 +30,7 @@ HUMAN_MARKER = "(human)"
 # renamed field, method or parameter, a changed type or meaning, a new member adapters must
 # provide) raises the major version; an addition an older adapter keeps working with (an optional
 # field, an optional capability) raises the minor version.
-CONTRACT_VERSION = "4.11"
+CONTRACT_VERSION = "4.17"
 
 
 def verifier_of(text: str) -> Verifier:
@@ -179,7 +179,9 @@ class LaneDiff(BaseModel):
 
     `base` is the commit compared against, `patch` the unified diff with one `diff --git` section per
     change and no content of binary files, `subject` the subject of a shown commit and `problem`
-    what the provider could not read, so the diff lacks it.
+    what the provider could not read, so the diff lacks it. `not_compared` names the files that a
+    filter converts and the provider cannot compare without it: those among `files` count no lines,
+    the others may or may not have changed.
     """
 
     base: str
@@ -187,6 +189,7 @@ class LaneDiff(BaseModel):
     patch: str = ""
     subject: str = ""
     problem: str = ""
+    not_compared: list[str] = Field(default_factory=list)
 
 
 class RateWindow(BaseModel):
@@ -345,10 +348,12 @@ EventCallback = Callable[[dict[str, Any]], None]
 
 class DoneTasks(BaseModel):
     """What `TaskProvider.list_done_tasks` found outside `list_tasks`: the done `tasks`, and in
-    `unread` how many it could not read."""
+    `unread` how many it could not read. `searched` is False when it could not look through all the
+    places that hold done tasks, such as a folder it cannot enter."""
 
     tasks: list[Task] = Field(default_factory=list)
     unread: int = 0
+    searched: bool = True
 
 
 class StatusRule(Protocol):
@@ -380,7 +385,9 @@ class TaskProvider(Protocol):
     (optional) returns `DoneTasks`: the done tasks the board keeps outside `list_tasks`, none for a
     board that keeps none, and the number it could not read; `dop board search` reads them, and without the method it says that done tasks
     were not searched. It only reads: the tasks it returns never show up in `list_tasks`, and it
-    may be called while another thread writes to the board."""
+    may be called while another thread writes to the board. `count_unread_tasks()` (optional)
+    returns how many tasks `list_tasks` leaves out because they could not be read, or None when
+    it cannot tell, such as for a folder of them it cannot enter; `dop board search` says so. It may be called while another thread writes to the board, too."""
 
     name: str
     contract_version: str
@@ -446,13 +453,14 @@ class WorkspaceProvider(Protocol):
     read-only nodes (policy.yaml `enforcement.read_only: disposable-checkout`); the engine fails
     such a node on a provider without them. `diff_stats(ws)` (optional) returns `[(path, added,
     deleted)]` per file the lane changed since it forked from its base, or None when it cannot
-    tell; the engine builds `diff.files`, `diff.lines` and `diff.touches_tests` from it, and a
+    tell (a file that a filter converts and the provider cannot compare without it counts 0 lines,
+    and is left out when the provider cannot tell that it changed); the engine builds `diff.files`, `diff.lines` and `diff.touches_tests` from it, and a
     provider without it leaves them to a node's outputs. `lane_diff(lane, base_commit, base_name)`
     and `commit_diff(commit)` (optional, together) serve `dop diff`: `lane_diff` returns the
     `LaneDiff` of the lane's commits, uncommitted and new files against the commit its run started on
     (`base_commit`, else where the lane forks from `base_name`; after a rebase onto a moved
     `base_name`, the new fork), or None when there is no such lane; `commit_diff` returns that of a
-    commit against its first parent, or None when the repository lacks it. Both only read: they leave
+    commit against its first parent, or None when the repository lacks it. Both, and `diff_stats`, only read: they leave
     the lane's index, files and the repository's objects as they are and take no lock, as an agent
     may be working in the lane. A provider without them cannot show a diff.
     `commit_stats(ws, since, head)` (optional)
@@ -476,7 +484,12 @@ class WorkspaceProvider(Protocol):
     plus its other commits, its uncommitted work in place, and returns the kept refs; it raises,
     leaving the lane unchanged, when it cannot. Before a unit run's first node the engine drops the
     commits an earlier wave lane brought onto its lane, and fails the unit when that raises; a
-    provider without them takes a kept lane over as it is. `landing_branch(base_name)` and
+    provider without them takes a kept lane over as it is. `has_lane(lane)` (optional) returns
+    whether the lane `lane` exists, so that `acquire` would continue it rather than create it anew,
+    or None when the provider cannot tell; with commits, the lane is its worktree, whatever branch
+    that is on, and without one its branch. A pool asks it before it counts on the passes earlier unit runs left on a
+    unit lane; without it, or on None, the run journals alone decide what a lane holds. It only
+    reads. `landing_branch(base_name)` and
     `landing_checkout(branch)` (optional, together) keep a landing on its target:
     `landing_branch` returns the branch of the base checkout a landing on `base_name` writes
     (`base_name` when it is a branch, else the branch the base checkout is on, None when detached),
@@ -517,6 +530,11 @@ class RunnerAdapter(Protocol):
     ends `end_kind="limit"`; one whose runner was stopped by SIGINT or SIGTERM ends `"cancelled"`;
     a `run` cancelled by the engine raises `asyncio.CancelledError`, after closing its session log.
     `dopflow.testing.runner_contract` checks these points against recorded runner output.
+
+    An adapter that booked session-cumulative totals as an attempt's own figures before it
+    subtracted them sets `resumed_usage_since` to the first `contract_version` it is built against
+    that subtracts them. `dop report` and `dop compare` mark as counted too high every attempt of
+    a resumed session that a journal holds from an older contract of this adapter.
 
     An adapter that writes its session log (`SessionRequest.log_path`) in a format of its own may
     implement `LogDecoder`; `dop tail` then shows that log through it, else as raw lines. With

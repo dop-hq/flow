@@ -8,6 +8,36 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Added
 
+- `LaneDiff` gains `not_compared`, the files that a filter converts and the provider cannot compare without it, which `dop diff` names as `filtered, not compared`.
+  With `git-worktree` and a filter such as Git LFS or git-crypt, `dop diff` and the `diff.*` figures never add such a file: an untouched one is no change, a new or differing one counts in `diff.files` and `diff.touches_tests` without lines, and one that git cannot tell about, such as after an mtime change, is left out of the figures.
+  The `diff.*` figures write no object into the repository, and in a disposable checkout they are those of the lane.
+  A node taken back to its start (`--on-harness-switch restart`) leaves the index without stat data, so `dop diff` can name a filtered file there as not compared, and the figures leave out an uncommitted edit of it.
+  `CONTRACT_VERSION` is `4.17` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.16` keep loading.
+  Migration: none. A workflow that branches on `diff.lines` sees none from a filtered file that is new or not committed or staged.
+- `dopflow.plugin` exports `read_only_git`, a git call for reading that starts no program the git configuration names, which `git-worktree` uses for `dop diff` and the `diff.*` figures.
+  `CONTRACT_VERSION` is `4.16` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.15` keep loading.
+  Migration: none.
+- `{{failure.quoted}}` gives the error of a failed node as a code block the error cannot end, and the shipped prompts use it.
+  Migration: replace `{{failure.error}}` between fences of a prompt of your own with `{{failure.quoted}}`.
+- `WorkspaceProvider` gains the optional `has_lane(lane)`, which says whether a lane exists, and `git-worktree` implements it: the lane is its branch.
+  A wave counts a task as held by a kept unit lane only while that lane exists: for a removed one it journals `kept_lane_gone`, warns with the tasks the board does not show as done and leaves their board status as it is.
+  `CONTRACT_VERSION` is `4.15` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.14` keep loading.
+  A unit run continued on a removed lane starts a node it had not ended over, with a new session and the new lane's state for a restart and `attempt.start_head`, and journals `start_dropped`.
+  Migration: none. A run that journaled `kept_lane_gone` or `start_dropped` cannot be read by an older dopflow.
+- `dop report` and `dop compare` mark resumed agy attempts of older journals as counted too high: each booked the conversation's tokens and estimated cost again.
+  `dop report --json` gains `overcounted_attempts` and, per task, `overcounted`; `dop compare --json` gains `overcounted_attempts`.
+  `node_started` gains the optional `adapter_contract`, and a `RunnerAdapter` may declare `resumed_usage_since`.
+  `CONTRACT_VERSION` is `4.14` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.13` keep loading.
+  Migration: none; journaled figures stay as they are.
+- An `exec` command may list its remote runs as `runs` in `$DOP_EXEC_META_FILE`, and `dop report` shows runner cost apart from the agent cost, with runs, minutes and cost per target.
+  A cancelled `exec` node journals what its command had reported.
+  `dop report` shows a cost that is estimated as a whole as `~$… est.` alone, without `$0.0000 +` before it.
+  Node events gain the optional `runs` and `unlisted_estimated_usd`, the journal gains `node_cancelled`, and `dopflow.plugin` exports `NodeCancelledEvent` and `RemoteRun`; `CONTRACT_VERSION` is `4.13` (backwards-compatible minor bump), the bundled adapters declare it, and adapters built against `4.0` to `4.12` keep loading.
+  Migration: none, except that a wrapper that symlinks `$DOP_EXEC_META_FILE` must write or copy the file instead (symlinks are no longer followed). A run that journaled `node_cancelled` cannot be read by an older dopflow.
+- `dop board search` says how many active tasks it could not read, and `--json` holds them as `active_unread` (`null` when it cannot tell how many).
+  `TaskProvider` gains the optional `count_unread_tasks()`, which `backlog-md` implements, and `DoneTasks` gains the optional `searched`.
+  `CONTRACT_VERSION` is `4.12` (backwards-compatible minor bump); the bundled adapters declare it, and adapters built against `4.0` to `4.11` keep loading.
+  Migration: none.
 - A step `type: parallel` runs several read-only agent modules at the same time and goes on once all have ended ([ADR-0013](docs/adr/0013-parallel-step.md)).
   `min` says how many must deliver, `into` lists the failed ones, and too few because of a quota wait for the reset and run the failed ones again.
   The journal gains `parallel_ended` and the optional `parallel` of `node_started`; a unit of `dop status --json` gains the optional `members`.
@@ -42,7 +72,7 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 - A workflow file may name a base with `extends` and state only what differs: mappings merge key by key, every other value replaces the base's.
   A run journals the merged workflow (`workflow_file.extends` names the bases) and resumes on it.
   `dop resume` finds such a run by the workflow file it started from, takes its name and pool from the journaled workflow, continues a wave run and then the runs outside a wave, and names each run of the file it left unfinished.
-  No command continues a run whose task a later run of the file completed, and `dop resume` holds a run outside a wave while an unfinished wave run of the file has a unit run that holds its task.
+  No command continues a run whose task another run of the file completed after it started, and `dop resume` holds a run outside a wave while an unfinished wave run of the file has a unit run that holds its task.
   Migration: none; a workflow without `extends` loads as before, apart from the variable expansion below.
 - `max_concurrent` of an account and the counts under `locks` hold across every `dop` process of a machine, through one locked file per slot under `$XDG_STATE_HOME/dopflow/slots`, and `dop status` lists the slots in use by all runs.
   `lock_waiting` and `lock_acquired` take the `kind` `account`, `dop status --json` gains `slots` and `accounts[].shared`, and the steps of a run get `DOP_RUN_ID`.
@@ -55,7 +85,8 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: rename a board or prompt file whose path holds a literal `$` followed by a letter, `_` or `{`.
 
 - `dop reset` reads the workflow's task board to resolve the id, so it needs the workflow file.
-  Migration: run it where `workflow.yaml` is, or pass `--workflow`.
+  A workflow that names `tasks.provider` and whose board is not found is refused.
+  Migration: run it where `workflow.yaml` is, or pass `--workflow`; outside the repository root, pass `--repo` or set `tasks.options.board`.
 
 - The journal gains the event `step_silent`, written while an agent or `exec` step has logged nothing for longer than `policy.silent_step_after_min` (default 20 minutes, 0 turns it off); an older dopflow cannot read a journal that holds it.
   Migration: none for workflows and policies; a reader of `events.jsonl` that refuses unknown events must accept it.
@@ -83,6 +114,16 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
   Migration: update any custom `StatusRule` implementation to accept `Mapping[str, str | Sequence[str]]`, ensure `Task.meta` values are JSON-serialisable, and declare `contract_version = "4.0"` on every adapter.
 
 ### Fixed
+
+- A resume compares a templated prompt path, such as `impl-{{task.id}}.md` or `split-{{unit.id}}.md`, with the node's own task, package and pass outputs and the run's unit, where it reported an unchanged node of a unit run as changed.
+  Migration: none for workflows and journals.
+
+- A resume whose pool names a deleted `split` module reports the split node as removed, where it ended with a `KeyError`.
+  Migration: none for workflows and journals.
+
+- A cancel, such as `dop stop --now` or SIGTERM, ends a running `interactive` `exec` command and every process running below it with SIGTERM, then SIGKILL 10 s later, before the run ends; a process whose parent has exited runs on.
+  After a Ctrl-C, which the command gets as well, it has 10 s to end by itself before that SIGTERM.
+  Migration: none for workflows and journals.
 
 - A scheduler and `dop run --only` leave an interrupted unit run of a wave to its wave run, where they took it up outside the wave.
   Migration: none for workflows and journals.

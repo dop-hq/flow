@@ -56,6 +56,7 @@ from dopflow.journal import (
     ConfigChange,
     EventJournal,
     JournalEvent,
+    LandSkippedEvent,
     MetCriteria,
     NodeCompletedEvent,
     NodeStartedEvent,
@@ -69,13 +70,18 @@ from dopflow.journal import (
     RunCompletedEvent,
     RunStartedEvent,
     RunState,
+    StartDroppedEvent,
     SwitchTakenEvent,
     UnitPlannedEvent,
     WhenEvaluatedEvent,
     WorkDiscardedEvent,
+    carried_to_wave_lane,
     find_resumable_run,
-    kept_lane_met_criteria,
     kept_lane_tasks,
+    lane_is_gone,
+    latest_pass,
+    lost_passes,
+    lost_under_way,
     new_run_id,
     node_key,
     reconstruct_state,
@@ -383,6 +389,7 @@ class StepEngine(
             dopflow_commit=code_commit,
             cwd=lane_cwd,
             task=task,
+            read_task=self._read_task,
         )
 
     def _accept_command(self, *, only_task: str | None, wave: bool) -> str:
@@ -542,8 +549,11 @@ class StepEngine(
 
         lane = f"lane-{only_task}"
         base = self.base_ref if unit is None else unit.wave_ws.branch or unit.wave_ws.base_name or self.base_ref
-        # a resumed run keeps the base its first start resolved, whatever the base checkout is on now
-        first_start = next((e for e in events_before if isinstance(e, RunStartedEvent)), None) if resumed else None
+        # a resume keeps what the first start of its pass was given, such as the base it resolved,
+        # whatever the base checkout is on now
+        first_start = (
+            next((e for e in latest_pass(events_before) if isinstance(e, RunStartedEvent)), None) if resumed else None
+        )
         run_base = self._journaled_base(first_start) if unit is None else None
         if run_base is not None:
             base = run_base.commit or run_base.name
@@ -598,6 +608,16 @@ class StepEngine(
                     if run_base is None:
                         raise
                     land_problem = f"cannot acquire integration branch '{land_branch}': {exc}"
+        # a unit run continued on a removed lane: what a node it had not ended started on and wrote
+        # there is gone; journaled before the lane is cut anew, so it holds for good
+        if resumed and unit is not None and journal is not None and lane_is_gone(self.workspace, only_task):
+            for executions in replay.executions.values():
+                rec = executions[-1]
+                if rec.terminal is None:
+                    journal.append(
+                        StartDroppedEvent(node_id=rec.node_id, task_id=rec.task_id, session_id=rec.session_id)
+                    )
+            replay = journal.replay_log()
         ws = (
             self.workspace.acquire(lane, base)
             if self.workspace is not None
@@ -734,6 +754,10 @@ class StepEngine(
         land_each = unit is None or unit.land_per == "task"
         landed = False
         landed_tasks: list[str] = []
+        # what this unit run lost with its removed lane: ended passes are replayed with nowhere to
+        # land, and it fails at a pass under way, whose completed nodes a replay would not run again
+        lost = lost_passes(self.runs_dir, journal) if unit is not None and resumed else set()
+        under_way = lost_under_way(self.runs_dir, journal) if unit is not None and resumed else []
         tip: str | None = None
         residual_error = ""
         # the board writes of the passes that ended ok, and the failed writes among them
@@ -808,6 +832,11 @@ class StepEngine(
             try:
                 if lane_problem is not None:
                     raise _FlowFailure(lane_problem)
+                if any(m.id in under_way for m in members):
+                    raise _FlowFailure(
+                        f"lane '{lane}' was removed while the pass of {', '.join(under_way)} was under way, and "
+                        "with it the work of its completed steps; set the task back to ready to run it again"
+                    )
                 if land_problem is not None:
                     raise _RunParked(land_problem)
                 for flow_name in flows:
@@ -835,6 +864,7 @@ class StepEngine(
                 ok = False
                 task_park = exc.park
                 stopped_members = members
+            self._settle_loop_ends(run)
             if parked is not None or not ok or last:
                 break
             # a pass that ended ok: its tasks move on before the next pass starts
@@ -849,11 +879,11 @@ class StepEngine(
                 if failed := self._try_owed(item, member, journal, run.outputs, fresh=not pass_resumed):
                     board_failed.append((item, f"{member.id}: {failed}"))
             if landed:
-                landed_tasks.extend(m.id for m in members)
+                landed_tasks.extend(m.id for m in members if m.id not in lost)
                 landed_tasks.extend(self._kept_on_lane(only_task, journal, unit, task_ids, landed_tasks))
         if landed and ok:
             # the last landing carries every pass of this run, and the passes a kept lane holds
-            passed_ids = [tid for ids in packages for tid in ids]
+            passed_ids = [tid for ids in packages for tid in ids if tid not in lost]
             landed_tasks = [*passed_ids, *self._kept_on_lane(only_task, journal, unit, task_ids, passed_ids)]
 
         if parked is not None:
@@ -929,6 +959,11 @@ class StepEngine(
             if records and not any(ev.ok for ev in records):
                 board_failed.append((item, f"{item.task_id}: board transition parked failed: {records[-1].error}"))
 
+        skipped = self.workflow.scheduler.land if ok and unit is None and land is None else None
+        if skipped is not None and not self._land_reached_base(journal.read_events()):
+            # the task did not reach the base, so this run overtakes no other one
+            reason = f"--no-land: the land flow '{skipped}' is skipped"
+            journal.append(LandSkippedEvent(flow=skipped, reason=reason))
         # the run's duration sums its segments: the ones before this start come from the journal
         prior_ms = sum(run_segments_ms(journal.read_events())[:-1])
         elapsed_ms = prior_ms + int((time.monotonic() - started_monotonic) * 1000)
@@ -964,11 +999,10 @@ class StepEngine(
         )
         self._release_lane(task, ws, journal, ok=ok, landed=landed, parked=task_park is not None)
         met_criteria = dict(final_state.met_criteria)
-        kept_landed = [t for t in landed_tasks if t not in task_ids and t not in met_criteria]
-        if kept_landed and unit is not None and self.workflow.units.by != "task":
-            met_criteria.update(
-                kept_lane_met_criteria(self.runs_dir, only_task, kept_landed, exclude_run=journal.run_id)
-            )
+        if unit is not None and self.workflow.units.by != "task":
+            for tid, met in carried_to_wave_lane(self.runs_dir, journal).items():
+                if tid in landed_tasks and (met.ac or met.dod):
+                    met_criteria.setdefault(tid, met)
         return RunOutcome(
             run_id=journal.run_id,
             ok=ok,
@@ -1094,12 +1128,14 @@ class StepEngine(
     def _kept_on_lane(
         self, unit_id: str, journal: EventJournal, unit: UnitLink | None, task_ids: list[str], known: list[str]
     ) -> list[str]:
-        """The tasks of earlier unit runs of the unit `unit_id` whose change sits on the kept lane a
-        landing now carries, which `known` does not name yet."""
+        """The tasks of earlier unit runs of the unit `unit_id` whose change a landing of this run
+        carries and `known` does not name yet: those on the kept lane, and those an earlier landing
+        of this run took to the wave lane, which it holds though the unit lane was removed since."""
         if unit is None or self.workflow.units.by == "task":  # a unit of one task keeps no mates
             return []
         kept = kept_lane_tasks(self.runs_dir, exclude_run=journal.run_id).get(unit_id, [])
-        return [t for t in kept if t not in known and t not in task_ids]
+        carried = carried_to_wave_lane(self.runs_dir, journal)
+        return [t for t in dict.fromkeys([*kept, *carried]) if t not in known and t not in task_ids]
 
     def _read_task(self, task_id: str) -> Task:
         """The task `task_id` as the board holds it now; a stand-in without a board."""
@@ -1432,6 +1468,12 @@ class StepEngine(
             # Check `on_findings`
             findings_key = _findings_key(self.workflow.modules.get(step.use or ""))
             findings = node_outputs.get(findings_key)
+            run.walk_ends.pop(nkey, None)  # an earlier attempt's decision is no longer the node's last
+            if findings == [] and step.on_findings is not None:
+                run.walk_ends[nkey] = self._loop_end(
+                    run, flow_name=flow_name, step=step, nid=nid, attempt=run.cursors.get(nkey, 1),
+                    reason="no_blocking", outcome="pass", findings=[],
+                )
             if isinstance(findings, list) and findings and step.on_findings is not None:
                 edge = step.on_findings
                 if self._edge_holds(

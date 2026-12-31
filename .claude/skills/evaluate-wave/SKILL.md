@@ -24,7 +24,7 @@ Read `CLAUDE.md` and `docs/adr/0001-architecture.md` first. Proposals are scored
 ## Steps
 
 1. **Fix the scope and the baseline.**
-   - **Scope:** a run range (`--after <last run of the previous set>`, plus `--until` if needed), or explicit run ids.
+   - **Scope:** a run range (`--after <last run of the previous set>`, plus `--until` if needed), or explicit run ids. A bound is a run whose journal is under the runs directory the collector reads; it refuses any other with exit code 2.
    - **Places:** run `dop paths --json` and read `evaluations` (reports and raw data), `feedback` (human verdicts), `expectations` and `runs` from it. They are set by `paths` in the policy; do not assume `docs/evaluations`.
    - **Baseline:** the newest matching `*.md` in the evaluations directory. Its `.json` holds the measured numbers.
    - For a **benchmark** of workflow variants, read [`references/benchmark.md`](references/benchmark.md) now.
@@ -51,8 +51,8 @@ Read `CLAUDE.md` and `docs/adr/0001-architecture.md` first. Proposals are scored
    - A wave run's own steps are under `runs[].wave_steps`, apart from `tasks`. `summary.tasks`, `outcomes`, `review_rounds_histogram` and the per-task cost figures count unit tasks only; the summed cost, tokens and commits include the wave steps.
    - Costs are measured (`cost_usd`, `summary.cost_total_usd`), estimated (`cost_usd_estimated`, `summary.cost_total_usd_estimated`; every session of a `billing: subscription` account) or unknown (`cost_unknown`, `cost_unknown_nodes`). A sum is `null`, never `0`, when nothing of its kind is known and there is a cost it leaves out. `cost_mean_usd`, `cost_range_usd`, `cost_top_task_share`, `cost_share_by_module` and `usd_per_100_added` count measured and estimated together; `summary.cost_estimated_share` says how much of that is estimated, so report those figures as estimates when it is above 0. A `dop report` that exits non-zero ends the collection with its error.
    - **Runner cost** is an item of its own: `summary.runners`, and `runners` per run and task, hold the runs, cost and minutes on remote runners (`gcp-spot`, `rwx-reserve`, …), in total and `by_target`. They come from the finished runs `dop-burst` records on this machine (`--burst-history <file>` names another file; `burst_history` says which one was read).
-     - Report agents and runners apart: `cost_agents_usd` (measured) and `cost_total_usd_estimated` for the agents, `runners.cost_usd` for the runners, `cost_with_runners_usd` for everything. Give a table with one row per target: runs, minutes, cost.
-     - `cost_total_usd` is the journal's figure, as in earlier evaluations: the agents plus `cost_exec_journaled_usd`, what commands of `exec` nodes reported. Never add `runners.cost_usd` to it, that counts the gates twice.
+     - Report agents and runners apart: `cost_agents_usd` (measured) and `cost_agents_usd_estimated` for the agents, `runners.cost_usd` for the runners, `cost_with_runners_usd` for everything. Give a table with one row per target: runs, minutes, cost.
+     - `cost_total_usd` and `cost_total_usd_estimated` are the journal's figures: the agents plus `cost_exec_journaled_usd` and `cost_exec_journaled_usd_estimated`, what commands of `exec` nodes reported (the `runners` item of `dop report`). Never add `runners.cost_usd` to them, that counts the gates twice.
      - `started_by_agents` are remote runs an agent started in its session. No journal holds their cost.
      - `minutes` runs from the start on the target to the collected result; `command_minutes` is the command's own time, `null` when a record lacks it.
      - `null` runners mean that there is no history file: not measurable, not zero.
@@ -144,7 +144,7 @@ Each of these once produced a wrong number or a wrong cause.
   - A resumed session repeats its cumulative `total_cost_usd`. Summing every result event, or summing the last value per file, counts it twice. Take the last value per session id.
   - `dop report` and `collect.py` already do this.
 - **Runner cost.**
-  - `cost_exec_journaled_usd` well above `runners.cost_usd` means that a command reported money nobody spent, such as a test suite that writes made-up costs into `$DOP_EXEC_META_FILE`. Take the figures of `runners`.
+  - `cost_exec_journaled_usd` plus `cost_exec_journaled_usd_estimated` well above `runners.cost_usd` means that a command reported money nobody spent, such as a test suite that writes made-up costs into `$DOP_EXEC_META_FILE`. Take the figures of `runners`.
   - `runners.cost_usd` mixes what a provider measured with what `dop-burst` estimated, and the records do not say which. Name it when a proposal rests on it.
   - `runs_without_cost` counts remote runs with minutes and no cost, such as cancelled ones. The sum is then a lower bound.
 - **Finding a commit.**
@@ -153,7 +153,7 @@ Each of these once produced a wrong number or a wrong cause.
   - Snapshot refs (`refs/dop/snapshots/…`) also contain commits that name the unit. Search branches only.
 - **Comparing messages.** When you compare an agent message with the message on main, normalise both sides the same way. Filtering a trailer out of only one side makes every message look amended.
 - **Merges in the reflog.** The reflog cannot tell an operator merge from the land flow's merge node; both write `merge …: Fast-forward`. A merge counts as engine-made only if a land-flow node appears in the run's journal.
-- **Stale loop status.** A `loop_ended` event is stale if the loop later reached the same node again: a second findings loop (for example the security review) can send the run back to implement. Count open findings from the last round of each findings node only. `dop report` still shows the stale line.
+- **Stale loop status.** A `loop_ended` event is stale if the loop later reached the same node again: a second findings loop (for example the security review) can send the run back to implement. Count open findings from the last round of each findings node only. `dop report` shows the last decision per node and leaves out a `loop_ended` of an attempt older than the last finished one, unless that attempt's own `on_findings` edge was taken before it (a resume under an edited workflow) or such a revised end of an older attempt precedes it. The end of one findings node stays in the report when another node sends the run back and the first has not finished a new attempt. `events.jsonl` and `dop audit` keep every event; `dop audit` names its attempt.
 - **Fewer review rounds.** Fewer rounds is not better by itself. Read the round count next to the number of issues the review missed.
 - **Checked criteria.** Only the journal shows who checked a criterion off: the "criteria checked" line in `dop report`. A ticked box in the board file does not.
 - **Notes.** A clarification written only in a board note never reaches an agent, because prompts read the description and the criteria. When a run deviates from a note, the spec failed, not the agent.

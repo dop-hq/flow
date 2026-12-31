@@ -107,6 +107,13 @@ def harness_log_decoder(name: str) -> Callable[[str], str | None] | None:
     return decode if callable(decode) else None
 
 
+def harness_resumed_usage_since(name: str) -> str | None:
+    """The `resumed_usage_since` of the harness registered as `name`, or None when it declares none
+    or cannot be built."""
+    since = getattr(adapter_for(name), "resumed_usage_since", None)
+    return since if isinstance(since, str) else None
+
+
 def harness_session_stats(name: str) -> Callable[[Sequence[str]], SessionStats | None] | None:
     """The `read_session_stats` of the harness registered as `name` (`SessionStatsReader`), or None
     when it has none or cannot be built."""

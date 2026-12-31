@@ -128,6 +128,7 @@ class EngineHost:
             attempt: tuple[str, int] | None = None,
             node: tuple[str, ModuleSpec] | None = None,
             reruns: Sequence[int] = (),
+            lane_ws: Workspace | None = None,
         ) -> dict[str, Any]: ...
 
         def _pass_task_ids(self, journal: EventJournal, task: Task) -> str: ...
@@ -204,6 +205,8 @@ class EngineHost:
             journal: EventJournal,
             fail_when_blocked: bool = False,
         ) -> StickyRoute: ...
+
+        def _settle_loop_ends(self, run: LiveRun) -> None: ...
 
         async def _execute_module(
             self,
@@ -338,6 +341,8 @@ class EngineHost:
         def _replayed_commit(self, ws: Workspace, journal: EventJournal, commit: str) -> bool: ...
 
         def _warn_landed_dirty(self, run: LiveRun) -> None: ...
+
+        def _land_reached_base(self, events: list[JournalEvent]) -> bool: ...
 
         def _release_lane(
             self, task: Task, ws: Workspace, journal: EventJournal, *, ok: bool, landed: bool, parked: bool = False

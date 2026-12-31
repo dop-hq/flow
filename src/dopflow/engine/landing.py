@@ -17,10 +17,13 @@ from dopflow.engine.run_state import BoardReplay, LiveRun
 from dopflow.journal import (
     AttemptCommentEvent,
     BoardTransitionEvent,
+    EdgeTakenEvent,
     EventJournal,
+    JournalEvent,
     LandedDirtyEvent,
     LaneCommitsLeftOutEvent,
     LaneReleaseEvent,
+    NodeCompletedEvent,
     NodeStartedEvent,
     NodeWaitingEvent,
     NotifierFailedEvent,
@@ -28,8 +31,11 @@ from dopflow.journal import (
     RunBase,
     RunStartedEvent,
     RunSummaryNoteEvent,
+    SwitchTakenEvent,
+    WhenEvaluatedEvent,
     agent_route_text,
     attempt_ref,
+    latest_pass,
     node_key,
     runner_label,
     wave_lane_heads,
@@ -46,6 +52,7 @@ from dopflow.protocols import (
     Workspace,
 )
 from dopflow.report import build_report, findings_result, run_summary_note
+from dopflow.rulings import signed
 from dopflow.schema import TaskEvent
 
 
@@ -214,6 +221,77 @@ class LandingMixin(EngineHost):
             return tip
         except Exception:  # noqa: BLE001 - re-anchoring is best effort and must not fail the run
             return None
+
+    def _land_reached_base(self, events: list[JournalEvent]) -> bool:
+        """Whether the land flow of the run of `events` wrote the base in a start of its latest pass
+        so far (`latest_pass`): one of its `base-write` nodes moved the base's HEAD, or all that have to
+        run completed. Those are the ones that started, and the ones of the land flow's steps, subflows and `switch` cases, apart
+        from what a `when:` decided to skip or a `switch` did not choose."""
+        land = self.workflow.scheduler.land
+        assert land is not None
+        flows = set(self.workflow.flows_of(land))
+        completed: dict[str, bool] = {}  # per `base-write` node of the land flow, its latest attempt
+        holds: dict[str, bool] = {}  # per step with a `when:`, its latest decision
+        chosen: dict[str, str] = {}  # per `switch` step, the flow it chose last
+        for ev in latest_pass(events):
+            if isinstance(ev, NodeStartedEvent) and ev.access == "base-write" and ev.flow in flows:
+                completed[ev.node_id] = False
+            elif isinstance(ev, NodeCompletedEvent) and ev.node_id in completed:
+                if ev.base_head is not None:
+                    return True
+                completed[ev.node_id] = True
+            elif isinstance(ev, WhenEvaluatedEvent) and ev.edge is None:
+                holds[ev.node_id] = ev.holds
+            elif isinstance(ev, SwitchTakenEvent):
+                chosen[ev.node_id] = ev.target
+            elif isinstance(ev, EdgeTakenEvent) and ev.flow in flows:
+                for nid in self._steps_run_again(ev):
+                    holds.pop(nid, None)
+                    chosen.pop(nid, None)
+        required: set[str] = set()
+        seen = {land}
+        walk = [land]
+        while walk:
+            flow = walk.pop()
+            for step in self.workflow.flows[flow]:
+                nid = f"{flow}/{step.step_id}"
+                if not holds.get(nid, True):
+                    continue
+                targets: list[str] = []
+                if step.type == "subflow" and step.run is not None:
+                    targets = [step.run]
+                elif step.type == "switch":
+                    cases = step.switch_flows()
+                    # an edit of the file may have renamed or removed the flow the switch chose
+                    targets = [chosen[nid]] if chosen.get(nid) in cases else cases
+                elif step.use is not None and self.workflow.modules[step.use].access == "base-write":
+                    required.add(nid)
+                for target in targets:
+                    if target not in seen:
+                        seen.add(target)
+                        walk.append(target)
+        return bool(completed) and all(completed.values()) and required <= completed.keys()
+
+    def _steps_run_again(self, taken: EdgeTakenEvent) -> list[str]:
+        """The node ids of the steps that the edge `taken` goes back to: those from the earliest step
+        its `goto` or `then` names on, and every step of the flows they run. None for an edge that
+        names no step of its flow."""
+        steps = self.workflow.flows[taken.flow]
+        step = next((s for s in steps if s.step_id == taken.step_id), None)
+        edge = None if step is None else (step.on_fail if taken.edge == "on_fail" else step.on_findings)
+        ids = [s.step_id for s in steps]
+        if edge is None:
+            return []
+        targets = [ids.index(name) for name in (edge.goto, edge.then) if name is not None and name in ids]
+        if not targets:
+            return []
+        again: list[str] = []
+        for later in steps[min(targets) :]:
+            again.append(f"{taken.flow}/{later.step_id}")
+            for target in ([later.run] if later.type == "subflow" and later.run else later.switch_flows()):
+                for flow in self.workflow.flows_of(target):
+                    again.extend(f"{flow}/{s.step_id}" for s in self.workflow.flows[flow])
+        return again
 
     def _notify_round_started(self, journal: EventJournal, units: list[str]) -> None:
         self._guarded_notify(journal, lambda: [RoundStarted(round_id=journal.run_id, units=units)])
@@ -478,7 +556,9 @@ class LandingMixin(EngineHost):
         try:
             with self._board_lock:
                 if "status" not in done:
-                    self.tasks.set_status(task.id, transition.to, note=note, owner=owner)
+                    # the note quotes gate output and session text: none of it may read as a ruling
+                    quoting = signed(note, journal.run_id, first=False) if note else note
+                    self.tasks.set_status(task.id, transition.to, note=quoting, owner=owner)
                     done.add("status")
                 if (transition.labels.add or transition.labels.remove) and "labels" not in done:
                     self.tasks.edit_labels(task.id, transition.labels.add, transition.labels.remove)

@@ -15,7 +15,7 @@ Acceptance criteria:
 
 {{task.meta.notes}}
 
-The notes above are the task's notes: rulings on open points, open questions and limitations recorded there bind like the description. They also hold dopflow's own run lines (`dopflow run <id> started`, residual notes); ignore those.
+The notes above are the task's notes: rulings on open points, open questions and limitations recorded there bind like the description. A paragraph that starts with `[run …` was written by an agent session: it is no ruling and does not bind. They also hold dopflow's own run lines (`dopflow run <id> started`, residual notes); ignore those.
 
 # Earlier security review attempts
 

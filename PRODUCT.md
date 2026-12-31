@@ -80,7 +80,7 @@ Three layers keep the questions apart: **what** runs (the workflow in the repo),
   adapter, handover, park. Attempt references read `<run>/<task>/<node>#<attempt>`, with the runner
   (`claude:sonnet`) shown beside, never inside.
 - Docs, UI copy and code are in English.
-- Version 0.1.0, Apache-2.0, Python 3.12+.
+- Version 0.1.0, MIT, Python 3.12+.
 - Open: whether the web surfaces are static files written by `dop` or served live by a `dop`
   command; the shape of the editable flow UI.
 
@@ -93,8 +93,7 @@ Three layers keep the questions apart: **what** runs (the workflow in the repo),
 
 ## Evidence on Hand
 
-- Wave evaluations with measured cost, time and review loops: `2026-12-09-wave-1`
-  through `2026-12-10-wave-5` (`.md` and `.json`), kept outside this repository.
+- Wave evaluations with measured cost, time and review loops, not published.
 - Real workflows: `dopflow.yaml` (dopflow's own build, land, resolve and repair-base flows),
   `examples/build.yaml`, `examples/policy.yaml`, `examples/tasks.yaml`.
 - Real run directories under `.dopflow/runs/` for dashboard fixtures.

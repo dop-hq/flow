@@ -3,13 +3,14 @@ attempt: it journals no second `loop_ended`, and a journal that holds one reads 
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_resume_when import Died, Script, _out, _run, _workflow
 
-from dopflow.engine import ExecResult
+from dopflow.engine import ExecResult, StepEngine
 from dopflow.findings_store import collect_from_journal
 from dopflow.journal import (
     EventJournal,
@@ -22,7 +23,7 @@ from dopflow.journal import (
 )
 from dopflow.report import build_report
 from dopflow.schema import WorkflowSpec
-from dopflow.testing import FakeTaskProvider
+from dopflow.testing import FakeTaskProvider, FakeWorkspaceProvider
 
 F9 = {"id": "F9", "file": "a.py", "line": 1, "severity": "low", "body": "nit"}
 HIGH = {"id": "F1", "file": "a.py", "line": 2, "severity": "high", "body": "hole"}
@@ -142,3 +143,274 @@ def test_a_repeated_loop_end_of_an_older_attempt_changes_no_findings(
     assert [f.body for f in collect_from_journal(journal, severities=None, nodes=None)] == bodies
     report = build_report(journal)["tasks"][0]
     assert report["open_findings"] == len(bodies)
+
+
+MEDIUM = {"id": "F2", "file": "a.py", "line": 3, "severity": "medium", "body": "gap"}
+
+
+def _one_review(*, min_severity: str = "medium", exhausted: str = "pass", residual: str = "note") -> WorkflowSpec:
+    return _workflow(
+        {
+            "impl": {"type": "exec", "cmd": "impl"},
+            "rev": {"type": "exec", "cmd": "rev", "outputs": ["review.findings"], "residual_findings": residual},
+            "commit": {"type": "exec", "cmd": "commit"},
+        },
+        {
+            "build": [
+                {"use": "impl"},
+                {
+                    "use": "rev",
+                    "on_findings": {
+                        "goto": "impl", "min_severity": min_severity, "max": 1, "exhausted": exhausted,
+                    },
+                },
+                {"use": "commit"},
+            ]
+        },
+    )
+
+
+def _reviews(*rounds: list[dict[str, Any]]) -> Script:
+    """The review delivers `rounds` in order; the run stops in the commit twice."""
+    return Script(
+        rev=[ExecResult(0, stdout=_out(review__findings=r)) for r in rounds],
+        commit=[Died, Died, ExecResult(0)],
+    )
+
+
+def _decisions(journal: EventJournal) -> list[tuple[int, str, str, str]]:
+    return [
+        (e.attempt, e.reason, e.outcome, e.residual)
+        for e in journal.read_events()
+        if isinstance(e, LoopEndedEvent)
+    ]
+
+
+def _shown(journal: EventJournal) -> tuple[int, str, str, int]:
+    """Attempt, reason, outcome and open findings of the loop end `dop report` shows."""
+    (task,) = build_report(journal)["tasks"]
+    (d,) = task["loop_decisions"]
+    assert d["decision"] == "loop_ended"
+    return d["attempt"], d["reason"], d["outcome"], task["open_findings"]
+
+
+def _stop(wf: WorkflowSpec, tmp_path: Path, execs: Script, tasks: FakeTaskProvider) -> EventJournal:
+    with pytest.raises(Died):
+        _run(wf, tmp_path, execs=execs, tasks=tasks)
+    return _journal(tmp_path)
+
+
+def _notes(tasks: FakeTaskProvider) -> list[str]:
+    return [body for _, body in tasks.comments if "no review loop acted on" in body]
+
+
+@pytest.mark.parametrize("before,after,posted", [("ignore", "note", 1), ("note", "ignore", 0)])
+def test_a_resume_journals_the_residual_setting_an_edit_changes(
+    tmp_path: Path, before: str, after: str, posted: int
+) -> None:
+    tasks, execs = _tasks(), _reviews([F9])
+    _stop(_one_review(residual=before), tmp_path, execs, tasks)
+    _stop(_one_review(residual=after), tmp_path, execs, tasks)
+    # without a further edit the journal holds what the resume decides
+    outcome = _run(_one_review(residual=after), tmp_path, execs=execs, tasks=tasks)
+
+    assert outcome.ok, outcome.error
+    assert _decisions(_journal(tmp_path)) == [
+        (1, "no_blocking", "pass", before),
+        (1, "no_blocking", "pass", after),
+    ]
+    assert len(_notes(tasks)) == posted
+
+
+def test_a_resume_journals_the_outcome_an_edit_changes(tmp_path: Path) -> None:
+    tasks, execs = _tasks(), _reviews([HIGH])
+    _stop(_one_review(), tmp_path, execs, tasks)
+
+    outcome = _run(_one_review(exhausted="fail"), tmp_path, execs=execs, tasks=tasks)
+
+    assert not outcome.ok
+    journal = _journal(tmp_path)
+    assert _decisions(journal) == [(2, "max", "pass", "note"), (2, "max", "fail", "note")]
+    assert _shown(journal) == (2, "max", "fail", 1)
+
+
+@pytest.mark.parametrize("second", [[F9], []], ids=["residual", "clean"])
+def test_an_edit_taken_back_journals_the_later_attempts_end_again(
+    tmp_path: Path, second: list[dict[str, Any]]
+) -> None:
+    tasks, execs = _tasks(), _reviews([MEDIUM], second)
+    _stop(_one_review(), tmp_path, execs, tasks)
+
+    journal = _stop(_one_review(min_severity="high"), tmp_path, execs, tasks)
+
+    assert _shown(journal) == (1, "no_blocking", "pass", 1)
+    assert journal.reconstruct().open_findings == 1
+
+    outcome = _run(_one_review(), tmp_path, execs=execs, tasks=tasks)
+
+    assert outcome.ok, outcome.error
+    journal = _journal(tmp_path)
+    assert _shown(journal) == (2, "no_blocking", "pass", len(second))
+    assert journal.reconstruct().open_findings == len(second)
+    assert [f.body for f in collect_from_journal(journal, severities=None, nodes=None)] == [
+        f["body"] for f in second
+    ]
+    assert len(_notes(tasks)) == len(second)
+    assert not any(MEDIUM["body"] in body for body in _notes(tasks))
+
+
+def test_an_edit_that_sent_an_ended_attempt_back_can_be_taken_back(tmp_path: Path) -> None:
+    tasks, execs = _tasks(), _reviews([MEDIUM], [])
+    _stop(_one_review(min_severity="high"), tmp_path, execs, tasks)
+    _stop(_one_review(), tmp_path, execs, tasks)
+
+    outcome = _run(_one_review(min_severity="high"), tmp_path, execs=execs, tasks=tasks)
+
+    assert outcome.ok, outcome.error
+    journal = _journal(tmp_path)
+    assert _shown(journal) == (1, "no_blocking", "pass", 1)
+    assert journal.reconstruct().open_findings == 1
+    assert len(_notes(tasks)) == 1
+
+
+@pytest.mark.parametrize("second", [[F9], []], ids=["residual", "clean"])
+def test_an_edit_made_again_after_it_was_taken_back_journals_its_end_again(
+    tmp_path: Path, second: list[dict[str, Any]]
+) -> None:
+    tasks = _tasks()
+    execs = Script(
+        rev=[ExecResult(0, stdout=_out(review__findings=r)) for r in ([MEDIUM], second)],
+        commit=[Died, Died, Died, ExecResult(0)],
+    )
+    _stop(_one_review(), tmp_path, execs, tasks)
+    _stop(_one_review(min_severity="high"), tmp_path, execs, tasks)
+    _stop(_one_review(), tmp_path, execs, tasks)
+
+    outcome = _run(_one_review(min_severity="high"), tmp_path, execs=execs, tasks=tasks)
+
+    assert outcome.ok, outcome.error
+    journal = _journal(tmp_path)
+    assert _shown(journal) == (1, "no_blocking", "pass", 1)
+    assert journal.reconstruct().open_findings == 1
+    assert [f.body for f in collect_from_journal(journal, severities=None, nodes=None)] == [MEDIUM["body"]]
+    (note,) = _notes(tasks)
+    assert MEDIUM["body"] in note
+
+
+def _two_loops(min_severity: str) -> WorkflowSpec:
+    """Two findings loops in one flow: `rev` and `sec` each send the task back to `impl`."""
+    return _workflow(
+        {
+            "impl": {"type": "exec", "cmd": "impl"},
+            "rev": {"type": "exec", "cmd": "rev", "outputs": ["review.findings"], "residual_findings": "note"},
+            "sec": {"type": "exec", "cmd": "sec", "outputs": ["security.findings"]},
+            "commit": {"type": "exec", "cmd": "commit"},
+        },
+        {
+            "build": [
+                {"use": "impl"},
+                {"use": "rev", "on_findings": {"goto": "impl", "min_severity": min_severity, "max": 3}},
+                {"use": "sec", "on_findings": {"goto": "impl", "max": 2}},
+                {"use": "commit"},
+            ]
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "second,third",
+    [([], []), ([F9], []), ([], [F9]), ([F9], [F9])],
+    ids=["clean", "second-low", "third-low", "both-low"],
+)
+def test_an_edit_in_a_flow_with_two_loops_shows_the_last_decision_and_journals_it_once(
+    tmp_path: Path, second: list[dict[str, Any]], third: list[dict[str, Any]]
+) -> None:
+    tasks = _tasks()
+    execs = Script(
+        rev=[ExecResult(0, stdout=_out(review__findings=r)) for r in ([MEDIUM], second, third)],
+        sec=[ExecResult(0, stdout=_out(security__findings=s)) for s in ([HIGH], [])],
+        commit=[Died, Died, Died, ExecResult(0)],
+    )
+    _stop(_two_loops("medium"), tmp_path, execs, tasks)
+    journal = _stop(_two_loops("high"), tmp_path, execs, tasks)  # the only edit
+    # under the edit the resume passes rev attempt 1 and, sent back by sec, ends on attempt 2
+    assert journal.reconstruct().open_findings == len(second)
+    decided = _decisions(journal)
+
+    journal = _stop(_two_loops("high"), tmp_path, execs, tasks)
+    assert _decisions(journal) == decided
+    outcome = _run(_two_loops("high"), tmp_path, execs=execs, tasks=tasks)
+
+    assert outcome.ok, outcome.error
+    journal = _journal(tmp_path)
+    assert _decisions(journal) == decided
+    assert journal.reconstruct().open_findings == len(second)
+    assert build_report(journal)["tasks"][0]["open_findings"] == len(second)
+    assert [f.body for f in collect_from_journal(journal, severities=None, nodes=None)] == [
+        f["body"] for f in second
+    ]
+    assert len(_notes(tasks)) == len(second)
+    assert not any(MEDIUM["body"] in body for body in _notes(tasks))
+
+
+@pytest.mark.parametrize("second", [[F9], [F9, {**F9, "id": "F11"}]], ids=["same", "more"])
+def test_a_second_pass_of_a_completed_run_counts_the_findings_it_leaves_open(
+    tmp_path: Path, second: list[dict[str, Any]]
+) -> None:
+    wf = _workflow(
+        {"rev": {"type": "exec", "cmd": "rev", "outputs": ["review.findings"]}},
+        {"build": [{"use": "rev", "on_findings": {"goto": "rev", "min_severity": "medium", "max": 2}}]},
+    )
+    execs = Script(
+        rev=[ExecResult(0, stdout=_out(review__findings=[F9])), ExecResult(0, stdout=_out(review__findings=second))]
+    )
+    engine = StepEngine(
+        wf, runs_dir=tmp_path / "runs", workspace=FakeWorkspaceProvider(tmp_path / "ws"), exec_runner=execs
+    )
+    first = asyncio.run(engine.run(only_task="T-1"))
+
+    outcome = asyncio.run(engine.run(only_task="T-1", run_id=first.run_id))
+
+    assert outcome.ok, outcome.error
+    assert _ends(_journal(tmp_path)) == [("build/rev", 1), ("build/rev", 1)]
+    assert outcome.state.open_findings == len(second)
+    assert _journal(tmp_path).reconstruct().open_findings == len(second)
+
+
+@pytest.mark.parametrize("dies_in", ["rev", "aft"])
+def test_a_resumed_second_pass_replays_nothing_of_the_first(tmp_path: Path, dies_in: str) -> None:
+    wf = _workflow(
+        {
+            "rev": {"type": "exec", "cmd": "rev", "outputs": ["review.findings"], "residual_findings": "note"},
+            "aft": {"type": "exec", "cmd": "aft"},
+        },
+        {
+            "build": [
+                {"use": "rev", "on_findings": {"goto": "rev", "min_severity": "medium", "max": 2}},
+                {"use": "aft"},
+            ]
+        },
+    )
+    clean = ExecResult(0, stdout=_out(review__findings=[]))
+    revs: list[Any] = [ExecResult(0, stdout=_out(review__findings=[F9])), clean]
+    afts: list[Any] = [ExecResult(0), ExecResult(0)]
+    if dies_in == "rev":
+        revs.insert(1, Died)
+    else:
+        afts.insert(1, Died)
+    engine = StepEngine(
+        wf, runs_dir=tmp_path / "runs", workspace=FakeWorkspaceProvider(tmp_path / "ws"),
+        exec_runner=Script(rev=revs, aft=afts),
+    )
+    first = asyncio.run(engine.run(only_task="T-1"))
+    with pytest.raises(Died):
+        asyncio.run(engine.run(only_task="T-1", run_id=first.run_id))
+
+    outcome = asyncio.run(engine.run(only_task="T-1", run_id=first.run_id))
+
+    assert outcome.ok, outcome.error
+    journal = _journal(tmp_path)
+    assert _ends(journal) == [("build/rev", 1)]  # the first pass's
+    assert outcome.state.open_findings == 0
+    assert collect_from_journal(journal, severities=None, nodes=None) == []
+    assert build_report(journal)["tasks"][0]["open_findings"] == 0

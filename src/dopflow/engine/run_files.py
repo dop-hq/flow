@@ -25,6 +25,7 @@ from dopflow.journal import (
     WorkflowChangedEvent,
     awaits_resume,
     extends_run_file,
+    latest_pass,
     list_run_journals,
     resumable_runs,
     run_hold,
@@ -90,15 +91,16 @@ def _keep_source(
 
 
 def journaled_spec(run_dir: Path, events: Sequence[JournalEvent]) -> WorkflowSpec | None:
-    """The merged workflow the run of `events` started with, from the copy in its run directory; None
-    for a run of a workflow without `extends`, whose resume reads the file.
+    """The merged workflow the latest pass of the run of `events` (`latest_pass`) started with, from
+    the copy in its run directory; None for a run of a workflow without `extends`, whose resume reads
+    the file.
 
     Raises:
         RuntimeError: the copy is missing, is outside the run directory, no longer holds what the
             journal names or no longer validates, so the run cannot continue on the workflow it
             started with.
     """
-    first = next((ev for ev in events if isinstance(ev, RunStartedEvent)), None)
+    first = next((ev for ev in latest_pass(list(events)) if isinstance(ev, RunStartedEvent)), None)
     if first is None or first.workflow_file is None or first.workflow_file.extends is None:
         return None
     source = first.workflow_file
@@ -135,7 +137,7 @@ def unfinished_extends_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[E
 
 def overtaken_unit_runs(runs_dir: Path, workflow_path: Path) -> list[tuple[EventJournal, RunState]]:
     """The interrupted unit runs started from `workflow_path` with `extends` that no wave continues,
-    as later runs completed what they had left to do (`run_hold`), oldest first. Each stays open
+    as other runs completed what they had left to do (`run_hold`), oldest first. Each stays open
     until `dop close`."""
     target = str(workflow_path.resolve())
     found: list[tuple[EventJournal, RunState]] = []
@@ -215,7 +217,7 @@ def runs_left_to_resume(runs_dir: Path, workflow_path: Path, *, name: str, is_wa
     to `dop resume`, oldest first: the file, which now declares `name` and a pool or not
     (`is_wave`), no longer has the name or mode they started with. A wave run of a file that still
     has a pool is left out, as `dop run` continues it or refuses to start a wave beside it, and so
-    is a run another process runs now or a later run overtook (`run_hold`)."""
+    is a run another process runs now or another run overtook (`run_hold`)."""
     left = [
         journal.run_id
         for journal, state in unfinished_extends_runs(runs_dir, workflow_path)

@@ -582,3 +582,33 @@ def test_the_plan_the_diagram_and_the_read_model_show_the_members() -> None:
     assert "reviews (parallel, min 2)<br/>r-a<br/>r-b" in to_mermaid(wf)
     step = workflow_read(_data()).flows["build"][1]
     assert (step.type, step.modules, step.min, step.into) == ("parallel", MEMBERS, 1, "reviews.failed")
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_second_pass_after_a_quota_wait_does_not_reuse_first_pass_parallel_end(tmp_path: Path, crash: bool) -> None:
+    class Dead(BaseException):
+        pass
+
+    clock = Clock()
+    router = PolicyRouter(_policy(MEMBERS), clock=clock)
+    router.report_limit("acc-r-a", resets_at=int(T0) + RESET)
+    data = _data(step={"min": 4})
+    first = _run(_engine(tmp_path, Reviewers(), data=data, router=router, clock=clock)[0])
+    assert first.ok
+    if crash:
+        with pytest.raises(Dead):
+            asyncio.run(_engine(tmp_path, Reviewers(ends={"r-b": Dead()}), data=data)[0].run(only_task="TASK-1", run_id=first.run_id))
+    second = asyncio.run(_engine(tmp_path, Reviewers(), data=data)[0].run(only_task="TASK-1", run_id=first.run_id))
+    assert second.ok
+
+
+def test_second_pass_with_too_few_members_fails_instead_of_reusing_first_pass_end(tmp_path: Path) -> None:
+    data = _data(step={"min": 4})
+    first = _run(_engine(tmp_path, Reviewers(), data=data)[0])
+    assert first.ok
+    second = asyncio.run(
+        _engine(tmp_path, Reviewers(ends={"r-a": ERROR, "r-b": ERROR}), data=data)[0].run(
+            only_task="TASK-1", run_id=first.run_id
+        )
+    )
+    assert not second.ok
