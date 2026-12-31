@@ -48,15 +48,15 @@ A key the format does not declare fails validation, and the error names it with 
 A workflow file with `extends` states only what differs from a base workflow, so several repositories share one development workflow:
 
 ```yaml
-extends: $DOP_HOME/home/dev.dopflow.yaml
+extends: $SHARED_WORKFLOWS/dev.dopflow.yaml
 tasks:
   options:
     board: .              # relative to this file
 intake:
-  labels: ["repo:burst"]  # a list replaces the base's
+  labels: ["repo:api"]  # a list replaces the base's
 modules:
   gate:
-    cmd: sh $DOP_HOME/home/scripts/gate.sh burst  # the gate keeps the base's other keys
+    cmd: sh $SHARED_WORKFLOWS/scripts/gate.sh api  # the gate keeps the base's other keys
 ```
 
 `extends` names one file, relative to the file that states it or absolute.
@@ -64,7 +64,7 @@ A base may extend another base, and the nearer file wins; a chain that reaches a
 
 ```mermaid
 flowchart LR
-    RUN["file being run<br/>home/burst/dopflow.yaml"] -->|extends| BASE["base<br/>home/dev.dopflow.yaml"]
+    RUN["file being run<br/>api/dopflow.yaml"] -->|extends| BASE["base<br/>dev.dopflow.yaml"]
     BASE -->|extends| ROOT["base of the base"]
     ROOT --> MERGED["merged workflow<br/>validated, run, journaled"]
     BASE --> MERGED
@@ -85,7 +85,7 @@ Paths in the merged workflow resolve so:
 - A relative `tasks.options.board` is relative to the file that states it.
 - A relative prompt path is looked up next to the file being run first, then next to each base in turn ([Prompts](#prompts)).
   A prompt file next to the run file therefore replaces the base's file of the same name.
-- A command in `cmd` runs in the lane, not next to the file that states it, so a base calls its own scripts by a path such as `$DOP_HOME/home/scripts/gate.sh`.
+- A command in `cmd` runs in the lane, not next to the file that states it, so a base calls its own scripts by a path such as `$SHARED_WORKFLOWS/scripts/gate.sh`.
 
 A run journals the merged workflow, and a resume of the run runs that copy, so changes to any of the files apply to new runs only ([runs.md](runs.md#resuming-a-workflow-with-extends)).
 
