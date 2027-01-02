@@ -92,16 +92,26 @@ def _workflow(path: Path) -> None:
     doc["scheduler"] = {**doc.get("scheduler", {}), "concurrency": 3}
     # without a wave it lands on the base checkout: no integration branch, no pull requests
     doc["scheduler"].pop("land_branch", None)
-    doc["flows"]["land"] = [s for s in doc["flows"]["land"] if s.get("use") not in ("wave-pr", "close-prs")]
-    for step in doc["flows"]["land"]:
-        if step.get("use") == "base-gate":
-            step.pop("when", None)
+    doc["flows"]["land"] = [
+        s for s in doc["flows"]["land"] if s.get("use") not in ("wave-pr-draft", "ci-wait", "wave-pr-ready", "close-prs")
+    ]
     modules = doc["modules"]
     for name, mod in modules.items():
         if mod["type"] == "agent":
             mod["prompt"] = f"{name} {{{{task.id}}}}"
     modules["gate"]["cmd"] = "sh run-checks.sh"
-    modules["base-gate"]["cmd"] = "cd {{base.dir}} && sh run-checks.sh"
+    modules["base-gate"] = {
+        "type": "exec",
+        "access": "base-write",
+        "lock": "base",
+        "cmd": "cd {{base.dir}} && sh run-checks.sh",
+    }
+    doc["flows"]["land"].append(
+        {
+            "use": "base-gate",
+            "on_fail": {"call": "repair-base", "then": "base-clean", "max": 2, "park": True},
+        }
+    )
     commit = "git add -A && { git diff --cached --quiet || git commit -qm {{commit.message}}; }"
     modules["commit-with-message"]["cmd"] = commit
     modules["land-commit"]["cmd"] = commit

@@ -436,7 +436,7 @@ dop wave update [OPTIONS]
 - `--policy`: Take the wave's policy file as it is now
 - `--prompts`: Take the workflow's prompt files as they are now
 - `--repo`: Repository root
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop wave refresh`
 
