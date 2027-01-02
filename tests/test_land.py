@@ -122,15 +122,25 @@ def _dopflow_yaml(
     data = yaml.safe_load((REPO / "dopflow.yaml").read_text(encoding="utf-8"))
     data["entry"] = "build"
     data["scheduler"].pop("land_branch", None)
-    data["flows"]["land"] = [s for s in data["flows"]["land"] if s.get("use") not in ("base-tree", "wave-pr", "close-prs")]
+    data["flows"]["land"] = [
+        s for s in data["flows"]["land"] if s.get("use") not in ("wave-pr-draft", "ci-wait", "wave-pr-ready", "close-prs")
+    ]
     data["tasks"] = {**data["tasks"], "provider": "yaml"}
     data["tasks"].pop("options", None)
     data["intake"].pop("labels")  # the test boards hold one project's tasks
-    for step in data["flows"]["land"]:
-        if step.get("use") == "base-gate":
-            step.pop("when", None)
     data["modules"]["gate"]["cmd"] = gate
-    data["modules"]["base-gate"]["cmd"] = base_gate or f"cd {{{{base.dir}}}} && {gate}"
+    data["modules"]["base-gate"] = {
+        "type": "exec",
+        "access": "base-write",
+        "lock": "base",
+        "cmd": base_gate or f"cd {{{{base.dir}}}} && {gate}",
+    }
+    data["flows"]["land"].append(
+        {
+            "use": "base-gate",
+            "on_fail": {"call": "repair-base", "then": "base-clean", "max": 2, "park": True},
+        }
+    )
     clean = data["modules"]["base-clean"]["cmd"]
     assert "wait=60" in clean and "interval=5" in clean
     data["modules"]["base-clean"]["cmd"] = clean.replace("wait=60", f"wait={base_clean_wait}").replace(
@@ -818,13 +828,13 @@ def test_base_clean_passes_when_the_lane_changes_nothing(tmp_path: Path) -> None
 
 def test_dopflow_yaml_gates_the_base_checkout_after_the_merge_without_writing_a_cache() -> None:
     wf = load_workflow(REPO / "dopflow.yaml")
-    base_gate = wf.modules["base-gate"]
-    assert base_gate.type == "exec" and base_gate.lock == "base"
-    cmd = base_gate.cmd or ""
-    assert cmd.startswith("cd {{base.dir}} && ")
-    assert "PYTHONDONTWRITEBYTECODE=1" in cmd
-    assert "uv run --frozen" in cmd and "-p no:cacheprovider" in cmd and "ruff check --no-cache conftest.py src tests" in cmd
-    step = next(s for s in wf.flows["land"] if s.use == "base-gate")
+    draft = wf.modules["wave-pr-draft"]
+    assert draft.type == "exec" and draft.access == "lane-push" and draft.lock == "base"
+    ci_wait = wf.modules["ci-wait"]
+    assert ci_wait.type == "exec" and ci_wait.access == "lane-push" and ci_wait.lock is None
+    ready = wf.modules["wave-pr-ready"]
+    assert ready.type == "exec" and ready.access == "lane-push" and ready.lock is None
+    step = next(s for s in wf.flows["land"] if s.use == "ci-wait")
     assert step.on_fail is not None
     assert (step.on_fail.call, step.on_fail.then, step.on_fail.max) == ("repair-base", "base-clean", 2)
     assert step.on_fail.park
@@ -845,7 +855,6 @@ def test_dopflow_yaml_gates_the_base_checkout_after_the_merge_without_writing_a_
     assert repair_review.access == "read-only" and repair_review.outputs == ["repair.findings"]
     review_prompt = (REPO / (repair_review.prompt or "")).read_text(encoding="utf-8")
     assert "review.criteria" not in review_prompt and "land_base-gate-" in review_prompt
-    assert "base-gate" in (REPO / "docs" / "reference" / "scheduler.md").read_text(encoding="utf-8")
 
 
 class _CheckingTasks(FakeTaskProvider):
@@ -1343,8 +1352,22 @@ def test_base_and_lane_values_render_in_exec_commands(tmp_path: Path) -> None:
 def test_dopflow_yaml_lands_through_the_rebase_and_resolve_flows() -> None:
     wf = load_workflow(REPO / "dopflow.yaml")
     assert wf.scheduler.land == "land"
-    assert [s.use for s in wf.flows["land"]] == ["rebase", "gate", "base-clean", "merge", "base-tree", "base-gate", "wave-pr", "close-prs"]
-    assert [s.when for s in wf.flows["land"][-4:]] == [None, "gate.base_due", "run.id == wave.id", "run.id == wave.id"]
+    assert [s.use for s in wf.flows["land"]] == [
+        "rebase",
+        "gate",
+        "base-clean",
+        "merge",
+        "wave-pr-draft",
+        "ci-wait",
+        "wave-pr-ready",
+        "close-prs",
+    ]
+    assert [s.when for s in wf.flows["land"][-4:]] == [
+        "run.id == wave.id",
+        "run.id == wave.id",
+        "run.id == wave.id",
+        "run.id == wave.id",
+    ]
     assert [s.use for s in wf.flows["resolve"]] == [
         "resolve-conflicts",
         "rebase-check",

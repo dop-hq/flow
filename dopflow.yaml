@@ -111,40 +111,6 @@ modules:
     # period to end the checks, which run in a session of their own
     cmd: exec sh scripts/gate.sh
 
-  # the gate of the wave run, over the integrated wave lane: the checks and exit code of `gate`, and
-  # the tree they checked. `gate.tree` is the tree hash of the lane when it is the same and clean (no
-  # uncommitted or untracked file; the files `gate` marks as new count) at the start and at the end
-  # of the checks, else empty; a red gate delivers none. `base-tree` compares the tree that landed
-  # with it. On a cancel its shell stays until the checks have ended, so `dop-burst` gets the grace
-  # period too, then fails without `gate.tree`. A signal that arrives while the shell forks the
-  # checks can reach the shell alone, so the checks run in the background and the shell signals its
-  # process group each second until they have ended; `env` undoes the SIGINT and SIGQUIT the shell
-  # ignores in a background job
-  wave-gate:
-    type: exec
-    cmd: |
-      stop=
-      trap 'stop=1' TERM INT
-      clean_tree() {
-        changes=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain) || exit 1
-        if [ -z "$changes" ]; then git rev-parse 'HEAD^{tree}'; fi
-      }
-      start=$(clean_tree) || exit 1
-      [ -z "$stop" ] || exit 1
-      env --default-signal=INT,QUIT sh scripts/gate.sh &
-      checks=$!
-      while kill -0 "$checks" 2>/dev/null; do
-        sleep 1
-        [ -z "$stop" ] || kill -TERM 0
-      done
-      wait "$checks" || exit $?
-      end=$(clean_tree) || exit 1
-      tree=
-      if [ "$start" = "$end" ]; then tree=$end; fi
-      [ -z "$stop" ] || exit 1
-      printf '\n```json\n{"gate.tree": "%s"}\n```\n' "$tree"
-    outputs: [gate.tree]
-
   review:
     type: agent
     requires: "llm(review:{{task.tier}})"
@@ -290,9 +256,9 @@ modules:
         sleep "$interval"
       done
 
-  # the wave run only, after the integration branch's gate: push the branch, open its pull request
-  # onto main once (a resumed wave finds it) and mark it ready
-  wave-pr:
+  # the wave run only, after the merge: push the integration branch and open its pull request onto
+  # main as a draft once (a resumed wave or retry after repair-base pushes the updated branch)
+  wave-pr-draft:
     type: exec
     access: lane-push
     lock: base
@@ -300,8 +266,50 @@ modules:
       args="--runs-dir {{runs.dir}} --wave {{wave.id}} --branch {{wave.land_branch}}";
       if ! ${DOP_FORGE_CMD:-gh} pr view {{wave.land_branch}} >/dev/null 2>&1; then
         uv run --quiet python scripts/wave-pr.py open --push $args --base main || exit $?;
-      fi;
-      uv run --quiet python scripts/wave-pr.py ready --push $args
+      else
+        git -C {{base.dir}} push -u origin "refs/heads/{{wave.land_branch}}:refs/heads/{{wave.land_branch}}" || exit $?;
+      fi
+
+  # the wave run only, without the base lock: wait for GitHub Actions checks on the pushed HEAD
+  # commit and print the tail of failed run logs so `repair-base` sees the CI failure
+  ci-wait:
+    type: exec
+    access: lane-push
+    cmd: |
+      forge="${DOP_FORGE_CMD:-gh}"
+      head_sha=$(git -C {{base.dir}} rev-parse HEAD) || exit 1
+      wait=90 interval=5
+      end=$(( $(date +%s) + wait ))
+      while :; do
+        count=$($forge run list --commit "$head_sha" --json databaseId --jq 'length' 2>/dev/null)
+        case "$count" in
+          ''|0)
+            if [ "$(date +%s)" -ge "$end" ]; then
+              echo "ci-wait: no CI runs reported for $head_sha after ${wait}s" >&2
+              break
+            fi
+            sleep "$interval"
+            ;;
+          *) break ;;
+        esac
+      done
+      $forge pr checks {{wave.land_branch}} --watch --fail-fast
+      rc=$?
+      if [ "$rc" -ne 0 ]; then
+        for rid in $($forge run list --commit "$head_sha" --json databaseId,conclusion --jq '.[] | select(.conclusion == "failure") | .databaseId' 2>/dev/null); do
+          echo "=== failed CI run $rid ===" >&2
+          $forge run view "$rid" --log-failed 2>&1 | tail -n 120 >&2
+        done
+        exit "$rc"
+      fi
+
+  # the wave run only, after CI is green: update the pull request body and mark it ready
+  wave-pr-ready:
+    type: exec
+    access: lane-push
+    cmd: >-
+      uv run --quiet python scripts/wave-pr.py ready
+      --runs-dir {{runs.dir}} --wave {{wave.id}} --branch {{wave.land_branch}}
 
   # the wave run only: closes each pull request a landed unit fetched, at the head its unit pinned,
   # naming the wave's pull request, and deletes its branch on origin (a same-repository branch only;
@@ -319,41 +327,6 @@ modules:
     access: base-write
     lock: base
     cmd: "git -C {{base.dir}} merge --ff-only {{lane.branch}}"
-
-  # after the merge: whether `base-gate` is due, which is in the wave run only and unless {{base.dir}}
-  # holds exactly the tree `wave/gate` checked. It is due without a recorded tree, with another tree
-  # and with uncommitted or untracked files in {{base.dir}}
-  base-tree:
-    type: exec
-    access: read-only
-    cmd: |
-      export GIT_OPTIONAL_LOCKS=0
-      wave={{wave.id}} gated={{gate.tree}} due=false
-      if [ {{run.id}} = "$wave" ]; then
-        tree=$(git -C {{base.dir}} rev-parse 'HEAD^{tree}') || exit 1
-        changes=$(git -C {{base.dir}} status --porcelain) || exit 1
-        if [ "$gated" != "$tree" ] || [ -n "$changes" ]; then due=true; fi
-      fi
-      printf '\n```json\n{"gate.base_due": %s}\n```\n' "$due"
-    outputs: [gate.base_due]
-
-  # the gate where the merge landed: {{base.dir}} as it is, ignored files and uncommitted
-  # edits included; holds the base lock so no other lane merges meanwhile, writes no cache (mypy
-  # writes its cache to /dev/null, the docs site builds from a temporary copy because zensical writes
-  # site/ and .cache/ beside its config) and does not re-resolve the lock file (base-write: `uv run`
-  # may sync that checkout's virtualenv)
-  base-gate:
-    type: exec
-    access: base-write
-    lock: base
-    cmd: >-
-      cd {{base.dir}} && export PYTHONDONTWRITEBYTECODE=1
-      && uv run --frozen --quiet pytest -q -p no:cacheprovider
-      && uv run --frozen --quiet ruff check --no-cache conftest.py src tests packages examples
-      && uv run --frozen --quiet mypy --cache-dir=/dev/null
-      && t=$(mktemp -d) && cp -r zensical.toml README.md CONTRIBUTING.md docs src "$t"
-      && (cd "$t" && uv run --frozen --quiet --project {{base.dir}} --group docs zensical build --strict);
-      s=$?; rm -rf "$t"; exit $s
 
   # repairs a red base in the lane: right after the ff-only merge the lane branch is the base commit
   # (a module name shadows a flow name in `call`, so the agent and its flow are named apart)
@@ -408,9 +381,6 @@ flows:
       intake: live
       concurrency: 1
       run: unit
-    - id: gate
-      use: wave-gate
-      when: "lanes.landed"
 
   unit:
     - use: classify
@@ -490,17 +460,14 @@ flows:
     - use: base-clean                       # the merge refuses to overwrite uncommitted edits in the base
     - use: merge
       on_fail: { goto: rebase, max: 3 }     # the base moved since the rebase
-    - use: base-tree
-    - use: base-gate
-      # runs on the integration branch's worktree when the wave lands, not when a unit lands on the wave
-      # lane, and not when that worktree holds the tree `wave/gate` passed on (the rebase moved nothing)
-      when: "gate.base_due"
-      # a red base is repaired in the lane, merged again and gated again
-      # when the repair fails or runs out, that checkout itself is likely at fault (uncommitted or
-      # host-only state no lane can change): the run parks here, and once the base is fixed
-      # `dop resume` gates it again
+    - use: wave-pr-draft
+      when: "run.id == wave.id"
+    - use: ci-wait
+      when: "run.id == wave.id"
+      # a red CI check is repaired in the lane, merged again, pushed and checked again;
+      # when the repair fails or runs out, the run parks here until `dop resume` checks it again
       on_fail: { call: repair-base, then: base-clean, max: 2, park: true }
-    - use: wave-pr
+    - use: wave-pr-ready
       when: "run.id == wave.id"
     - use: close-prs
       when: "run.id == wave.id"
