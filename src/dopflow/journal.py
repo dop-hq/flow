@@ -348,6 +348,16 @@ class PoolUnitMovedEvent(_BaseEvent):
     """The waiting units' start order after the move."""
 
 
+class WaveUpdatedEvent(_BaseEvent):
+    """An operator had a running wave take the policy or the prompt files as they are now
+    (`dop wave update`)."""
+
+    event: Literal["wave_updated"] = "wave_updated"
+    policy: bool
+    prompts: bool
+    changes: list[str] = Field(default_factory=list)
+
+
 class PoolStoppingEvent(_BaseEvent):
     """A running pool starts no further unit because an operator asked the wave to stop softly
     (`dop stop`, the first Ctrl-C), or starts units again (`stopping` false) after `dop stop --undo`."""
@@ -1377,6 +1387,7 @@ JournalEvent = Annotated[
     | PoolUnitAddedEvent
     | PoolUnitDroppedEvent
     | PoolUnitMovedEvent
+    | WaveUpdatedEvent
     | PoolStoppingEvent
     | UnitRunStartedEvent
     | UnitRunEndedEvent
@@ -1724,6 +1735,9 @@ def format_event(
             what = f"{ev.node_id} moved {ev.unit} {ev.direction}"
             if ev.order:
                 what += f" · order {', '.join(ev.order)}"
+        case WaveUpdatedEvent():
+            took = " and ".join(n for n, on in (("policy", ev.policy), ("prompts", ev.prompts)) if on)
+            what = f"wave took the {took} as it is now: {'; '.join(ev.changes) or 'nothing changed'}"
         case PoolStoppingEvent():
             what = f"{ev.node_id} {'starts no further unit (dop stop)' if ev.stopping else 'starts units again'}"
         case UnitRunStartedEvent():

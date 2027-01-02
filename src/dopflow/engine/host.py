@@ -61,6 +61,7 @@ class EngineHost:
         rules: Rules
         workflow_dir: Path
         router: PolicyRouter | None
+        policy_path: Path | None
         tasks: TaskProvider | None
         workspace: WorkspaceProvider | None
         harness_factory: HarnessFactory

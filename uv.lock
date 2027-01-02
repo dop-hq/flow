@@ -175,6 +175,8 @@ all = [
     { name = "dopflow-claude" },
     { name = "dopflow-dir" },
     { name = "dopflow-git-worktree" },
+    { name = "dopflow-pm" },
+    { name = "dopflow-pr-live" },
     { name = "dopflow-yaml" },
 ]
 backlog-md = [
@@ -234,7 +236,9 @@ requires-dist = [
     { name = "dopflow-dir", marker = "extra == 'dir'", editable = "packages/dopflow-dir" },
     { name = "dopflow-git-worktree", marker = "extra == 'all'", editable = "packages/dopflow-git-worktree" },
     { name = "dopflow-git-worktree", marker = "extra == 'git-worktree'", editable = "packages/dopflow-git-worktree" },
+    { name = "dopflow-pm", marker = "extra == 'all'", editable = "packages/dopflow-pm" },
     { name = "dopflow-pm", marker = "extra == 'pm'", editable = "packages/dopflow-pm" },
+    { name = "dopflow-pr-live", marker = "extra == 'all'", editable = "packages/dopflow-pr-live" },
     { name = "dopflow-pr-live", marker = "extra == 'pr-live'", editable = "packages/dopflow-pr-live" },
     { name = "dopflow-yaml", editable = "packages/dopflow-yaml" },
     { name = "dopflow-yaml", marker = "extra == 'all'", editable = "packages/dopflow-yaml" },

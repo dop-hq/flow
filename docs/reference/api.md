@@ -108,6 +108,7 @@ Import each of them from `dopflow.plugin`, never from the module that defines it
         - ModuleRouteRead
         - TierRouteRead
         - AccountRouteRead
+        - AfterRouteRead
 
 ::: dopflow.journal
     options:

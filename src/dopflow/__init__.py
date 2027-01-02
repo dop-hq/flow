@@ -1,3 +1,3 @@
-"""dopflow — Deterministic Orchestration Pipeline for coding agents."""
+"""dopflow — workflow orchestrator for the Deterministic Orchestration Platform (dop)."""
 
 __version__ = "0.1.0"

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "dopflow"
 version = "0.1.0"
-description = "Deterministic Orchestration Pipeline for coding agents"
+description = "Workflow orchestrator for the Deterministic Orchestration Platform (dop)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -36,6 +36,8 @@ all = [
     "dopflow-backlog-md",
     "dopflow-git-worktree",
     "dopflow-dir",
+    "dopflow-pm",
+    "dopflow-pr-live",
 ]
 
 [dependency-groups]

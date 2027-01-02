@@ -107,6 +107,11 @@ modules:
 
   gate:
     type: exec
+    retry_on_exit:
+      codes: [76, 78]
+      max: 2
+      wait_seconds: 60
+    park_on_exit: 79
     # `exec` leaves `dop-burst` leading the node's process group, so a cancel gives it the grace
     # period to end the checks, which run in a session of their own
     cmd: exec sh scripts/gate.sh
