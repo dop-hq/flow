@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -214,6 +215,31 @@ def _with_stop_at(spec: PolicySpec, override: RouteOverride | None) -> PolicySpe
     return spec.model_copy(update={"accounts": accounts})
 
 
+_BUILT_AT_START = ("enforcement", "notifiers", "paths")
+"""Policy sections a run builds its providers from when it starts."""
+
+
+def policy_changes(old: PolicySpec, new: PolicySpec) -> list[str]:
+    """One line per value that differs between the two policies: `<key>: <old> -> <new>`."""
+
+    def flat(value: object, key: str) -> Iterator[tuple[str, object]]:
+        if isinstance(value, dict) and value:
+            for name, item in value.items():
+                yield from flat(item, f"{key}.{name}" if key else str(name))
+        else:
+            yield key, value
+
+    before, after = (dict(flat(p.model_dump(mode="json", exclude={"source"}), "")) for p in (old, new))
+    lines = []
+    for key in sorted(before.keys() | after.keys()):
+        if before.get(key) == after.get(key):
+            continue
+        shown = [json.dumps(side[key]) if key in side else "unset" for side in (before, after)]
+        late = " (takes effect at the next dop resume)" if key.split(".")[0] in _BUILT_AT_START else ""
+        lines.append(f"{key}: {shown[0]} -> {shown[1]}{late}")
+    return lines
+
+
 class PolicyRouter:
     """Stateful internal router driven by `PolicySpec`."""
 
@@ -228,6 +254,7 @@ class PolicyRouter:
         route_override: RouteOverride | None = None,
     ) -> None:
         self.spec = _with_stop_at(spec, route_override)
+        self._policy = spec  # as the file states it, before `--stop-at`
         # `--prefer` and `--route`: replace the policy's routes and preference for the first choice
         # of an account in this run, a session that has an account never reads them;
         # `--allow-harness`: lets the routes take the opt_in accounts of those harnesses;
@@ -243,6 +270,27 @@ class PolicyRouter:
         self._slots = slots.machine_slots()
         self._held: dict[str, list[tuple[LockHolder | None, slots.Slot]]] = {}
         self._poller: asyncio.Task[None] | None = None  # wakes the waiters for slots others can free
+
+    def update_policy(self, spec: PolicySpec) -> list[str]:
+        """Route by `spec` from now on, the run's CLI overrides still over it, and return each value
+        that changed. Sessions that run keep their account and slot.
+
+        Raises:
+            ValueError: `spec` drops an account of the run or moves it to another harness, which a
+                session of the run may hold.
+        """
+        for name, account in self.spec.accounts.items():
+            new = spec.accounts.get(name)
+            if new is None or new.harness != account.harness:
+                what = "is gone" if new is None else f"moves to harness '{new.harness}'"
+                raise ValueError(f"account '{name}' {what}; stop the wave and dop resume it to take that")
+        changes = policy_changes(self._policy, spec)
+        self._policy = spec
+        self.spec = _with_stop_at(spec, self.route_override)
+        for name in spec.accounts:
+            self._state.setdefault(name, _AccountRuntimeState())
+        self._wake()
+        return changes
 
     def routes_automatically(self, account: AccountSpec) -> bool:
         """Whether an automatic route may take `account`: every account but an `opt_in` one whose

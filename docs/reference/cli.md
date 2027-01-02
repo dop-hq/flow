@@ -404,6 +404,19 @@ dop wave add [OPTIONS] {task_id}
 - `--repo`: Repository root
 - `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
+### `dop wave update`
+
+Have the running wave take the policy or the prompt files as they are now; running sessions go on. A wave keeps both as they were at its start until then.
+
+```text
+dop wave update [OPTIONS]
+```
+
+- `--policy`: Take the wave's policy file as it is now
+- `--prompts`: Take the workflow's prompt files as they are now
+- `--repo`: Repository root
+- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+
 ### `dop wave refresh`
 
 Take what the intake admits now into the running pool: new units, new tasks of landed units, and parked or otherwise not landed units whose task passes the intake again.

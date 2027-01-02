@@ -780,6 +780,7 @@ A running pool changes through [`intake: live`](workflow.md#live-intake) and thr
 The pool reads the board again for `add` and `refresh`, so a task you changed on the board during the wave counts as it is now.
 Every command refuses with exit code 1 when no wave runs, before a pool starts, or after the pool has ended.
 
+- `dop wave update --policy`, `--prompts` or both has the running wave take the [policy or the prompt files](#taking-a-changed-policy-or-prompt) as they are now.
 - `dop wave add <task>` adds the unit holding `<task>` to the running pool; the intake must admit `<task>`, and `--workflow` defaults to the running wave's workflow file.
   The pool re-checks the intake and journals `pool_unit_added` (`node_id`, `unit`, `unit_tasks`, `titles`, and `source` as `add`, `refresh` or `intake`) in the wave journal.
 - `dop wave refresh` loads once, now, what [`intake: live`](workflow.md#live-intake) loads by itself, also into a pool with `intake: fixed`, and journals `pool_unit_added` for each unit.
@@ -797,6 +798,21 @@ A command the pool cannot apply, such as one whose board read fails, is logged a
 After 5 failed tries the pool rejects it, with the error as `reason` in `wave_commands.jsonl`.
 
 `dop status` reflects added, dropped and moved units from the wave journal, and `dop resume` replays them so a resumed pool keeps the same units and start order.
+
+## Taking a changed policy or prompt
+
+A wave keeps the policy and the prompt files it started with, so an edit made while it runs does not reach it by itself.
+`dop wave update` takes the new state into the running wave, at any step of it; sessions that run go on undisturbed, and the command prints each value or prompt file that changed and journals `wave_updated`.
+
+- `--policy` reads the wave's policy file again.
+  The router chooses by the new accounts, limits and routes from then on, and `--stop-at`, `--route` and `--prefer` of the run still hold over it.
+  A unit parked on a limit comes back with `dop wave refresh`, and a session that already waits for a reset waits it out.
+  `enforcement`, `notifiers` and `paths` take effect at the next `dop resume`.
+- `--prompts` reads the prompt files below the workflow's directories again, for every step that starts afterwards.
+  A file a module reads from its lane (`prompt_source: lane`) is read as the lane holds it at any time.
+
+A policy that does not load, does not fit the workflow, drops an account or moves one to another harness is refused with the reason, and the wave takes nothing of that call.
+The workflow file itself is not taken: `dop stop --now` and `dop resume` read it again.
 
 ## dop tail
 

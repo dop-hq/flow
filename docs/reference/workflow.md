@@ -734,6 +734,7 @@ A runner adapter that cannot pass such a prompt fails the node with an error tha
 A module's prompt file is read from the workflow directory, which no node's agent writes, so an agent cannot change the instructions of a later node.
 `prompt_source: lane` on a module reads the lane worktree first, for a task that changes the prompts themselves.
 `dop plan` shows the source per module.
+A wave reads the files of the workflow directory as they were at its start until [`dop wave update --prompts`](runs.md#taking-a-changed-policy-or-prompt) takes their new state.
 
 A module may name a second template, `resume_prompt`, for a session that continues:
 

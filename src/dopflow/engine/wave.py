@@ -101,6 +101,7 @@ from dopflow.journal import (
     UnitRunEndedEvent,
     UnitRunParkedEvent,
     UnitRunStartedEvent,
+    WaveUpdatedEvent,
     carried_to_wave_lane,
     existing_lane_tasks,
     extends_run_file,
@@ -126,6 +127,7 @@ from dopflow.journal import (
 from dopflow.moves import moves_stamp, open_moves, spend_move, stale_moves
 from dopflow.ownership import OwnedElsewhere, Ownership, run_lock, runs_dir_lock
 from dopflow.processes import process_identity
+from dopflow.prompt_files import frozen_prompts, snapshot_prompts
 from dopflow.protocols import RouteRequest, Task, Workspace
 from dopflow.routing import accounts_cap
 from dopflow.rules import (
@@ -136,9 +138,9 @@ from dopflow.rules import (
     pool_start_order,
     select_tasks,
 )
-from dopflow.schema import StepSpec
+from dopflow.schema import StepSpec, load_policy
 from dopflow.stops import stop_requested
-from dopflow.validation import all_prompt_texts
+from dopflow.validation import all_prompt_texts, validate_policy
 from dopflow.wave_commands import (
     POOL_COMMANDS,
     WaveAddCommand,
@@ -146,8 +148,12 @@ from dopflow.wave_commands import (
     WaveDropCommand,
     WaveMoveCommand,
     WaveRefreshCommand,
+    WaveUpdateCommand,
+    WaveUpdateDone,
+    append_wave_update,
     mark_wave_command_done,
     open_wave_commands,
+    open_wave_updates,
     stopped_task,
     units_to_load,
     units_to_take_back,
@@ -451,6 +457,48 @@ class WaveMixin(EngineHost):
         return listen
 
     # -------------------------------------------------------------- start
+
+    def _snapshot_wave_prompts(self) -> dict[Path, str]:
+        modules = self.workflow.modules.values()
+        refs = [ref for mod in modules for ref in (mod.prompt, mod.resume_prompt) if ref]
+        return snapshot_prompts(refs, self.workflow.prompt_dirs(self.workflow_dir))
+
+    async def _serve_updates(self, journal: EventJournal, held: dict[Path, str]) -> None:
+        """Apply each `dop wave update` of this wave run until cancelled."""
+        while True:
+            try:
+                for command in open_wave_updates(journal.run_dir):
+                    self._apply_update(command, journal, held)
+            except Exception as exc:  # noqa: BLE001 - an unreadable command never fails the run
+                log.warning("cannot serve wave updates of %s: %s", journal.run_id, exc)
+            await asyncio.sleep(self.wave_poll_s)
+
+    def _apply_update(self, command: WaveUpdateCommand, journal: EventJournal, held: dict[Path, str]) -> None:
+        """Take what `command` asks for, all of it or nothing, and answer it."""
+        changes: list[str] = []
+        try:
+            if command.policy:
+                if self.router is None or self.policy_path is None:
+                    raise ValueError("this wave routes by no policy file")
+                source = self.policy_path.read_bytes()
+                spec = load_policy(self.policy_path)
+                if errors := validate_policy(self.workflow, spec).errors:
+                    raise ValueError("; ".join(errors))
+                changes += self.router.update_policy(spec)
+                self.policy_source = spec.source or source
+            if command.prompts:
+                now = self._snapshot_wave_prompts()
+                for file in sorted(held.keys() | now.keys()):
+                    if held.get(file) != now.get(file):
+                        how = "added" if file not in held else "removed" if file not in now else "changed"
+                        changes.append(f"prompt {file}: {how}")
+                held.clear()
+                held.update(now)
+        except Exception as exc:  # noqa: BLE001 - the command reports why; the wave goes on as it was
+            append_wave_update(journal.run_dir, WaveUpdateDone(id=command.id, reason=str(exc)))
+            return
+        journal.append(WaveUpdatedEvent(policy=command.policy, prompts=command.prompts, changes=changes))
+        append_wave_update(journal.run_dir, WaveUpdateDone(id=command.id, changes=changes))
 
     def refuse_wave(self) -> None:
         """Raise `WaveRefused` when this workflow's wave cannot start in the runs directory."""
@@ -788,7 +836,11 @@ class WaveMixin(EngineHost):
         land = self.workflow.scheduler.land if self.land else None
         landed = False
         land_skipped: str | None = None
+        # held until `dop wave update --prompts`; the tasks the wave creates from here on read the same
+        held = self._snapshot_wave_prompts()
+        frozen = frozen_prompts.set(held)
         refresher = asyncio.create_task(state_file.keep_current(self.wave_state_refresh_s))
+        updater = asyncio.create_task(self._serve_updates(journal, held))
         try:
             for flow_name in (self.workflow.entry, *([land] if land else [])):
                 if flow_name == land and not (wave.landed or wave.landed_tasks):
@@ -836,6 +888,8 @@ class WaveMixin(EngineHost):
             raise
         finally:
             refresher.cancel()
+            updater.cancel()
+            frozen_prompts.reset(frozen)
         self._settle_loop_ends(run)
         if parked is not None:
             state_file.write(stopped=True, stop_reason=str(parked))

@@ -20,7 +20,7 @@ from dopflow.engine.host import EngineHost
 from dopflow.engine.run_files import _lane_readable
 from dopflow.journal import EventJournal, attempt_ref
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
-from dopflow.prompt_files import PLACEHOLDER, prompt_files
+from dopflow.prompt_files import PLACEHOLDER, prompt_files, read_prompt_text
 from dopflow.protocols import ChecklistItem, Task, Workspace
 from dopflow.rulings import rulings
 from dopflow.schema import ENGINE_DEFINED_OUTPUTS, TASK_CONTEXT_NAMES, ModuleSpec
@@ -87,7 +87,7 @@ def _first_prompt(value: str, bases: Sequence[Path], template: str) -> tuple[Pat
     """The first file `value` names below `bases`, with its text."""
     try:
         file = next(prompt_files(value, bases, template=template), None)
-        return None if file is None else (file, file.read_text(encoding="utf-8"))
+        return None if file is None else (file, read_prompt_text(file))
     except UnicodeDecodeError:
         raise PromptFileError(f"prompt file {file} is not valid UTF-8", str(file)) from None
     except OSError as exc:
@@ -104,7 +104,7 @@ def _readable_prompt(value: str, dirs: Sequence[Path], template: str) -> tuple[P
         with contextlib.suppress(OSError):
             for file in prompt_files(value, group, template=template):
                 with contextlib.suppress(OSError, UnicodeDecodeError):
-                    return file, file.read_text(encoding="utf-8")
+                    return file, read_prompt_text(file)
     return None
 
 
@@ -710,7 +710,7 @@ class ContextMixin(EngineHost):
                 with contextlib.suppress(OSError):
                     for file in prompt_files(rendered_ref, bases, template=ref):
                         with contextlib.suppress(OSError, UnicodeDecodeError):
-                            texts.append(file.read_text(encoding="utf-8"))
+                            texts.append(read_prompt_text(file))
         return texts
 
     def _snapshot_modules(self, ctx: dict[str, Any], cwd: Path) -> set[str]:

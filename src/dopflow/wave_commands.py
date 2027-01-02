@@ -80,7 +80,7 @@ class WaveRefreshCommand(BaseModel):
 # what a running pool understands, published in `scheduler.json`: a CLI newer than the scheduler
 # process must not append a command that process cannot parse. `load` says its `refresh` also takes
 # in units the pool has not held
-POOL_COMMANDS = ("add", "drop", "move", "refresh", "load")
+POOL_COMMANDS = ("add", "drop", "move", "refresh", "load", "update")
 
 WaveCommand = WaveAddCommand | WaveDropCommand | WaveMoveCommand | WaveRefreshCommand
 WaveCommandEntry = Annotated[
@@ -192,3 +192,51 @@ def wave_commands_stamp(run_dir: Path) -> int:
     """Size of the wave commands file, which grows with every command; 0 when there is none."""
     path = wave_commands_path(run_dir)
     return path.stat().st_size if path.exists() else 0
+
+
+# `dop wave update` has its own file: the wave run applies it at any step, not only while a pool runs
+WAVE_UPDATES_FILE = "wave_updates.jsonl"
+
+
+class WaveUpdateCommand(BaseModel):
+    """Take the policy, the prompt files, or both as they are now into the running wave."""
+
+    event: Literal["wave_update"] = "wave_update"
+    id: str = Field(default_factory=_new_cmd_id)
+    ts: str = Field(default_factory=utc_now_iso)
+    policy: bool = False
+    prompts: bool = False
+
+
+class WaveUpdateDone(BaseModel):
+    """The running wave handled update `id`: what changed, or why it took nothing (`reason`)."""
+
+    event: Literal["wave_update_done"] = "wave_update_done"
+    id: str
+    ts: str = Field(default_factory=utc_now_iso)
+    changes: list[str] = Field(default_factory=list)
+    reason: str | None = None
+
+
+_UPDATES: TypeAdapter[WaveUpdateCommand | WaveUpdateDone] = TypeAdapter(
+    Annotated[WaveUpdateCommand | WaveUpdateDone, Field(discriminator="event")]
+)
+
+
+def append_wave_update(run_dir: Path, entry: WaveUpdateCommand | WaveUpdateDone) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    append_line(run_dir / WAVE_UPDATES_FILE, entry.model_dump_json())
+
+
+def read_wave_updates(run_dir: Path) -> list[WaveUpdateCommand | WaveUpdateDone]:
+    path = run_dir / WAVE_UPDATES_FILE
+    if not path.exists():
+        return []
+    return [_UPDATES.validate_python(payload) for payload in read_records(path)]
+
+
+def open_wave_updates(run_dir: Path) -> list[WaveUpdateCommand]:
+    """Updates in `run_dir` that have no `wave_update_done` entry yet, in arrival order."""
+    entries = read_wave_updates(run_dir)
+    done = {e.id for e in entries if isinstance(e, WaveUpdateDone)}
+    return [e for e in entries if isinstance(e, WaveUpdateCommand) and e.id not in done]

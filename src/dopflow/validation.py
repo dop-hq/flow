@@ -16,7 +16,7 @@ from dopflow.harnesses import adapter_for, available_harnesses
 from dopflow.outputs import DEPRECATED_OUTPUTS, output_aliases
 from dopflow.paths import runtime_suffixes
 from dopflow.plugins import missing_provider_message
-from dopflow.prompt_files import prompt_files
+from dopflow.prompt_files import prompt_files, read_prompt_text
 from dopflow.schema import (
     ALL_ROUTES,
     ENGINE_DEFINED_OUTPUTS,
@@ -177,7 +177,7 @@ def prompt_text(mod: ModuleSpec, prompt_dirs: Sequence[Path]) -> str | None:
     if not mod.prompt:
         return None
     file = next(prompt_files(mod.prompt, prompt_dirs, template=mod.prompt), None)
-    return mod.prompt if file is None else file.read_text(encoding="utf-8")
+    return mod.prompt if file is None else read_prompt_text(file)
 
 
 def _reads(names: set[str], key: str) -> bool:
