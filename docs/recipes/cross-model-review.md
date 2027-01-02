@@ -8,9 +8,9 @@ flowchart LR
     A["implement account (or task label impl-model:...)"] --> B{"review.after match?"}
     B -- yes --> C["branch accounts"]
     B -- no --> D["default review accounts"]
-    C --> E{"any free?"}
+    C --> E{"any with quota left?"}
     D --> E
-    E -- yes --> F["run review on free account"]
+    E -- yes --> F["run review on one of them, waiting for a slot while they are busy"]
     E -- no --> G["branch / route fallback + route_fallback warning"]
 ```
 
