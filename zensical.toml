@@ -19,6 +19,7 @@ nav = [
     "reference/scheduler.md",
     "reference/pr-live.md",
     "reference/policy.md",
+    "reference/projects.md",
     "reference/format.md",
     "reference/cli.md",
     "reference/shell-completion.md",

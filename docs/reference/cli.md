@@ -85,6 +85,19 @@ dop paths [OPTIONS]
 - `--policy, -p`: Path to policy.yaml (read for paths)
 - `--json`: Print the paths as a JSON object
 
+## `dop projects`
+
+List or validate the machine's project list (`~/.config/dop/projects.toml`). Reads the file and verifies that every named folder and workflow file exists and no project, repository or task prefix is named twice; writes nothing.
+
+```text
+dop projects [OPTIONS]
+```
+
+- `--file, -f`: Path to projects.toml (default: $DOP_PROJECTS or ~/.config/dop/projects.toml)
+- `--names`: Print the project names as a JSON list (for a console's [switch].command)
+- `--json`: Print the resolved projects catalog as JSON
+- `--check`: Validate projects.toml, print a summary, and exit
+
 ## `dop diagram`
 
 Render a workflow.yaml to Mermaid or a self-contained HTML preview.

@@ -910,6 +910,50 @@ def paths_command(
         typer.echo(f"{key}: {value}")
 
 
+@app.command("projects")
+def projects_command(
+    file: Annotated[
+        Path | None,
+        typer.Option("--file", "-f", help="Path to projects.toml (default: $DOP_PROJECTS or ~/.config/dop/projects.toml)"),
+    ] = None,
+    names: Annotated[
+        bool,
+        typer.Option("--names", help="Print the project names as a JSON list (for a console's [switch].command)"),
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the resolved projects catalog as JSON")] = False,
+    check: Annotated[bool, typer.Option("--check", help="Validate projects.toml, print a summary, and exit")] = False,
+) -> None:
+    """List or validate the machine's project list (`~/.config/dop/projects.toml`).
+
+    Reads the file and verifies that every named folder and workflow file exists and no project,
+    repository or task prefix is named twice; writes nothing."""
+    from dopflow.projects import ProjectsError, load_projects
+
+    if names and as_json:
+        err_console.print("[red]error:[/red] use either --names or --json, not both", soft_wrap=True)
+        raise typer.Exit(code=2)
+
+    try:
+        catalog = load_projects(file)
+    except ProjectsError as exc:
+        err_console.print(escape(str(exc)), soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+
+    if names:
+        typer.echo(json.dumps(list(catalog.names()), ensure_ascii=False))
+        return
+    if as_json:
+        typer.echo(json.dumps(catalog.to_dict(), ensure_ascii=False, indent=2))
+        return
+    if check:
+        typer.echo(f"{catalog.path}: ok · {len(catalog.projects)} projects ({', '.join(catalog.names())})")
+        return
+    for project in catalog.projects:
+        repos = ", ".join(r.name for r in project.repos)
+        boards = ", ".join(b.prefix for b in project.boards) or "-"
+        typer.echo(f"{project.name}: repos [{repos}] · boards [{boards}] · runs {len(project.runs_dirs())} · lanes {len(project.lane_dirs())}")
+
+
 @app.command()
 def diagram(
     workflow: Annotated[
