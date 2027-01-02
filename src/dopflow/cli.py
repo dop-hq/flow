@@ -3317,6 +3317,55 @@ def wave_add(
     )
 
 
+@wave_app.command("update")
+def wave_update(
+    policy: Annotated[bool, typer.Option("--policy", help="Take the wave's policy file as it is now")] = False,
+    prompts: Annotated[bool, typer.Option("--prompts", help="Take the workflow's prompt files as they are now")] = False,
+    repo: Annotated[Path, typer.Option("--repo", help="Repository root")] = Path("."),
+    runs_dir: Annotated[
+        Path | None, typer.Option("--runs-dir", help=RUNS_DIR_HELP)
+    ] = None,
+) -> None:
+    """Have the running wave take the policy or the prompt files as they are now; running sessions
+    go on. A wave keeps both as they were at its start until then."""
+    from dopflow.journal import read_state, scheduler_alive
+    from dopflow.wave_commands import (
+        WaveUpdateCommand,
+        WaveUpdateDone,
+        append_wave_update,
+        read_wave_updates,
+    )
+
+    try:
+        if not policy and not prompts:
+            raise ValueError("name what to take: --policy, --prompts or both")
+        runs_dir = _default_runs_dir(runs_dir, repo=repo)
+        sched = read_state(runs_dir)
+        if sched is None or not scheduler_alive(sched) or not sched.get("wave"):
+            raise ValueError(f"no wave is running on {runs_dir}")
+        if "update" not in (sched.get("wave_commands") or []):
+            raise ValueError(f"the scheduler of wave {sched['wave']} (pid {sched.get('pid')}) predates wave update")
+        run_dir = runs_dir / str(sched["wave"])
+        command = WaveUpdateCommand(policy=policy, prompts=prompts)
+        append_wave_update(run_dir, command)
+        done = None
+        while done is None:
+            done = next(
+                (e for e in read_wave_updates(run_dir) if isinstance(e, WaveUpdateDone) and e.id == command.id), None
+            )
+            if done is None:
+                if not scheduler_alive(sched):
+                    raise ValueError(f"wave {sched['wave']} ended before it took the update")
+                time.sleep(0.1)
+        if done.reason is not None:
+            raise ValueError(done.reason)
+    except Exception as exc:
+        err_console.print(f"[red]wave update failed:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+    for change in done.changes or ["nothing changed"]:
+        console.print(change, markup=False, highlight=False, soft_wrap=True)
+
+
 @wave_app.command("refresh")
 def wave_refresh(
     workflow: Annotated[
