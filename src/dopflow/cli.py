@@ -57,7 +57,7 @@ completion.register_scripts()
 app = typer.Typer(
     name="dop",
     cls=completion.CompletionGroup,
-    help="dopflow — Deterministic Orchestration Pipeline for coding agents.",
+    help="dopflow — workflow orchestrator for the Deterministic Orchestration Platform (dop).",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )

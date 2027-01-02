@@ -24,6 +24,7 @@ ADAPTERS = {
     ),
     "dir": ("dopflow-dir", "dopflow.workspace_providers", "dopflow_dir.workspace:DirWorkspaceProvider"),
 }
+PLUGINS = {"pm": "dopflow-pm", "pr-live": "dopflow-pr-live"}
 DEFAULT_DEPS = {"dopflow-yaml", "dopflow-dir"}
 
 
@@ -62,7 +63,7 @@ def test_dopflow_depends_on_yaml_and_dir_and_offers_all_extra() -> None:
     deps = {_dep_name(d) for d in project["dependencies"]}
     assert DEFAULT_DEPS <= deps
     all_extra = project["optional-dependencies"]["all"]
-    assert set(all_extra) == {dist for dist, _, _ in ADAPTERS.values()}
+    assert set(all_extra) == {dist for dist, _, _ in ADAPTERS.values()} | set(PLUGINS.values())
 
 
 @pytest.mark.parametrize("extra", ADAPTERS)

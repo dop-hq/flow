@@ -1,6 +1,6 @@
 # dopflow (`dop`)
 
-**Deterministic Orchestration Pipeline** for coding agents.
+**Workflow orchestrator for the Deterministic Orchestration Platform (`dop`).**
 
 > Deterministic orchestration for nondeterministic colleagues.
 
