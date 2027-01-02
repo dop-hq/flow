@@ -54,8 +54,8 @@ accounts:
       repair: claude-sonnet-5-5-medium
       commit: claude-sonnet-5-5-low
 
-# a route is a list of accounts (policy.prefer applies) or {accounts, prefer}; prefer chooses among
-# the free accounts: order, least-busy, least-headroom or most-headroom
+# a route is a list of accounts (policy.prefer applies) or {accounts, prefer, on_busy}; prefer chooses
+# among the accounts with quota left: order, least-busy, least-headroom or most-headroom
 routes:
   "task:mechanical": { accounts: [agy-gemini, claude-sub, agy-claude], prefer: least-headroom }
   "task:standard": [agy-gemini, claude-sub, agy-claude]
@@ -94,6 +94,8 @@ locks:
 
 policy:
   prefer: least-busy
+  # a preferred account with quota left has no free slot: wait for one, or fallback to the next account
+  on_busy: wait
   wait_for_reset_up_to_min: 20
 
 # access-level enforcement on this machine; `none` enforces nothing (dop plan shows it per node)

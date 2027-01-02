@@ -150,14 +150,16 @@ def findings_path(
     *,
     repo: Path | None = None,
     policy_path: Path | None = None,
+    project: str | None = None,
 ) -> Path:
-    """The findings JSONL path: `explicit`, else `$DOP_FINDINGS`, else `paths.findings` of policy."""
+    """The findings JSONL path: `explicit`, else `$DOP_FINDINGS`, else the project entry's findings file,
+    else `paths.findings` of policy."""
     if explicit is not None:
         return explicit.expanduser()
     env_value = os.environ.get(FINDINGS_ENV)
     if env_value:
         return Path(env_value).expanduser()
-    return resolve_findings_path(repo if repo is not None else Path.cwd(), policy_path)
+    return resolve_findings_path(repo if repo is not None else Path.cwd(), policy_path, project=project)
 
 
 def normalize_file(file: str | None) -> str:

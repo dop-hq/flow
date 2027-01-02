@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import json
 import os
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from dopflow.engine import ResumePlanItem, WaveOutcome
     from dopflow.feedback import FeedbackFile, SessionStatsRef
     from dopflow.journal import EventJournal, JournalEvent, PoolPass
+    from dopflow.projects import ResolvedProject
     from dopflow.protocols import Notifier, SandboxProvider, Task, TaskProvider, WorkspaceProvider
     from dopflow.routing import PolicyRouter
     from dopflow.rules import IntakeFilter, Rules
@@ -97,9 +99,85 @@ DOP_COMMANDS_GROUP = "dop.commands"
 DEFAULT_POLICY_PATH = Path.home() / ".config" / "dop" / "policy.yaml"
 LEGACY_POLICY_PATH = Path.home() / ".config" / "dopflow" / "policy.yaml"
 RUNS_DIR_HELP = (
-    "Directory containing run event journals (default: paths.runs of the policy, "
-    "{repo}/.dopflow/runs unless it sets another)"
+    "Directory containing run event journals (default: the project's runs directory in projects.toml, "
+    "else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)"
 )
+ProjectOption = Annotated[
+    str | None,
+    typer.Option("--project", help="Project name from ~/.config/dop/projects.toml (wins over current folder)"),
+]
+_cli_project: contextvars.ContextVar[str | None] = contextvars.ContextVar("dop_cli_project", default=None)
+
+
+@app.callback()
+def _root_options(project: ProjectOption = None) -> None:
+    """Common options for every dop command."""
+    _cli_project.set(project)
+
+
+def _effective_project(project: str | None = None) -> str | None:
+    return project if project is not None else _cli_project.get()
+
+
+def _resolve_cli_project(repo: Path | None = None, project: str | None = None) -> ResolvedProject | None:
+    from dopflow.projects import ProjectsError, resolve_project
+
+    try:
+        return resolve_project(repo if repo is not None else Path.cwd(), project_name=_effective_project(project))
+    except ProjectsError as exc:
+        err_console.print(f"[red]project invalid:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+
+
+def _resolve_workflow_and_repo(
+    workflow: Path | None,
+    repo: Path | None,
+    project: str | None,
+    *,
+    require_project_without_workflow: bool,
+) -> tuple[Path, Path, ResolvedProject | None]:
+    """Resolve `(workflow, repo, resolved_project)` for `dop run`, `dop plan`, and `dop resume`."""
+    explicit_project = _effective_project(project)
+    lookup_dir = repo if repo is not None else Path.cwd()
+    resolved = _resolve_cli_project(lookup_dir, explicit_project)
+
+    if resolved is not None:
+        if repo is None and explicit_project is not None:
+            effective_repo = resolved.repo.path if resolved.repo is not None else resolved.project.folder
+        else:
+            effective_repo = lookup_dir
+        if workflow is not None:
+            return workflow, effective_repo, resolved
+        if resolved.repo is not None and resolved.repo.workflow is not None:
+            return resolved.repo.workflow, effective_repo, resolved
+        with_workflows = [r.name for r in resolved.project.repos if r.workflow is not None]
+        if resolved.repo is not None:
+            where = f"repo '{resolved.repo.name}' in project '{resolved.name}'"
+        else:
+            where = f"project '{resolved.name}'"
+        hint = (
+            f"pass a workflow path, or run from one of: {', '.join(with_workflows)}"
+            if with_workflows
+            else "add `workflow = \"...\"` to projects.toml or pass a workflow path"
+        )
+        err_console.print(f"[red]no workflow configured:[/red] {escape(where)} has no workflow ({escape(hint)})", soft_wrap=True)
+        raise typer.Exit(code=1)
+
+    effective_repo = lookup_dir
+    if workflow is not None:
+        return workflow, effective_repo, None
+    from dopflow.projects import projects_path
+
+    has_projects_file = projects_path().is_file()
+    if (not require_project_without_workflow or not has_projects_file) and Path("workflow.yaml").is_file():
+        return Path("workflow.yaml"), effective_repo, None
+    err_console.print(
+        "[red]outside every listed project:[/red] no project matches this folder, so nothing starts. "
+        "Add this repository to ~/.config/dop/projects.toml, pass --project <name>, "
+        "or pass an explicit workflow path (e.g. `dop run path/to/workflow.yaml`).",
+        soft_wrap=True,
+    )
+    raise typer.Exit(code=1)
 
 
 def _policy_path(policy: Path | None) -> Path | None:
@@ -117,52 +195,93 @@ def _policy_path(policy: Path | None) -> Path | None:
     return None
 
 
-def _default_runs_dir(runs_dir: Path | None, *, repo: Path | None = None, policy: Path | None = None) -> Path:
-    """`--runs-dir` when given, else the runs directory `paths.runs` of the policy in effect sets for
-    `repo` (the current directory without one). Exits 1 when that policy cannot be read."""
+def _default_runs_dir(
+    runs_dir: Path | None,
+    *,
+    repo: Path | None = None,
+    policy: Path | None = None,
+    project: str | None = None,
+) -> Path:
+    """`--runs-dir` when given, else the runs directory from `projects.toml` (via `--project` or `repo`),
+    else `paths.runs` of the policy in effect. Exits 1 when projects.toml or policy cannot be read."""
     import yaml
 
     from dopflow.paths import resolve_runs_dir
+    from dopflow.projects import ProjectsError
+
     if runs_dir is not None:
         return runs_dir
     try:
-        return resolve_runs_dir(repo if repo is not None else Path.cwd(), _policy_path(policy))
+        return resolve_runs_dir(
+            repo if repo is not None else Path.cwd(),
+            _policy_path(policy),
+            project=_effective_project(project),
+        )
+    except ProjectsError as exc:
+        err_console.print(f"[red]project invalid:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
     except (ValueError, TypeError, yaml.YAMLError) as exc:
         err_console.print(f"[red]policy invalid:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
 
 
-def _feedback_path(flag: Path | None, *, repo: Path | None = None, policy: Path | None = None) -> Path:
-    """`--feedback` or `$DOP_FEEDBACK` when given, else the file `paths.feedback` of the policy in effect
-    sets for `repo`. Exits 1 when that policy cannot be read."""
+def _feedback_path(
+    flag: Path | None,
+    *,
+    repo: Path | None = None,
+    policy: Path | None = None,
+    project: str | None = None,
+) -> Path:
+    """`--feedback` or `$DOP_FEEDBACK` when given, else the project's feedback file or `paths.feedback`.
+    Exits 1 when projects.toml or policy cannot be read."""
     import yaml
 
     from dopflow.feedback import feedback_path
+    from dopflow.projects import ProjectsError
+
     try:
-        return feedback_path(flag, repo=repo, policy_path=_policy_path(policy))
+        return feedback_path(
+            flag, repo=repo, policy_path=_policy_path(policy), project=_effective_project(project)
+        )
+    except ProjectsError as exc:
+        err_console.print(f"[red]project invalid:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
     except (ValueError, TypeError, yaml.YAMLError) as exc:
         err_console.print(f"[red]policy invalid:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
 
 
-def _findings_path(flag: Path | None, *, repo: Path | None = None, policy: Path | None = None) -> Path:
-    """Explicit path or `$DOP_FINDINGS` when given, else `paths.findings` of the policy in effect
-    for `repo`. Exits 1 when that policy cannot be read."""
+def _findings_path(
+    flag: Path | None,
+    *,
+    repo: Path | None = None,
+    policy: Path | None = None,
+    project: str | None = None,
+) -> Path:
+    """Explicit path or `$DOP_FINDINGS` when given, else the project's findings file or `paths.findings`.
+    Exits 1 when projects.toml or policy cannot be read."""
     import yaml
 
     from dopflow.findings_store import findings_path
+    from dopflow.projects import ProjectsError
+
     try:
-        return findings_path(flag, repo=repo, policy_path=_policy_path(policy))
+        return findings_path(
+            flag, repo=repo, policy_path=_policy_path(policy), project=_effective_project(project)
+        )
+    except ProjectsError as exc:
+        err_console.print(f"[red]project invalid:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
     except (ValueError, TypeError, yaml.YAMLError) as exc:
         err_console.print(f"[red]policy invalid:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
 
 
 def _workspace_provider(repo: Path, policy: Path | None) -> WorkspaceProvider:
-    """The workspace provider for `repo`, its lanes in the directory `paths.worktrees` sets."""
+    """The workspace provider for `repo`, its lanes in the project's lanes directory or `paths.worktrees`."""
     from dopflow.paths import resolve_worktrees_dir
     from dopflow.plugins import build_workspace_provider
-    worktrees = resolve_worktrees_dir(repo, _policy_path(policy))
+    worktrees = resolve_worktrees_dir(repo, _policy_path(policy), project=_effective_project())
     return build_workspace_provider(repo.resolve(), worktrees_root=worktrees)
 
 
@@ -226,19 +345,22 @@ def _route_override(
     routes: list[str] | None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
 ) -> RouteOverride | None:
-    """The override `--prefer`, `--route`, `--allow-harness` and `--stop-at` give for this run,
+    """The override `--prefer`, `--route`, `--allow-harness`, `--stop-at` and `--on-busy` give for this run,
     checked against the policy; None without any of them. Raises ValueError for a value the policy
     does not allow, or when there is no policy to override."""
     from dopflow.schema import RouteOverride
-    if prefer is None and not routes and not allow_harnesses and not stop_at:
+    if prefer is None and not routes and not allow_harnesses and not stop_at and on_busy is None:
         return None
     if pol is None:
         raise ValueError(
-            "--prefer, --route, --allow-harness and --stop-at override policy.yaml, "
+            "--prefer, --route, --allow-harness, --stop-at and --on-busy override policy.yaml, "
             "and no policy is in effect (--policy)"
         )
-    return RouteOverride.parse(pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses, stop_at=stop_at)
+    return RouteOverride.parse(
+        pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses, stop_at=stop_at, on_busy=on_busy
+    )
 
 
 def _warn_unused_routes(wf: WorkflowSpec, pol: PolicySpec | None, override: RouteOverride | None) -> None:
@@ -885,21 +1007,28 @@ def _ignore_entries(answers: dict[str, str], root: Path) -> list[str]:
 @app.command("paths")
 def paths_command(
     repo: Annotated[Path, typer.Option("--repo", help="Repository root")] = Path("."),
+    project: ProjectOption = None,
     policy: Annotated[
         Path | None, typer.Option("--policy", "-p", help="Path to policy.yaml (read for paths)")
     ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print the paths as a JSON object")] = False,
 ) -> None:
-    """Print the places `paths:` of the policy sets for the repository, resolved: the runs, worktrees,
+    """Print the places resolved for the project or repository: the runs, worktrees,
     feedback file, findings file, evaluations, expectations, audit and audit check directories. A skill reads them here instead of naming them.
-    `$DOP_FEEDBACK` and `$DOP_FINDINGS` replace the feedback and findings files. Reads the policy; writes nothing."""
+    `$DOP_FEEDBACK` and `$DOP_FINDINGS` replace the feedback and findings files. Reads `projects.toml` and policy; writes nothing."""
     import yaml
 
     from dopflow.paths import resolve_all
+    from dopflow.projects import ProjectsError
+
+    effective_project = _effective_project(project)
     try:
-        resolved = {k: str(v) for k, v in resolve_all(repo, _policy_path(policy)).items()}
-        resolved["feedback"] = str(_feedback_path(None, repo=repo, policy=policy))
-        resolved["findings"] = str(_findings_path(None, repo=repo, policy=policy))
+        resolved = {k: str(v) for k, v in resolve_all(repo, _policy_path(policy), project=effective_project).items()}
+        resolved["feedback"] = str(_feedback_path(None, repo=repo, policy=policy, project=effective_project))
+        resolved["findings"] = str(_findings_path(None, repo=repo, policy=policy, project=effective_project))
+    except ProjectsError as exc:
+        err_console.print(f"[red]project invalid:[/red] {escape(str(exc))}", soft_wrap=True)
+        raise typer.Exit(code=1) from exc
     except (ValueError, TypeError, yaml.YAMLError) as exc:
         err_console.print(f"[red]policy invalid:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(code=1) from exc
@@ -908,6 +1037,50 @@ def paths_command(
         return
     for key, value in resolved.items():
         typer.echo(f"{key}: {value}")
+
+
+@app.command("projects")
+def projects_command(
+    file: Annotated[
+        Path | None,
+        typer.Option("--file", "-f", help="Path to projects.toml (default: $DOP_PROJECTS or ~/.config/dop/projects.toml)"),
+    ] = None,
+    names: Annotated[
+        bool,
+        typer.Option("--names", help="Print the project names as a JSON list (for a console's [switch].command)"),
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the resolved projects catalog as JSON")] = False,
+    check: Annotated[bool, typer.Option("--check", help="Validate projects.toml, print a summary, and exit")] = False,
+) -> None:
+    """List or validate the machine's project list (`~/.config/dop/projects.toml`).
+
+    Reads the file and verifies that every named folder and workflow file exists and no project,
+    repository or task prefix is named twice; writes nothing."""
+    from dopflow.projects import ProjectsError, load_projects
+
+    if names and as_json:
+        err_console.print("[red]error:[/red] use either --names or --json, not both", soft_wrap=True)
+        raise typer.Exit(code=2)
+
+    try:
+        catalog = load_projects(file)
+    except ProjectsError as exc:
+        err_console.print(escape(str(exc)), soft_wrap=True)
+        raise typer.Exit(code=1) from exc
+
+    if names:
+        typer.echo(json.dumps(list(catalog.names()), ensure_ascii=False))
+        return
+    if as_json:
+        typer.echo(json.dumps(catalog.to_dict(), ensure_ascii=False, indent=2))
+        return
+    if check:
+        typer.echo(f"{catalog.path}: ok · {len(catalog.projects)} projects ({', '.join(catalog.names())})")
+        return
+    for project in catalog.projects:
+        repos = ", ".join(r.name for r in project.repos)
+        boards = ", ".join(b.prefix for b in project.boards) or "-"
+        typer.echo(f"{project.name}: repos [{repos}] · boards [{boards}] · runs {len(project.runs_dirs())} · lanes {len(project.lane_dirs())}")
 
 
 @app.command()
@@ -997,8 +1170,8 @@ def _running(board: list[Task]) -> list[Task]:
 @app.command()
 def plan(
     workflow: Annotated[
-        Path, typer.Argument(help="Path to workflow.yaml")
-    ] = Path("workflow.yaml"),
+        Path | None, typer.Argument(help="Path to workflow.yaml (default: workflow from projects.toml for this repo)")
+    ] = None,
     policy: Annotated[
         Path | None, typer.Option("--policy", "-p", help="Path to policy.yaml")
     ] = None,
@@ -1009,8 +1182,9 @@ def plan(
         Path | None, typer.Option("--tasks", help="Path to tasks.yaml or Backlog.md root")
     ] = None,
     repo: Annotated[
-        Path, typer.Option("--repo", help="Repository root for workspace inspection")
-    ] = Path("."),
+        Path | None, typer.Option("--repo", help="Repository root for workspace inspection")
+    ] = None,
+    project: ProjectOption = None,
     harness: Annotated[
         str | None, typer.Option("--harness", help="Explicit harness override (name of an installed harness)", autocompletion=completion.harnesses)
     ] = None,
@@ -1071,6 +1245,18 @@ def plan(
             autocompletion=completion.stop_at,
         ),
     ] = None,
+    on_busy: Annotated[
+        str | None,
+        typer.Option(
+            "--on-busy",
+            help=(
+                "For this run, what every route does while a preferred account with quota left has no "
+                "free slot, in place of policy.on_busy and the routes' own: wait (for a slot) or "
+                "fallback (go on to the later accounts and the route's fallback)"
+            ),
+            autocompletion=completion.on_busy,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -1113,8 +1299,17 @@ def plan(
     from dopflow.schema import load_workflow
     from dopflow.unit_plan import describe as describe_packages
     filters = _intake_option(intake, only)
+    resolved_workflow, effective_repo, resolved_project = _resolve_workflow_and_repo(
+        workflow, repo, project, require_project_without_workflow=False
+    )
+    workflow = resolved_workflow
+    repo = effective_repo
+    effective_project = _effective_project(project)
+    _cli_project.set(effective_project)
     console.print("Preview: a simulated start, nothing runs from this command.", highlight=False, soft_wrap=True)
-    runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
+    if resolved_project is not None:
+        console.print(f"[bold]Project:[/bold] {escape(resolved_project.name)}", highlight=False, soft_wrap=True)
+    runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy, project=effective_project)
     try:
         wf = load_workflow(workflow)
         pol = _load_optional_policy(policy)
@@ -1127,7 +1322,7 @@ def plan(
         read_only = pol.enforcement.read_only if pol is not None else "lane"
         ws_provider = _workspace_provider(repo, policy)
         _load_run_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -1364,10 +1559,11 @@ def plan(
                 highlight=False,
                 soft_wrap=True,
             )
-        rtable = Table(title=f"Routes (policy.prefer: {pol.policy.prefer})")
+        rtable = Table(title=f"Routes (policy.prefer: {pol.policy.prefer}, policy.on_busy: {pol.policy.on_busy})")
         rtable.add_column("Route")
         rtable.add_column("Accounts")
         rtable.add_column("Prefer")
+        rtable.add_column("On busy")
         def _marked(name: str) -> str:
             """An opt_in account as `(opt_in)` while the run holds it back, else `(--allow-harness)`."""
             account = pol.accounts.get(name) if pol is not None else None
@@ -1387,6 +1583,7 @@ def plan(
                 escape(effective.key),
                 escape(", ".join(_marked(n) for n in effective.accounts) + fallback_text + replaced),
                 f"{effective.prefer}{source}",
+                effective.on_busy + ("" if effective.on_busy_from == "route" else f" ({effective.on_busy_from})"),
             )
         console.print(rtable)
 
@@ -1457,8 +1654,8 @@ def plan(
 @app.command()
 def run(
     workflow: Annotated[
-        Path, typer.Argument(help="Path to workflow.yaml")
-    ] = Path("workflow.yaml"),
+        Path | None, typer.Argument(help="Path to workflow.yaml (default: workflow from projects.toml for this repo)")
+    ] = None,
     policy: Annotated[
         Path | None, typer.Option("--policy", "-p", help="Path to policy.yaml")
     ] = None,
@@ -1527,6 +1724,18 @@ def run(
             autocompletion=completion.stop_at,
         ),
     ] = None,
+    on_busy: Annotated[
+        str | None,
+        typer.Option(
+            "--on-busy",
+            help=(
+                "For this run, what every route does while a preferred account with quota left has no "
+                "free slot, in place of policy.on_busy and the routes' own: wait (for a slot) or "
+                "fallback (go on to the later accounts and the route's fallback)"
+            ),
+            autocompletion=completion.on_busy,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -1568,8 +1777,9 @@ def run(
         Path | None, typer.Option("--tasks", help="Path to tasks.yaml or Backlog.md root")
     ] = None,
     repo: Annotated[
-        Path, typer.Option("--repo", help="Repository root")
-    ] = Path("."),
+        Path | None, typer.Option("--repo", help="Repository root")
+    ] = None,
+    project: ProjectOption = None,
     base_ref: Annotated[
         str,
         typer.Option(
@@ -1657,7 +1867,16 @@ def run(
     from dopflow.plugins import build_task_provider
     from dopflow.schema import load_workflow
     filters = _intake_option(intake, only)
-    runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
+    resolved_workflow, effective_repo, resolved_project = _resolve_workflow_and_repo(
+        workflow, repo, project, require_project_without_workflow=True
+    )
+    workflow = resolved_workflow
+    repo = effective_repo
+    effective_project = _effective_project(project)
+    _cli_project.set(effective_project)
+    runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy, project=effective_project)
+    if resolved_project is not None:
+        console.print(f"[bold]Project:[/bold] {escape(resolved_project.name)}", highlight=False, soft_wrap=True)
     if order is not None and not _is_wave_workflow(workflow):
         err_console.print("[red]refused:[/red] --order applies to a wave run; this workflow has no pool step")
         raise typer.Exit(code=1)
@@ -1689,9 +1908,11 @@ def run(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
+            project=effective_project,
             base_ref=base_ref,
             log=log,
             log_full=log_full,
@@ -1719,9 +1940,11 @@ def run(
                 routes=routes,
                 allow_harnesses=allow_harnesses,
                 stop_at=stop_at,
+                on_busy=on_busy,
                 runs_dir=runs_dir,
                 tasks=tasks,
                 repo=repo,
+                project=effective_project,
                 base_ref=base_ref,
                 log_full=log_full,
                 no_land=no_land,
@@ -1739,9 +1962,11 @@ def run(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
+            project=effective_project,
             base_ref=base_ref,
             log=log,
             log_full=log_full,
@@ -1762,7 +1987,7 @@ def run(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         ws_provider = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2189,6 +2414,7 @@ def _run_wave(
     runs_dir: Path,
     tasks: Path | None,
     repo: Path,
+    project: str | None = None,
     base_ref: str,
     log: bool,
     log_full: bool,
@@ -2198,6 +2424,7 @@ def _run_wave(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     accept_changes: bool = False,
     intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
@@ -2223,7 +2450,7 @@ def _run_wave(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2338,11 +2565,13 @@ def _scheduler_setup(
     policy: Path | None,
     tasks: Path | None,
     repo: Path,
+    project: str | None = None,
     harness: str | None,
     prefer: str | None = None,
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     resume_in: Path | None = None,
     wave: bool = False,
     waiting: bool = False,
@@ -2351,7 +2580,7 @@ def _scheduler_setup(
 ]:
     """Load what the scheduler needs: workflow, policy, task board, workspace, sandbox, withheld
     credentials; the harnesses it can route to (`_load_start_harnesses`); and that `--prefer`,
-    `--route` and `--allow-harness` fit the policy.
+    `--route`, `--allow-harness`, `--stop-at` and `--on-busy` fit the policy.
 
     `resume_in`, `wave` and `waiting` are those of `_load_run_workflow`, for a `dop resume`.
     A setup that fails prints `run setup failed` and exits 1.
@@ -2367,7 +2596,7 @@ def _scheduler_setup(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2387,6 +2616,7 @@ def _schedule(
     runs_dir: Path,
     tasks: Path | None,
     repo: Path,
+    project: str | None = None,
     base_ref: str,
     log: bool,
     log_full: bool = False,
@@ -2397,6 +2627,7 @@ def _schedule(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     accept_changes: bool = False,
     intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
@@ -2405,11 +2636,11 @@ def _schedule(
     from dopflow.engine import StepEngine
     from dopflow.scheduler import Scheduler, SchedulerRefused
     wf, pol, task_provider, workspace, sandbox, withheld = _scheduler_setup(
-        workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
-        allow_harnesses=allow_harnesses, stop_at=stop_at, resume_in=None if pick_new else runs_dir,
+        workflow=workflow, policy=policy, tasks=tasks, repo=repo, project=project, harness=harness, prefer=prefer, routes=routes,
+        allow_harnesses=allow_harnesses, stop_at=stop_at, on_busy=on_busy, resume_in=None if pick_new else runs_dir,
     )
     _warn_unknown_intake_keys(intake_filters, task_provider)
-    router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses, stop_at))
+    router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy))
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
@@ -2499,9 +2730,11 @@ def _start_detached(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     runs_dir: Path,
     tasks: Path | None,
     repo: Path,
+    project: str | None = None,
     base_ref: str,
     log_full: bool,
     no_land: bool,
@@ -2525,8 +2758,8 @@ def _start_detached(
     interactive_steps: list[tuple[str, str, str]] = []
     for wave in kinds if command == "resume" else (False,):
         wf, _, task_provider, *_ = _scheduler_setup(
-            workflow=workflow, policy=policy, tasks=tasks, repo=repo, harness=harness, prefer=prefer, routes=routes,
-            allow_harnesses=allow_harnesses, stop_at=stop_at, resume_in=runs_dir if command == "resume" else None,
+            workflow=workflow, policy=policy, tasks=tasks, repo=repo, project=project, harness=harness, prefer=prefer, routes=routes,
+            allow_harnesses=allow_harnesses, stop_at=stop_at, on_busy=on_busy, resume_in=runs_dir if command == "resume" else None,
             wave=wave,
             waiting=True,
         )
@@ -2567,6 +2800,8 @@ def _start_detached(
     # -P: a module name in the working directory must not shadow an installed module
     argv = [sys.executable, "-P", "-m", "dopflow", command, str(workflow.resolve())]
     argv += ["--runs-dir", str(runs_dir.resolve()), "--repo", str(repo.resolve()), "--base-ref", base_ref]
+    if project is not None:
+        argv += ["--project", project]
     argv.append("--log-full" if log_full else "--log")
     if policy is not None:
         argv += ["--policy", str(policy.resolve())]
@@ -2590,6 +2825,8 @@ def _start_detached(
         argv += ["--allow-harness", name]
     for entry in stop_at or []:
         argv += ["--stop-at", entry]
+    if on_busy is not None:
+        argv += ["--on-busy", on_busy]
     for clause in intake_filters:
         argv += ["--intake", str(clause)]
     if no_land:
@@ -2645,8 +2882,8 @@ def _await_registration(
 @app.command()
 def resume(
     workflow: Annotated[
-        Path, typer.Argument(help="Path to workflow.yaml")
-    ] = Path("workflow.yaml"),
+        Path | None, typer.Argument(help="Path to workflow.yaml (default: workflow from projects.toml for this repo)")
+    ] = None,
     policy: Annotated[
         Path | None, typer.Option("--policy", "-p", help="Path to policy.yaml")
     ] = None,
@@ -2711,6 +2948,18 @@ def resume(
             autocompletion=completion.stop_at,
         ),
     ] = None,
+    on_busy: Annotated[
+        str | None,
+        typer.Option(
+            "--on-busy",
+            help=(
+                "For this run, what every route does while a preferred account with quota left has no "
+                "free slot, in place of policy.on_busy and the routes' own: wait (for a slot) or "
+                "fallback (go on to the later accounts and the route's fallback)"
+            ),
+            autocompletion=completion.on_busy,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -2749,8 +2998,9 @@ def resume(
         Path | None, typer.Option("--tasks", help="Path to tasks.yaml or Backlog.md root")
     ] = None,
     repo: Annotated[
-        Path, typer.Option("--repo", help="Repository root")
-    ] = Path("."),
+        Path | None, typer.Option("--repo", help="Repository root")
+    ] = None,
+    project: ProjectOption = None,
     base_ref: Annotated[
         str,
         typer.Option(
@@ -2791,7 +3041,16 @@ def resume(
     repaired the wave lane, from the journal; it starts no new wave. A workflow file with extends
     continues the unfinished runs it started, as what they started as: the wave run, then the runs
     outside a wave. A run another process has in progress is refused."""
-    runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy)
+    resolved_workflow, effective_repo, resolved_project = _resolve_workflow_and_repo(
+        workflow, repo, project, require_project_without_workflow=False
+    )
+    workflow = resolved_workflow
+    repo = effective_repo
+    effective_project = _effective_project(project)
+    _cli_project.set(effective_project)
+    runs_dir = _default_runs_dir(runs_dir, repo=repo, policy=policy, project=effective_project)
+    if resolved_project is not None:
+        console.print(f"[bold]Project:[/bold] {escape(resolved_project.name)}", highlight=False, soft_wrap=True)
     kinds = _resume_kinds(runs_dir, workflow)
     for option, value in (("--order", order), ("--intake-mode", intake_mode)):
         if value is not None and True not in kinds:
@@ -2813,9 +3072,11 @@ def resume(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
+            project=effective_project,
             base_ref=base_ref,
             log_full=log_full,
             no_land=no_land,
@@ -2837,9 +3098,11 @@ def resume(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
+            project=effective_project,
             base_ref=base_ref,
             log=log or log_full,
             log_full=log_full,
@@ -2859,9 +3122,11 @@ def resume(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
+            project=effective_project,
             base_ref=base_ref,
             log=log or log_full,
             log_full=log_full,
@@ -3725,6 +3990,7 @@ def status(
     runs_dir: Annotated[
         Path | None, typer.Option("--runs-dir", help=RUNS_DIR_HELP)
     ] = None,
+    project: ProjectOption = None,
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the scheduler, or else the latest run, as one JSON object, once")
     ] = False,
@@ -3785,7 +4051,9 @@ def status(
     )
     from dopflow.stops import request_stop
     from dopflow.wave_view import build_wave_view, running_or_latest_wave
-    runs_dir = _default_runs_dir(runs_dir)
+    effective_project = _effective_project(project)
+    resolved_project = _resolve_cli_project(None, effective_project)
+    runs_dir = _default_runs_dir(runs_dir, project=effective_project)
     if watch and (not as_json or context):
         raise typer.BadParameter("--watch goes with --json, and without --context")
     if watch:
@@ -3797,11 +4065,16 @@ def status(
     if as_json:
         from dopflow.status_rows import status_document
 
-        typer.echo(json.dumps(status_document(runs_dir), ensure_ascii=False, indent=2))
+        doc = status_document(runs_dir)
+        if resolved_project is not None:
+            doc = {"project": resolved_project.name, **doc}
+        typer.echo(json.dumps(doc, ensure_ascii=False, indent=2))
         return
     sched = read_state(runs_dir)
     if sched is not None and scheduler_alive(sched):
         if not console.is_terminal:
+            if resolved_project is not None:
+                console.print(f"[bold]Project:[/bold] {escape(resolved_project.name)}", highlight=False, soft_wrap=True)
             console.print(render_status(runs_dir, sched))
             return
         # The alternate screen keeps redraws out of the scrollback even after a resize; a frame
@@ -3857,9 +4130,16 @@ def status(
     if journal is None:
         if used := slots_in_use():
             console.print(slots_text(used))
-        err_console.print(f"[yellow]no runs found in[/yellow] {escape(str(runs_dir))}")
+        if resolved_project is not None:
+            err_console.print(
+                f"[yellow]no runs found for project {escape(resolved_project.name)} in[/yellow] {escape(str(runs_dir))}"
+            )
+        else:
+            err_console.print(f"[yellow]no runs found in[/yellow] {escape(str(runs_dir))}")
         raise typer.Exit(code=1)
 
+    if resolved_project is not None:
+        console.print(f"[bold]Project:[/bold] {escape(resolved_project.name)}", highlight=False, soft_wrap=True)
     wave_journal, _ = running_or_latest_wave(runs_dir)
     if wave_journal is not None:
         console.print(render_wave(build_wave_view(runs_dir, wave_journal)))

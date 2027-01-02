@@ -16,7 +16,7 @@ from typing import cast
 from pydantic import BaseModel
 
 from dopflow import slots
-from dopflow.choices import Prefer
+from dopflow.choices import OnBusy, Prefer
 from dopflow.harnesses import adapter_for, available_harnesses
 from dopflow.journal import LockHolder
 from dopflow.protocols import RateWindow, RouteDecision, RouteRequest, RunnerAdapter
@@ -74,13 +74,15 @@ def assign_experiment_arm(task_id: str, arms: dict[str, ExperimentArmSpec]) -> s
 class EffectiveRoute:
     """A route as a run takes it (`PolicyRouter.effective_routes`): `accounts_from` is `route`,
     `--route` or `all accounts` (a request no route matches); `prefer_from` is `--route`,
-    `--prefer`, `route` or `policy.prefer`."""
+    `--prefer`, `route` or `policy.prefer`; `on_busy_from` is `--on-busy`, `route` or `policy.on_busy`."""
 
     key: str
     accounts: list[str]
     prefer: Prefer
     accounts_from: str
     prefer_from: str
+    on_busy: OnBusy
+    on_busy_from: str
     fallback: list[str] = field(default_factory=list)
 
 
@@ -258,7 +260,8 @@ class PolicyRouter:
         # `--prefer` and `--route`: replace the policy's routes and preference for the first choice
         # of an account in this run, a session that has an account never reads them;
         # `--allow-harness`: lets the routes take the opt_in accounts of those harnesses;
-        # `--stop-at`: replaces the accounts' stop_at thresholds in `self.spec`
+        # `--stop-at`: replaces the accounts' stop_at thresholds in `self.spec`;
+        # `--on-busy`: replaces the policy's and the routes' on_busy
         self.route_override = route_override
         self._clock = clock
         self._adapter_of = adapter_of
@@ -384,8 +387,8 @@ class PolicyRouter:
         return entries.get(key) or entries.get(key.partition(":")[0]) or entries.get(ALL_ROUTES)
 
     def _route_of(self, key: str | None, *, after_account: str | None = None) -> EffectiveRoute:
-        """The route `key` (None: no route) as the run takes it: its accounts and preference with
-        the override applied, and where each comes from."""
+        """The route `key` (None: no route) as the run takes it: its accounts, preference and
+        `on_busy` with the override applied, and where each comes from."""
         override = self.route_override
         route = self.spec.routes.get(key) if key is not None else None
         entry = self._entry_of(key)
@@ -423,6 +426,15 @@ class PolicyRouter:
             prefer, prefer_from = route.prefer, "route"
         else:
             prefer, prefer_from = self.spec.policy.prefer, "policy.prefer"
+        on_busy: OnBusy
+        if override is not None and override.on_busy:
+            on_busy, on_busy_from = override.on_busy, "--on-busy"
+        elif branch is not None and branch.on_busy:
+            on_busy, on_busy_from = branch.on_busy, "route"
+        elif route is not None and route.on_busy:
+            on_busy, on_busy_from = route.on_busy, "route"
+        else:
+            on_busy, on_busy_from = self.spec.policy.on_busy, "policy.on_busy"
         effective_key = (
             f"{key} (after {resolved_after})" if key is not None and branch is not None else (key or ALL_ROUTES)
         )
@@ -432,6 +444,8 @@ class PolicyRouter:
             prefer=prefer,
             accounts_from="--route" if entry is not None else "route" if route is not None else "all accounts",
             prefer_from=prefer_from,
+            on_busy=on_busy,
+            on_busy_from=on_busy_from,
             fallback=fallback,
         )
 
@@ -815,12 +829,15 @@ class PolicyRouter:
             reserve=reserve,
             allow_opt_in=False,
             prefer=prefer,
+            on_busy=effective.on_busy,
             route=route,
             holder=holder,
             probe=probe,
         )
         if primary.account is not None and not primary.busy and primary.wait_seconds is None:
             return primary
+        if primary.busy and effective.on_busy == "wait":
+            return primary  # an account of the route has quota left: the fallback is for blocked ones
         if fallback_candidates:
             fb = self._select_from_accounts(
                 fallback_candidates,
@@ -829,6 +846,7 @@ class PolicyRouter:
                 reserve=reserve,
                 allow_opt_in=False,
                 prefer=prefer,
+                on_busy=effective.on_busy,
                 route=route,
                 holder=holder,
                 probe=probe,
@@ -867,16 +885,17 @@ class PolicyRouter:
             preferred = [p for p in self.candidates_for(req) if p in matching_accounts]
             ordered = preferred + [p for p in matching_accounts if p not in preferred]
             try:
-                route, _, prefer = self.resolve_route(req)
+                route, effective = self._resolve_effective(req)
             except NoRoute:
-                route, prefer = None, self.spec.policy.prefer  # the override takes the accounts of its harness anyway
+                route, effective = None, self._route_of(None)  # the override takes the accounts of its harness anyway
             return self._select_from_accounts(
                 ordered,
                 req=req,
                 now_s=now_s,
                 reserve=reserve,
                 allow_opt_in=True,
-                prefer=prefer,
+                prefer=effective.prefer,
+                on_busy=effective.on_busy,
                 route=route,
                 holder=holder,
                 probe=probe,
@@ -902,18 +921,24 @@ class PolicyRouter:
         reserve: bool,
         allow_opt_in: bool,
         prefer: Prefer,
+        on_busy: OnBusy,
         route: str | None = None,
         holder: LockHolder | None = None,
         probe: bool = True,
     ) -> RouteDecision:
         """Choose among the candidates that are neither blocked nor full by `prefer`, ties by
         candidate order; an account whose utilization is unknown counts as full headroom under
-        `most-headroom` and as none under `least-headroom`."""
+        `most-headroom` and as none under `least-headroom`. With `on_busy: wait` and `prefer: order`
+        the first candidate that is not blocked is the only choice: while it is full, the decision
+        is to wait for it."""
+        first_only = prefer == "order" and on_busy == "wait"
         eligible: list[tuple[float, int, str]] = []
         busy_accounts: list[str] = []
         blocked_accounts: list[tuple[float, str, str]] = []
 
         for idx, name in enumerate(candidates):
+            if first_only and (eligible or busy_accounts):
+                break
             account = self.spec.accounts[name]
             st = self._state[name]
             block, rate = self._block_and_rate(name, now_s, allow_opt_in=allow_opt_in, probe=probe)

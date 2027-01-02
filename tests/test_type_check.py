@@ -46,7 +46,7 @@ def test_the_package_ships_its_type_hints():
     assert (Path(dopflow.__file__).parent / "py.typed").is_file()
 
 
-@pytest.mark.parametrize("module", ["gate", "wave-gate", "base-gate"])
+@pytest.mark.parametrize("module", ["gate"])
 def test_the_gate_runs_the_type_check(module):
     workflow = yaml.safe_load((ROOT / "dopflow.yaml").read_text(encoding="utf-8"))
     cmd = workflow["modules"][module]["cmd"]

@@ -377,6 +377,11 @@ def test_stop_at(project: Path, typed: str, expected: list[str]) -> None:
     assert list(_complete(f"dop resume --policy policy.yaml --stop-at {typed}")) == expected
 
 
+@pytest.mark.parametrize("command", ["run", "resume", "plan"])
+def test_on_busy(project: Path, command: str) -> None:
+    assert list(_complete(f"dop {command} --on-busy ")) == ["wait", "fallback"]
+
+
 def test_routes_without_a_readable_policy(project: Path) -> None:
     assert _complete("dop run --policy missing.yaml --route ") == {}
     Path("policy.yaml").write_text("accounts: 3\n")

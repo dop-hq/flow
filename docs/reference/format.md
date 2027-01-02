@@ -312,6 +312,7 @@ A model's price in US dollars per million tokens. Thinking tokens are part of th
 ### PolicyOptions
 
 - `prefer` ('order' | 'least-busy' | 'least-headroom' | 'most-headroom')
+- `on_busy` ('wait' | 'fallback')
 - `spread_across_subscriptions` (boolean | null)
 - `wait_for_reset_up_to_min` (integer)
 - `limit_retries` (integer)
@@ -319,18 +320,20 @@ A model's price in US dollars per million tokens. Thinking tokens are part of th
 
 ### RouteBranch
 
-Accounts in list order, an optional preference and optional `fallback` accounts for an `after:` branch of a route; None `prefer` takes the parent route's `prefer`, else `policy.prefer`.
+Accounts in list order, an optional preference, an optional `on_busy` and optional `fallback` accounts for an `after:` branch of a route; a None `prefer` or `on_busy` takes the parent route's, else that of `policy`.
 
 - `accounts` (list[string], required)
 - `prefer` ('order' | 'least-busy' | 'least-headroom' | 'most-headroom' | null)
+- `on_busy` ('wait' | 'fallback' | null)
 - `fallback` (list[string])
 
 ### RouteSpec
 
-A route's accounts in list order, its preference (None takes `policy.prefer`), optional `fallback` accounts used only when no primary account is free, and optional `after` branches keyed by the account that ran the preceding agent node of another route kind in the same run.
+A route's accounts in list order, its preference (None takes `policy.prefer`), what it does while a preferred account has no free slot (`on_busy`, None takes `policy.on_busy`), optional `fallback` accounts used once every primary account is blocked (with `on_busy: fallback` also while they have no free slot), and optional `after` branches keyed by the account that ran the preceding agent node of another route kind in the same run.
 
 - `accounts` (list[string], required)
 - `prefer` ('order' | 'least-busy' | 'least-headroom' | 'most-headroom' | null)
+- `on_busy` ('wait' | 'fallback' | null)
 - `fallback` (list[string])
 - `after` (map[RouteBranch | list[string]])
 

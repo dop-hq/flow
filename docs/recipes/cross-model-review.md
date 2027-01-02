@@ -8,9 +8,9 @@ flowchart LR
     A["implement account (or task label impl-model:...)"] --> B{"review.after match?"}
     B -- yes --> C["branch accounts"]
     B -- no --> D["default review accounts"]
-    C --> E{"any free?"}
+    C --> E{"any with quota left?"}
     D --> E
-    E -- yes --> F["run review on free account"]
+    E -- yes --> F["run review on one of them, waiting for a slot while they are busy"]
     E -- no --> G["branch / route fallback + route_fallback warning"]
 ```
 
@@ -38,7 +38,8 @@ routes:
 
 - When `implement` runs on `agy-gemini`, `review` and a following `security-review` both take `review.after.agy-gemini` (`agy-claude`, then `claude-sub`).
 - When `implement` runs on `claude-sub`, `review` takes `review.after.claude-sub` (`agy-gemini`).
-- `fallback:` accounts are only used when every account in `accounts:` is blocked on quota or at `max_concurrent`, regardless of `prefer`.
+- `fallback:` accounts are only used when every account in `accounts:` is blocked on quota, regardless of `prefer`; while one of them only lacks a free slot, the review waits for it.
+  With `on_busy: fallback`, accounts at `max_concurrent` give way to `fallback:` too ([Policy](../reference/policy.md#busy-accounts-on_busy)).
 - Each fallback logs a warning and journals a `route_fallback` event that `dop run`, `dop status` and `dop report` surface as a run warning ([Runs](../reference/runs.md)).
 
 ## Pull-request flows (`impl-model:<value>`)

@@ -1,5 +1,5 @@
 {
-  "contract_version": "4.17",
+  "contract_version": "4.18",
   "exports": {
     "AccessLevel": {
       "kind": "alias",
@@ -1458,6 +1458,163 @@
       },
       "properties": {}
     },
+    "ProjectEntry": {
+      "fields": {
+        "audit": {
+          "default": "None",
+          "required": false,
+          "type": "Path | None"
+        },
+        "audit_checks": {
+          "default": "None",
+          "required": false,
+          "type": "Path | None"
+        },
+        "automation": {
+          "required": true,
+          "type": "tuple[str, ...]"
+        },
+        "boards": {
+          "required": true,
+          "type": "tuple[ProjectBoard, ...]"
+        },
+        "checks": {
+          "required": true,
+          "type": "tuple[str, ...]"
+        },
+        "evaluations": {
+          "default": "None",
+          "required": false,
+          "type": "Path | None"
+        },
+        "feedback": {
+          "default": "None",
+          "required": false,
+          "type": "Path | None"
+        },
+        "findings": {
+          "default": "None",
+          "required": false,
+          "type": "Path | None"
+        },
+        "folder": {
+          "required": true,
+          "type": "Path"
+        },
+        "handoffs": {
+          "required": true,
+          "type": "Path | None"
+        },
+        "lanes": {
+          "required": true,
+          "type": "tuple[str, ...]"
+        },
+        "name": {
+          "required": true,
+          "type": "str"
+        },
+        "plugins": {
+          "required": true,
+          "type": "tuple[str, ...]"
+        },
+        "repos": {
+          "required": true,
+          "type": "tuple[ProjectRepo, ...]"
+        },
+        "root": {
+          "required": true,
+          "type": "Path | None"
+        },
+        "runs": {
+          "required": true,
+          "type": "tuple[str, ...]"
+        },
+        "yard": {
+          "default": "ProjectYard(send=False, details=False)",
+          "required": false,
+          "type": "ProjectYard"
+        }
+      },
+      "kind": "dataclass",
+      "methods": {
+        "check_dirs": "def (self) -> tuple[Path, ...]",
+        "default_repo": "def (self) -> ProjectRepo | None",
+        "feedback_path": "def (self) -> Path | None",
+        "lane_dirs": "def (self) -> tuple[Path, ...]",
+        "primary_lanes_dir": "def (self) -> Path",
+        "primary_runs_dir": "def (self) -> Path",
+        "repo_for_path": "def (self, target: Path, *, main: Path | None = None) -> ProjectRepo | None",
+        "runs_dirs": "def (self) -> tuple[Path, ...]",
+        "to_dict": "def (self) -> dict[str, Any]"
+      }
+    },
+    "ProjectRepo": {
+      "fields": {
+        "name": {
+          "required": true,
+          "type": "str"
+        },
+        "path": {
+          "required": true,
+          "type": "Path"
+        },
+        "workflow": {
+          "default": "None",
+          "required": false,
+          "type": "Path | None"
+        }
+      },
+      "kind": "dataclass",
+      "methods": {
+        "to_dict": "def (self) -> dict[str, Any]"
+      }
+    },
+    "ProjectYard": {
+      "fields": {
+        "details": {
+          "default": "False",
+          "required": false,
+          "type": "bool"
+        },
+        "send": {
+          "default": "False",
+          "required": false,
+          "type": "bool"
+        }
+      },
+      "kind": "dataclass",
+      "methods": {
+        "to_dict": "def (self) -> dict[str, bool]"
+      }
+    },
+    "ProjectsCatalog": {
+      "fields": {
+        "path": {
+          "required": true,
+          "type": "Path"
+        },
+        "plugins": {
+          "required": true,
+          "type": "tuple[str, ...]"
+        },
+        "projects": {
+          "required": true,
+          "type": "tuple[ProjectEntry, ...]"
+        }
+      },
+      "kind": "dataclass",
+      "methods": {
+        "by_name": "def (self, name: str) -> ProjectEntry | None",
+        "names": "def (self) -> tuple[str, ...]",
+        "resolve": "def (self, cwd: Path | None = None, *, project_name: str | None = None, main_checkout_fn: Callable[[Path], Path] | None = None) -> ResolvedProject | None",
+        "to_dict": "def (self) -> dict[str, Any]",
+        "yard_send_projects": "def (self) -> tuple[ProjectEntry, ...]"
+      }
+    },
+    "ProjectsError": {
+      "kind": "alias",
+      "type": "dopflow.projects.ProjectsError"
+    },
     "RateWindow": {
       "fields": {
         "five_hour_resets_at": {
@@ -1536,6 +1693,20 @@
         }
       },
       "kind": "model"
+    },
+    "ResolvedProject": {
+      "fields": {
+        "project": {
+          "required": true,
+          "type": "ProjectEntry"
+        },
+        "repo": {
+          "default": "None",
+          "required": false,
+          "type": "ProjectRepo | None"
+        }
+      },
+      "kind": "dataclass"
     },
     "RetryOnExitRead": {
       "fields": {
@@ -3049,6 +3220,14 @@
       "kind": "function",
       "signature": "def (text: str) -> bool"
     },
+    "load_projects": {
+      "kind": "function",
+      "signature": "def (path: Path | None = None, *, check_exists: bool = True) -> ProjectsCatalog"
+    },
+    "projects_path": {
+      "kind": "function",
+      "signature": "def (path: Path | None = None) -> Path"
+    },
     "read_attempt_log": {
       "kind": "function",
       "signature": "def (runs_dir: Path, run_id: str, node_id: str, attempt: int, task_id: str | None = None) -> AttemptLog | None"
@@ -3089,9 +3268,13 @@
       "kind": "function",
       "signature": "def (path: Path, policy_path: Path | None = None) -> WorkflowFileRead"
     },
+    "resolve_project": {
+      "kind": "function",
+      "signature": "def (cwd: Path | None = None, *, project_name: str | None = None, path: Path | None = None, main_checkout_fn: Callable[[Path], Path] | None = None) -> ResolvedProject | None"
+    },
     "resolve_runs_dir": {
       "kind": "function",
-      "signature": "def (repo: Path, policy_path: Path | None) -> Path"
+      "signature": "def (repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path"
     },
     "run_is_live": {
       "kind": "function",

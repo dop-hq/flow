@@ -149,7 +149,7 @@ def test_the_use_up_a_subscription_case_sends_every_fresh_session_to_the_first_a
     router.report_rate("acct-c", RateWindow(status="allowed", five_hour_util=0.96, seven_day_util=0.1))
     dec = router.pick(STANDARD)
     assert dec.account == "acct-a" and dec.route == "task:standard"
-    # and a full account is skipped as always
+    # a full account is waited for, and skipped with `--on-busy fallback`
     capped = PolicySpec.model_validate(
         {
             "accounts": {
@@ -159,11 +159,13 @@ def test_the_use_up_a_subscription_case_sends_every_fresh_session_to_the_first_a
             "routes": {"review": ["y", "x"]},
         }
     )
-    router = PolicyRouter(
-        capped, clock=lambda: NOW, adapter_of=lambda harness: None,
-        route_override=RouteOverride.parse(capped, prefer="order", routes=["*=x,y"]),
-    )
-    assert [router.pick(REVIEW).account for _ in range(3)] == ["x", "y", "y"]
+    for on_busy, accounts in ((None, ["x", None, None]), ("fallback", ["x", "y", "y"])):
+        router = PolicyRouter(
+            capped, clock=lambda: NOW, adapter_of=lambda harness: None,
+            route_override=RouteOverride.parse(capped, prefer="order", routes=["*=x,y"], on_busy=on_busy),
+        )
+        assert [router.pick(REVIEW).account for _ in range(3)] == accounts
+        router.release("x")
 
 
 def test_the_decision_names_the_route_that_chose_the_account() -> None:

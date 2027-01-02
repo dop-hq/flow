@@ -80,6 +80,10 @@ During `0.x`, minor versions may break the workflow, policy or journal format an
 
 ### Breaking
 
+- A route waits for a busy preferred account: `on_busy` (`wait` or `fallback`) in `policy:`, on a route and on an `after` branch says what a route does while a preferred account with quota left is at `max_concurrent`, and defaults to `wait`.
+  A route used to go on to the next account and to `fallback`; now a less preferred account takes over only when the preferred ones are blocked by their quota or a cooldown.
+  `--on-busy` on `dop run`, `dop resume` and `dop plan` replaces it for one run, and `run_started` journals it in `route_override`.
+  Migration: set `policy.on_busy: fallback` to keep spilling over to free accounts. An older dopflow refuses a policy with `on_busy`, and cannot read the `run_started` of a run started with `--on-busy`.
 - `tasks.options.board` and prompt paths expand `$NAME` and `${NAME}` from the environment, and an unset variable is an error.
   A prompt value with whitespace outside its placeholders is text and is not expanded.
   Migration: rename a board or prompt file whose path holds a literal `$` followed by a letter, `_` or `{`.

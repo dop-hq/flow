@@ -178,9 +178,9 @@ A wave workflow takes no `scheduler.concurrency`, which fails validation: each p
 The combined `max_concurrent` of the accounts an automatic route may take caps that number: every account but an `opt_in` one whose harness the run does not allow with `--allow-harness` ([policy.md](policy.md#opt-in-accounts)).
 With `--harness <name>`, only the accounts whose harness is `<name>` form that cap, and a `--harness` that no account of the policy runs on stays uncapped.
 With `dop run --route '*=<accounts>'`, only the accounts the `*` route names, those of the named routes and those of enabled experiment arms form that cap ([policy.md](policy.md#overriding-routes-for-one-run)); `--route` for a named key alone leaves the cap as it is.
-Every lane's unit run, and a wave run's unit runs, apply the same `--prefer`, `--route`, `--allow-harness` and `--stop-at`.
+Every lane's unit run, and a wave run's unit runs, apply the same `--prefer`, `--route`, `--allow-harness`, `--stop-at` and `--on-busy`.
 
-All lanes share one router, so a node whose accounts are all at `max_concurrent` waits until a slot is released.
+All lanes share one router, so a node whose preferred accounts are at `max_concurrent` waits until a slot is released; with `on_busy: fallback` it waits only when no account of its route is free ([policy.md](policy.md#busy-accounts-on_busy)).
 The count covers every `dop` process on the machine, so the slot can be held by another run ([policy.md](policy.md#limits-across-runs)).
 A failing unit applies its `failure` or `exhausted` transition and the others go on.
 A unit whose task parks applies its `parked` transition and the others go on as well ([tasks.md](tasks.md#parking-a-task)).

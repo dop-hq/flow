@@ -80,6 +80,15 @@ def offline_harness_clis(
 
 
 @pytest.fixture(autouse=True)
+def _no_user_projects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Tests never read the host's `~/.config/dop/projects.toml` unless they set `DOP_PROJECTS`."""
+    missing = tmp_path_factory.mktemp("no-projects") / "projects.toml"
+    monkeypatch.setenv("DOP_PROJECTS", str(missing))
+
+
+@pytest.fixture(autouse=True)
 def _no_live_usage(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests never shell out to a host's live quota probe (`agy usage`, `claude -p /usage`): live
     quota state would block accounts in CLI tests. Every installed adapter's `read_usage` answers

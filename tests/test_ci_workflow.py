@@ -76,7 +76,7 @@ def _linted(text: str) -> list[set[str]]:
 @pytest.mark.parametrize(
     "file",
     [
-        "dopflow.yaml",
+        "scripts/gate.sh",
         "CONTRIBUTING.md",
         "AGENTS.md",
         "prompts/implement.md",
