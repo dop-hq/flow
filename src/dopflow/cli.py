@@ -345,19 +345,22 @@ def _route_override(
     routes: list[str] | None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
 ) -> RouteOverride | None:
-    """The override `--prefer`, `--route`, `--allow-harness` and `--stop-at` give for this run,
+    """The override `--prefer`, `--route`, `--allow-harness`, `--stop-at` and `--on-busy` give for this run,
     checked against the policy; None without any of them. Raises ValueError for a value the policy
     does not allow, or when there is no policy to override."""
     from dopflow.schema import RouteOverride
-    if prefer is None and not routes and not allow_harnesses and not stop_at:
+    if prefer is None and not routes and not allow_harnesses and not stop_at and on_busy is None:
         return None
     if pol is None:
         raise ValueError(
-            "--prefer, --route, --allow-harness and --stop-at override policy.yaml, "
+            "--prefer, --route, --allow-harness, --stop-at and --on-busy override policy.yaml, "
             "and no policy is in effect (--policy)"
         )
-    return RouteOverride.parse(pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses, stop_at=stop_at)
+    return RouteOverride.parse(
+        pol, prefer=prefer, routes=routes, allow_harnesses=allow_harnesses, stop_at=stop_at, on_busy=on_busy
+    )
 
 
 def _warn_unused_routes(wf: WorkflowSpec, pol: PolicySpec | None, override: RouteOverride | None) -> None:
@@ -1242,6 +1245,18 @@ def plan(
             autocompletion=completion.stop_at,
         ),
     ] = None,
+    on_busy: Annotated[
+        str | None,
+        typer.Option(
+            "--on-busy",
+            help=(
+                "For this run, what every route does while a preferred account with quota left has no "
+                "free slot, in place of policy.on_busy and the routes' own: wait (for a slot) or "
+                "fallback (go on to the later accounts and the route's fallback)"
+            ),
+            autocompletion=completion.on_busy,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -1307,7 +1322,7 @@ def plan(
         read_only = pol.enforcement.read_only if pol is not None else "lane"
         ws_provider = _workspace_provider(repo, policy)
         _load_run_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]plan failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -1544,10 +1559,11 @@ def plan(
                 highlight=False,
                 soft_wrap=True,
             )
-        rtable = Table(title=f"Routes (policy.prefer: {pol.policy.prefer})")
+        rtable = Table(title=f"Routes (policy.prefer: {pol.policy.prefer}, policy.on_busy: {pol.policy.on_busy})")
         rtable.add_column("Route")
         rtable.add_column("Accounts")
         rtable.add_column("Prefer")
+        rtable.add_column("On busy")
         def _marked(name: str) -> str:
             """An opt_in account as `(opt_in)` while the run holds it back, else `(--allow-harness)`."""
             account = pol.accounts.get(name) if pol is not None else None
@@ -1567,6 +1583,7 @@ def plan(
                 escape(effective.key),
                 escape(", ".join(_marked(n) for n in effective.accounts) + fallback_text + replaced),
                 f"{effective.prefer}{source}",
+                effective.on_busy + ("" if effective.on_busy_from == "route" else f" ({effective.on_busy_from})"),
             )
         console.print(rtable)
 
@@ -1705,6 +1722,18 @@ def run(
                 "account * for every account, an account's own entry over *. Repeatable"
             ),
             autocompletion=completion.stop_at,
+        ),
+    ] = None,
+    on_busy: Annotated[
+        str | None,
+        typer.Option(
+            "--on-busy",
+            help=(
+                "For this run, what every route does while a preferred account with quota left has no "
+                "free slot, in place of policy.on_busy and the routes' own: wait (for a slot) or "
+                "fallback (go on to the later accounts and the route's fallback)"
+            ),
+            autocompletion=completion.on_busy,
         ),
     ] = None,
     order: Annotated[
@@ -1879,6 +1908,7 @@ def run(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -1910,6 +1940,7 @@ def run(
                 routes=routes,
                 allow_harnesses=allow_harnesses,
                 stop_at=stop_at,
+                on_busy=on_busy,
                 runs_dir=runs_dir,
                 tasks=tasks,
                 repo=repo,
@@ -1931,6 +1962,7 @@ def run(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -1955,7 +1987,7 @@ def run(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         ws_provider = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2392,6 +2424,7 @@ def _run_wave(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     accept_changes: bool = False,
     intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
@@ -2417,7 +2450,7 @@ def _run_wave(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2538,6 +2571,7 @@ def _scheduler_setup(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     resume_in: Path | None = None,
     wave: bool = False,
     waiting: bool = False,
@@ -2546,7 +2580,7 @@ def _scheduler_setup(
 ]:
     """Load what the scheduler needs: workflow, policy, task board, workspace, sandbox, withheld
     credentials; the harnesses it can route to (`_load_start_harnesses`); and that `--prefer`,
-    `--route` and `--allow-harness` fit the policy.
+    `--route`, `--allow-harness`, `--stop-at` and `--on-busy` fit the policy.
 
     `resume_in`, `wave` and `waiting` are those of `_load_run_workflow`, for a `dop resume`.
     A setup that fails prints `run setup failed` and exits 1.
@@ -2562,7 +2596,7 @@ def _scheduler_setup(
         withheld = pol.enforcement.withheld_credentials() if pol is not None else None
         workspace = _workspace_provider(repo, policy)
         _load_start_harnesses(pol, harness)
-        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at)
+        override = _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy)
     except Exception as exc:
         err_console.print(f"[red]run setup failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -2593,6 +2627,7 @@ def _schedule(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     accept_changes: bool = False,
     intake_filters: tuple[IntakeFilter, ...] = (),
 ) -> None:
@@ -2602,10 +2637,10 @@ def _schedule(
     from dopflow.scheduler import Scheduler, SchedulerRefused
     wf, pol, task_provider, workspace, sandbox, withheld = _scheduler_setup(
         workflow=workflow, policy=policy, tasks=tasks, repo=repo, project=project, harness=harness, prefer=prefer, routes=routes,
-        allow_harnesses=allow_harnesses, stop_at=stop_at, resume_in=None if pick_new else runs_dir,
+        allow_harnesses=allow_harnesses, stop_at=stop_at, on_busy=on_busy, resume_in=None if pick_new else runs_dir,
     )
     _warn_unknown_intake_keys(intake_filters, task_provider)
-    router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses, stop_at))
+    router = _policy_router(pol, _route_override(pol, prefer, routes, allow_harnesses, stop_at, on_busy))
     engine = StepEngine(
         wf,
         runs_dir=runs_dir,
@@ -2695,6 +2730,7 @@ def _start_detached(
     routes: list[str] | None = None,
     allow_harnesses: list[str] | None = None,
     stop_at: list[str] | None = None,
+    on_busy: str | None = None,
     runs_dir: Path,
     tasks: Path | None,
     repo: Path,
@@ -2723,7 +2759,7 @@ def _start_detached(
     for wave in kinds if command == "resume" else (False,):
         wf, _, task_provider, *_ = _scheduler_setup(
             workflow=workflow, policy=policy, tasks=tasks, repo=repo, project=project, harness=harness, prefer=prefer, routes=routes,
-            allow_harnesses=allow_harnesses, stop_at=stop_at, resume_in=runs_dir if command == "resume" else None,
+            allow_harnesses=allow_harnesses, stop_at=stop_at, on_busy=on_busy, resume_in=runs_dir if command == "resume" else None,
             wave=wave,
             waiting=True,
         )
@@ -2789,6 +2825,8 @@ def _start_detached(
         argv += ["--allow-harness", name]
     for entry in stop_at or []:
         argv += ["--stop-at", entry]
+    if on_busy is not None:
+        argv += ["--on-busy", on_busy]
     for clause in intake_filters:
         argv += ["--intake", str(clause)]
     if no_land:
@@ -2910,6 +2948,18 @@ def resume(
             autocompletion=completion.stop_at,
         ),
     ] = None,
+    on_busy: Annotated[
+        str | None,
+        typer.Option(
+            "--on-busy",
+            help=(
+                "For this run, what every route does while a preferred account with quota left has no "
+                "free slot, in place of policy.on_busy and the routes' own: wait (for a slot) or "
+                "fallback (go on to the later accounts and the route's fallback)"
+            ),
+            autocompletion=completion.on_busy,
+        ),
+    ] = None,
     order: Annotated[
         PoolOrder | None,
         typer.Option(
@@ -3022,6 +3072,7 @@ def resume(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -3047,6 +3098,7 @@ def resume(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,
@@ -3070,6 +3122,7 @@ def resume(
             routes=routes,
             allow_harnesses=allow_harnesses,
             stop_at=stop_at,
+            on_busy=on_busy,
             runs_dir=runs_dir,
             tasks=tasks,
             repo=repo,

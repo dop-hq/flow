@@ -29,6 +29,7 @@ Until then a zsh script that an earlier `dop` installed completes file names onl
 | `dop close` | the runs that have neither ended nor are in progress | the runs directory |
 | `--harness`, `--allow-harness` | the installed harnesses | the installed adapters |
 | `--prefer` | `order`, `least-busy`, `least-headroom`, `most-headroom` | |
+| `--on-busy` | `wait`, `fallback` | |
 | `--intake` of `dop run` and `dop plan` | the keys with their operator, then the board's values, clause by clause after each comma | the board of the workflow, through its task provider |
 | `--route` | the route keys, then accounts, then preferences | `policy.yaml` |
 | `--stop-at` | the accounts and `*`, then the windows `5h` and `7d` not named yet | `policy.yaml` |

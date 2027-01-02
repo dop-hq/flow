@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, get_args
 import typer
 from typer.core import TyperGroup
 
-from dopflow.choices import Prefer
+from dopflow.choices import OnBusy, Prefer
 from dopflow.plain_console import printable
 
 if TYPE_CHECKING:
@@ -347,6 +347,13 @@ def harnesses(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
 def preferences(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
     """The values of `--prefer`."""
     for value in get_args(Prefer):
+        yield value, ""
+
+
+@_completer()
+def on_busy(ctx: typer.Context, incomplete: str) -> Iterator[tuple[str, str]]:
+    """The values of `--on-busy`."""
+    for value in get_args(OnBusy):
         yield value, ""
 
 

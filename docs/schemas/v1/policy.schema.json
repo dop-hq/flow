@@ -436,6 +436,15 @@
           "title": "Prefer",
           "type": "string"
         },
+        "on_busy": {
+          "default": "wait",
+          "enum": [
+            "wait",
+            "fallback"
+          ],
+          "title": "On Busy",
+          "type": "string"
+        },
         "spread_across_subscriptions": {
           "anyOf": [
             {
@@ -472,7 +481,7 @@
     },
     "RouteBranch": {
       "additionalProperties": false,
-      "description": "Accounts in list order, an optional preference and optional `fallback` accounts for an\n`after:` branch of a route; None `prefer` takes the parent route's `prefer`, else `policy.prefer`.",
+      "description": "Accounts in list order, an optional preference, an optional `on_busy` and optional `fallback`\naccounts for an `after:` branch of a route; a None `prefer` or `on_busy` takes the parent\nroute's, else that of `policy`.",
       "properties": {
         "accounts": {
           "items": {
@@ -498,6 +507,22 @@
           ],
           "default": null,
           "title": "Prefer"
+        },
+        "on_busy": {
+          "anyOf": [
+            {
+              "enum": [
+                "wait",
+                "fallback"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "On Busy"
         },
         "fallback": {
           "items": {
@@ -515,7 +540,7 @@
     },
     "RouteSpec": {
       "additionalProperties": false,
-      "description": "A route's accounts in list order, its preference (None takes `policy.prefer`), optional\n`fallback` accounts used only when no primary account is free, and optional `after` branches\nkeyed by the account that ran the preceding agent node of another route kind in the same run.",
+      "description": "A route's accounts in list order, its preference (None takes `policy.prefer`), what it does\nwhile a preferred account has no free slot (`on_busy`, None takes `policy.on_busy`), optional\n`fallback` accounts used once every primary account is blocked (with `on_busy: fallback` also\nwhile they have no free slot), and optional `after` branches keyed by the account that ran the\npreceding agent node of another route kind in the same run.",
       "properties": {
         "accounts": {
           "items": {
@@ -541,6 +566,22 @@
           ],
           "default": null,
           "title": "Prefer"
+        },
+        "on_busy": {
+          "anyOf": [
+            {
+              "enum": [
+                "wait",
+                "fallback"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "On Busy"
         },
         "fallback": {
           "items": {

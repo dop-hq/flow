@@ -21,7 +21,7 @@ from pydantic import (
     model_validator,
 )
 
-from dopflow.choices import PoolIntake, PoolOrder, Prefer
+from dopflow.choices import OnBusy, PoolIntake, PoolOrder, Prefer
 from dopflow.conditions import ConditionError, parse_condition
 from dopflow.outputs import (
     PARK_KEY,
@@ -2033,25 +2033,30 @@ class ExperimentSpec(BaseModel):
 
 
 class RouteBranch(BaseModel):
-    """Accounts in list order, an optional preference and optional `fallback` accounts for an
-    `after:` branch of a route; None `prefer` takes the parent route's `prefer`, else `policy.prefer`."""
+    """Accounts in list order, an optional preference, an optional `on_busy` and optional `fallback`
+    accounts for an `after:` branch of a route; a None `prefer` or `on_busy` takes the parent
+    route's, else that of `policy`."""
 
     model_config = ConfigDict(extra="forbid")
 
     accounts: list[str]
     prefer: Prefer | None = None
+    on_busy: OnBusy | None = None
     fallback: list[str] = Field(default_factory=list)
 
 
 class RouteSpec(BaseModel):
-    """A route's accounts in list order, its preference (None takes `policy.prefer`), optional
-    `fallback` accounts used only when no primary account is free, and optional `after` branches
-    keyed by the account that ran the preceding agent node of another route kind in the same run."""
+    """A route's accounts in list order, its preference (None takes `policy.prefer`), what it does
+    while a preferred account has no free slot (`on_busy`, None takes `policy.on_busy`), optional
+    `fallback` accounts used once every primary account is blocked (with `on_busy: fallback` also
+    while they have no free slot), and optional `after` branches keyed by the account that ran the
+    preceding agent node of another route kind in the same run."""
 
     model_config = ConfigDict(extra="forbid")
 
     accounts: list[str]
     prefer: Prefer | None = None
+    on_busy: OnBusy | None = None
     fallback: list[str] = Field(default_factory=list)
     after: dict[str, RouteBranch] = Field(default_factory=dict)
 
@@ -2090,14 +2095,16 @@ class RouteOverrideEntry(BaseModel):
 
 
 class RouteOverride(BaseModel):
-    """What `dop run --prefer`, `--route` and `--allow-harness` change in policy.yaml for one run:
+    """What `dop run --prefer`, `--route`, `--allow-harness`, `--stop-at` and `--on-busy` change in
+    policy.yaml for one run:
     `prefer` replaces `policy.prefer` and every route's own `prefer`; `routes` replaces the
     accounts, and with a `prefer` the preference, of the route under that key; a `<kind>` key
     stands for every route of its kind (`<kind>` and each `<kind>:<tier>`) and `*` for every route.
     A `<kind>:<tier>` key wins over its `<kind>`, and both win over `*`; a `prefer` on a `routes`
     entry wins over `prefer`. `allow_harnesses` lets the routes take the `opt_in` accounts of those harnesses.
     `stop_at` replaces the `stop_at` thresholds of an account (key `*`: of every account; an
-    account's own entry over `*`) for the windows an entry names."""
+    account's own entry over `*`) for the windows an entry names. `on_busy` replaces
+    `policy.on_busy` and every route's own `on_busy`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -2105,6 +2112,7 @@ class RouteOverride(BaseModel):
     routes: dict[str, RouteOverrideEntry] = Field(default_factory=dict)
     allow_harnesses: list[str] = Field(default_factory=list)
     stop_at: dict[str, StopAtOverride] = Field(default_factory=dict)
+    on_busy: OnBusy | None = None
 
     @classmethod
     def parse(
@@ -2115,14 +2123,17 @@ class RouteOverride(BaseModel):
         routes: list[str] | None = None,
         allow_harnesses: list[str] | None = None,
         stop_at: list[str] | None = None,
+        on_busy: str | None = None,
     ) -> RouteOverride:
         """The override `--prefer`, the `--route <key>=<accounts>[:<prefer>]` values, the
-        `--allow-harness` names and the `--stop-at <account>=<thresholds>` values give, checked
-        against `policy`: every account exists, and every allowed harness has an `opt_in` account.
+        `--allow-harness` names, the `--stop-at <account>=<thresholds>` values and `--on-busy` give,
+        checked against `policy`: every account exists, and every allowed harness has an `opt_in` account.
         A value that fails raises ValueError naming the allowed ones."""
         allowed_prefer = ", ".join(get_args(Prefer))
         if prefer is not None and prefer not in get_args(Prefer):
             raise ValueError(f"--prefer: unknown value '{prefer}' (allowed: {allowed_prefer})")
+        if on_busy is not None and on_busy not in get_args(OnBusy):
+            raise ValueError(f"--on-busy: unknown value '{on_busy}' (allowed: {', '.join(get_args(OnBusy))})")
         held_back = sorted({a.harness for a in policy.accounts.values() if a.opt_in})
         allowed: list[str] = []
         for harness in allow_harnesses or []:
@@ -2169,7 +2180,13 @@ class RouteOverride(BaseModel):
             if name in limits:
                 raise ValueError(f"--stop-at: the account '{name}' is given twice")
             limits[name] = limit
-        return cls(prefer=cast(Prefer | None, prefer), routes=entries, allow_harnesses=allowed, stop_at=limits)
+        return cls(
+            prefer=cast(Prefer | None, prefer),
+            routes=entries,
+            allow_harnesses=allowed,
+            stop_at=limits,
+            on_busy=cast(OnBusy | None, on_busy),
+        )
 
     def stop_at_of(self, account: str) -> StopAtOverride | None:
         """The thresholds `--stop-at` sets for `account`: its own entry over the `*` entry, window
@@ -2183,12 +2200,14 @@ class RouteOverride(BaseModel):
         )
 
     def describe(self) -> str:
-        """The override as one line: `--prefer <value>` and each `--route`, as given."""
+        """The override as one line of the options that give it."""
         parts = [f"--prefer {self.prefer}"] if self.prefer else []
         for key, route in self.routes.items():
             parts.append(f"--route {key}={','.join(route.accounts)}{':' + route.prefer if route.prefer else ''}")
         parts.extend(f"--allow-harness {harness}" for harness in self.allow_harnesses)
         parts.extend(f"--stop-at {account}={limit.describe()}" for account, limit in self.stop_at.items())
+        if self.on_busy:
+            parts.append(f"--on-busy {self.on_busy}")
         return " ".join(parts)
 
 
@@ -2274,6 +2293,9 @@ class PolicyOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prefer: Prefer = "least-busy"
+    # while a route's preferred account with quota left has no free slot: wait for a slot, or go on
+    # to the later accounts and the route's `fallback`
+    on_busy: OnBusy = "wait"
     # deprecated: true reads as `prefer: least-busy`, false as `prefer: order`
     spread_across_subscriptions: bool | None = Field(default=None, exclude=True)
     wait_for_reset_up_to_min: int = Field(default=20, ge=0)

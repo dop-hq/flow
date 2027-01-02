@@ -401,7 +401,7 @@ class RoutingMixin(EngineHost):
             if dec.refused:
                 raise _FlowFailure(f"node {nid} cannot be routed: {dec.reason}")
             if dec.busy:
-                # every candidate account is at max_concurrent: queue until a lane releases a slot
+                # the accounts the route waits for are at max_concurrent: queue until a lane releases a slot
                 if not announced_busy:
                     announced_busy = True
                     journal.append(

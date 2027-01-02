@@ -173,7 +173,7 @@ A task's tier comes from the task provider ([tasks.md](tasks.md)).
 A tier is an opaque string: dopflow names no tier, and the tiers of a policy are the tiers of its route keys (`task:<tier>`) and of its `models` maps.
 A review node that follows its task's tier asks `llm(review:{{task.tier}})`.
 
-`routes` maps a route key to an ordered list of account names, or to a mapping of `accounts`, `prefer`, optional `fallback` accounts and optional `after` branches.
+`routes` maps a route key to an ordered list of account names, or to a mapping of `accounts`, `prefer`, `on_busy`, optional `fallback` accounts and optional `after` branches.
 A route key is an opaque string: `task:<tier>`, `review`, a security review's key or any key a module names in `requires: llm(<key>)`.
 The router applies `prefer` to every route alike and names no route key.
 
@@ -201,11 +201,11 @@ The run ends with that reason as its error.
 
 An `opt_in` account whose harness the run does not allow, and names that are no account, are dropped from the list.
 
-From the list, the router skips blocked accounts and accounts at `max_concurrent`, and chooses among the free ones by the route's `prefer`.
+From the list, the router skips blocked accounts and chooses among the others by the route's `prefer`; `on_busy` decides what it does when a preferred one is at `max_concurrent` ([Busy accounts](#busy-accounts-on_busy)).
 A route given as a list, and a mapping without `prefer`, take `policy.prefer` (default `least-busy`).
 `prefer` takes:
 
-- `order`: the first free account in list order.
+- `order`: the first account in list order.
 - `least-busy`: the account with the fewest running sessions, ties going to the earlier one in the list.
 - `least-headroom`: the account with the least quota headroom, ties going to the earlier one in the list.
 - `most-headroom`: the account with the most quota headroom, ties going to the earlier one in the list.
@@ -220,7 +220,6 @@ The preference applies to the first choice of an account for a session.
 A node that resumes its session keeps its account and model, and so does an experiment arm; a node with a fresh session (`session: fresh`) chooses again by the route's preference among the free accounts, even when its unit ran earlier nodes on other accounts.
 `node_started` journals the key of the route that chose the account as `route` and the preference as `prefer`, and `dop plan` shows each route's preference and each node's.
 
-When every account is at `max_concurrent`, the node waits until this run or another one releases a slot.
 When every account is blocked, the node waits for the soonest reset ([scheduler.md](scheduler.md) describes the limits of that wait).
 
 `dop run --harness <name>` overrides routing: the router considers only the accounts whose harness is `<name>`, those in the route list first, then the others in declaration order.
@@ -228,15 +227,45 @@ With no such account, the node runs on that harness with its default model and n
 A `dop run` or `dop resume` with a `<name>` that is not installed stops before any task changes its status and lists the installed harnesses.
 An override skips experiments.
 
+### Busy accounts (`on_busy`)
+
+An account is busy while it has quota left and no free slot (`max_concurrent`).
+`on_busy` says what a route does about one:
+
+- `wait` (the default): the node waits for a slot of the preferred accounts, and only an account blocked by its quota or a cooldown gives way to a less preferred one.
+  Under `prefer: order` the preferred account is the first one in `accounts` that is not blocked, so the node waits for it while later accounts are free.
+  Under `least-busy`, `least-headroom` and `most-headroom` the accounts of the list are peers: the router chooses among the free ones, and the node waits only when every account that is not blocked is busy.
+  Accounts in `fallback` are used only once every account in `accounts` is blocked; among themselves they follow the same rule.
+- `fallback`: the router skips a busy account as it skips a blocked one, and goes on to the later accounts and then to `fallback`.
+  The node waits only when it finds no free account there either.
+
+`policy.on_busy` sets it for every route; a route and an `after` branch may set their own, and a branch without one takes its route's.
+`--on-busy` replaces them all for one run ([Overriding routes for one run](#overriding-routes-for-one-run)).
+
+```yaml
+policy:
+  on_busy: wait
+routes:
+  "task:reasoning": { accounts: [claude-sub, agy-claude], prefer: order }
+  commit: { accounts: [agy-gemini, claude-sub], prefer: order, on_busy: fallback }
+```
+
+Here a reasoning task stays on `claude-sub` as long as its quota lasts, and a commit message goes to `claude-sub` while `agy-gemini` has no free slot.
+
+A node that waits tries again when this run or another one releases a slot, and then takes an account by the same rule.
+An experiment arm waits for its account under either value.
+The number of lanes a run starts follows from the combined `max_concurrent` of the accounts ([scheduler.md](scheduler.md#accounts-quotas-and-limits)), so with `wait` more lanes can run than the preferred accounts have slots; their nodes then wait in turn.
+`dop plan` shows each route's `on_busy` and where it comes from.
+
 ### Conditional branches (`after`) and fallback accounts (`fallback`)
 
-A route mapping may declare `after`, a mapping from account name to an ordered list of accounts or `{ accounts, prefer, fallback }`.
+A route mapping may declare `after`, a mapping from account name to an ordered list of accounts or `{ accounts, prefer, on_busy, fallback }`.
 When a fresh agent node of route kind `K` runs after an earlier agent node of another route kind in the same pass, the router looks up that earlier node's account in `after`.
 Wave-level nodes outside a pool run in their own pass and never see the accounts of unit runs inside the pool.
-If an entry matches, the router uses its `accounts` instead of the route's default list, its `fallback` accounts if set, and its `prefer` when set (else the route's `prefer`, else `policy.prefer`).
+If an entry matches, the router uses its `accounts` instead of the route's default list, its `fallback` accounts if set, and its `prefer` and `on_busy` when set (else the route's, else those of `policy`).
 
 A route mapping and any `after` branch may also declare `fallback`, an ordered list of last-resort accounts (default empty).
-The router considers `fallback` accounts only when every account in `accounts` is blocked or at `max_concurrent`, regardless of `prefer`.
+The router considers `fallback` accounts only when every account in `accounts` is blocked, regardless of `prefer`; with `on_busy: fallback`, also when each of them is blocked or at `max_concurrent`.
 When a `fallback` account is chosen, dopflow logs a warning and journals a `route_fallback` warning event (`node_id`, `task_id`, `route`, `account`, `reason`), which `dop run`, `dop status` and `dop report` surface as a run warning.
 
 ```yaml
@@ -265,8 +294,8 @@ Loading the policy fails when an `after` key, an `after` branch or a `fallback` 
 
 ### Overriding routes for one run
 
-`dop run`, `dop resume` and `dop plan` take three options that change the policy's routes for the choices made in that invocation, so that policy.yaml stays as it is.
-They leave routing a set of policy parameters: they change the accounts and the preference a route has, and add no routing logic.
+`dop run`, `dop resume` and `dop plan` take four options that change the policy's routes for the choices made in that invocation, so that policy.yaml stays as it is.
+They leave routing a set of policy parameters: they change the accounts, the preference and the `on_busy` a route has, and add no routing logic.
 
 - `--prefer <value>` replaces `policy.prefer` and every route's own `prefer`; `<value>` is one of `order`, `least-busy`, `least-headroom` and `most-headroom`.
 - `--route <key>=<accounts>[:<prefer>]` replaces the accounts of the route `<key>`, a comma-separated list in the order to try them, and with `:<prefer>` its preference.
@@ -280,12 +309,15 @@ They leave routing a set of policy parameters: they change the accounts and the 
   A `:<prefer>` on `--route` wins over `--prefer` for that route, and a route that sets neither takes `--prefer`, then its own `prefer`, then `policy.prefer`.
 - `--allow-harness <harness>` lets the routes take the `opt_in` accounts on `<harness>`, in the place a route lists them (see [Opt-in accounts](#opt-in-accounts)).
   Give the option once per harness.
+- `--on-busy <value>` replaces `policy.on_busy` and the `on_busy` of every route and `after` branch; `<value>` is `wait` or `fallback` (see [Busy accounts](#busy-accounts-on_busy)).
+  A route whose accounts `--route` replaces keeps its `on_busy` without this option.
 
 ```
 dop run --prefer most-headroom                        # every route's prefer, for this run
 dop run --route '*=claude-sub,agy-claude,agy-gemini'  # every route's accounts and their order
 dop run --route review=claude-sub:most-headroom       # every review tier: accounts, then their prefer
 dop run --route review:reasoning=claude-sub           # one tier of review
+dop run --on-busy fallback                            # no waiting for a slot while another account is free
 ```
 
 To use one subscription up first after its quota reset, name it first on every route and prefer list order:
@@ -294,9 +326,10 @@ To use one subscription up first after its quota reset, name it first on every r
 dop run --route '*=claude-sub,agy-claude,agy-gemini' --prefer order
 ```
 
-Every new session then goes to `claude-sub` until its `stop_at` blocks it or it is at `max_concurrent`, and then to the next account in the list.
+Every new session then goes to `claude-sub`, waiting for a slot while it is at `max_concurrent`, until its `stop_at` blocks it, and then to the next account in the list.
+With `--on-busy fallback`, a session also goes to the next account while `claude-sub` is at `max_concurrent`.
 
-The command stops before it starts anything, and names the allowed values, when a `--prefer` value is none of the four, a `--route` value is not `<key>=<accounts>[:<prefer>]`, an account is not in `accounts:`, a key is given twice, an `--allow-harness` names a harness without an `opt_in` account, or the run has no policy.
+The command stops before it starts anything, and names the allowed values, when a `--prefer` value is none of the four, an `--on-busy` value is neither `wait` nor `fallback`, a `--route` value is not `<key>=<accounts>[:<prefer>]`, an account is not in `accounts:`, a key is given twice, an `--allow-harness` names a harness without an `opt_in` account, or the run has no policy.
 The checks on `--route` are those `dop validate` applies to the `routes:` of a policy.
 An override names only accounts of the policy, so it adds no harness a route's tier or model mapping cannot serve: the model of a session comes from the chosen account's `models` as for any route.
 
@@ -306,8 +339,8 @@ A node with a fresh session, and a node that takes over after an account limit, 
 `--harness` still restricts the accounts to one harness, ordered by the overridden route.
 
 A scheduler, and a wave run with its unit runs, apply one override to every lane.
-`run_started` journals the override as `route_override`, with the `prefer`, the `routes` entries and the `allow_harnesses` as given, on the first start and on each resume, and `node_started` journals the `route` and `prefer` that chose the account.
-`dop plan` prints the override and shows each route with the accounts and the preference it takes, marking what the override replaced as `(--route)` and `(--prefer)`; `*` appears as a row of its own.
+`run_started` journals the override as `route_override`, with the `prefer`, the `routes` entries, the `allow_harnesses` and the `on_busy` as given, on the first start and on each resume, and `node_started` journals the `route` and `prefer` that chose the account.
+`dop plan` prints the override and shows each route with the accounts, the preference and the `on_busy` it takes, marking what the override replaced as `(--route)`, `(--prefer)` and `(--on-busy)`; `*` appears as a row of its own.
 `dop run --detach` and `dop resume --detach` pass the options to the scheduler they start.
 
 ### Opt-in accounts
@@ -433,6 +466,7 @@ An experiment here and an `experiment.<name>` output of the same name fail `dop 
 
 - `prefer` (default `least-busy`): the preference of every route that sets none, one of `order`, `least-busy`, `least-headroom` and `most-headroom` ([Routes](#routes)).
   `spread_across_subscriptions` is its deprecated name: `true` reads as `prefer: least-busy`, `false` as `prefer: order`, and `dop validate` and `dop plan` warn about it.
+- `on_busy` (default `wait`): what every route that sets none does while a preferred account with quota left has no free slot, `wait` or `fallback` ([Busy accounts](#busy-accounts-on_busy)).
 - `wait_for_reset_up_to_min` (default 20, at least 0): how long a node waits for an account's reset before it parks or switches ([scheduler.md](scheduler.md)); with 0 no node, scheduler or wave pool waits for a reset.
 - `limit_retries` (default 3, at least 1): how often one node attempt continues after its session ended on an account limit.
 - `silent_step_after_min` (default 20, at least 0): how many minutes a running agent or `exec` step may write nothing to its log before the run reports it ([runs.md](runs.md#silent-steps)); 0 turns the report off.
