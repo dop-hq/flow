@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 from pydantic import ValidationError
@@ -25,6 +26,9 @@ from pydantic import ValidationError
 from dopflow.plugins import BareRepositoryError, build_workspace_provider
 from dopflow.plugins import checkout_root as checkout_root  # noqa: PLC0414
 from dopflow.schema import CHECKOUT_PLACEHOLDER, REPO_PLACEHOLDER, AuditSpec, PathsSpec
+
+if TYPE_CHECKING:
+    from dopflow.projects import ResolvedProject
 
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _KNOWN_PLACEHOLDERS = (REPO_PLACEHOLDER, CHECKOUT_PLACEHOLDER)
@@ -53,15 +57,40 @@ def read_paths(policy_path: Path | None) -> PathsSpec:
         raise ValueError(f"{policy_path}: invalid paths: {exc}") from exc
 
 
+def _git_main_checkout(repo: Path) -> Path:
+    """Resolve a git checkout or linked worktree to its main checkout using `read_only_git`."""
+    from dopflow.git_read import read_only_git
+
+    if not repo.is_dir():
+        return repo
+    try:
+        common = read_only_git(["rev-parse", "--git-common-dir"], repo)
+    except OSError:
+        return repo
+    if common.returncode == 0:
+        raw = common.stdout.decode("utf-8", errors="replace").strip()
+        if raw:
+            common_path = Path(raw)
+            if not common_path.is_absolute():
+                common_path = (repo / common_path).resolve()
+            else:
+                common_path = common_path.resolve()
+            if common_path.name == ".git":
+                return common_path.parent
+    return repo
+
+
 def main_checkout(repo: Path) -> Path:
-    """What `{repo}` names for `repo`: the main checkout the workspace provider names, else `repo`
-    itself (a provider that names none, or no provider for it)."""
+    """What `{repo}` names for `repo`: the main checkout the workspace provider names, else the git
+    main checkout (resolving subfolders and linked worktrees), else `repo` itself."""
     repo = repo.resolve()
     root = checkout_root(repo)
     try:
         provider = build_workspace_provider(root)
-    except (KeyError, BareRepositoryError):
+    except BareRepositoryError:
         return repo
+    except KeyError:
+        return _git_main_checkout(root)
     name = getattr(provider, "main_checkout", None)
     named = name() if callable(name) else None
     return named.resolve() if named is not None else repo
@@ -94,59 +123,103 @@ def resolve_paths_runs(spec: PathsSpec, repo: Path) -> Path:
     return expand(spec.runs, repo)
 
 
-def resolve_runs_dir(repo: Path, policy_path: Path | None) -> Path:
-    """The runs directory `paths.runs` of a policy file sets for a repository.
+def _project_anchor(repo: Path, project: str | None) -> tuple[ResolvedProject | None, Path]:
+    """Return `(resolved_project, anchor_repo)` for `repo` and optional `--project`."""
+    from dopflow.projects import resolve_project
+
+    resolved = resolve_project(repo, project_name=project)
+    if resolved is None:
+        return None, repo
+    anchor = resolved.repo.path if resolved.repo is not None else resolved.project.folder
+    return resolved, anchor
+
+
+def resolve_runs_dir(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The runs directory for `repo`: from `projects.toml` when inside a listed project (or when
+    `project` is named), else `paths.runs` of the policy file.
 
     Args:
         repo: The directory `dop` runs from; `{repo}` is its main checkout, else this directory.
         policy_path: The policy file, or None for the default `{repo}/.dopflow/runs`.
+        project: Optional project name from `projects.toml` (wins over `repo`).
 
     Returns:
         The absolute runs directory, where `dop run` writes its journals.
     """
+    resolved, _ = _project_anchor(repo, project)
+    if resolved is not None:
+        return resolved.project.primary_runs_dir()
     return resolve_paths_runs(read_paths(policy_path), repo)
 
 
-def resolve_worktrees_dir(repo: Path, policy_path: Path | None) -> Path:
-    """The directory lanes are created in for `repo` under the policy file at `policy_path`."""
+def resolve_worktrees_dir(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The directory lanes are created in for `repo`: from `projects.toml` when in a listed project,
+    else `paths.worktrees` of `policy_path`."""
+    resolved, _ = _project_anchor(repo, project)
+    if resolved is not None:
+        return resolved.project.primary_lanes_dir()
     return expand(read_paths(policy_path).worktrees, repo)
 
 
-def resolve_feedback_path(repo: Path, policy_path: Path | None) -> Path:
-    """The feedback file `paths.feedback` of the policy file sets for `repo`."""
-    return expand(read_paths(policy_path).feedback, repo)
+def resolve_feedback_path(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The feedback file for `repo`: from `projects.toml` when configured, else `paths.feedback`."""
+    resolved, anchor = _project_anchor(repo, project)
+    if resolved is not None and (fb := resolved.project.feedback_path()) is not None:
+        return fb
+    return expand(read_paths(policy_path).feedback, anchor)
 
 
-def resolve_findings_path(repo: Path, policy_path: Path | None) -> Path:
-    """The residual findings triage file `paths.findings` of the policy file sets for `repo`."""
-    return expand(read_paths(policy_path).findings, repo)
+def resolve_findings_path(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The residual findings triage file for `repo`: from `projects.toml` when configured, else `paths.findings`."""
+    resolved, anchor = _project_anchor(repo, project)
+    if resolved is not None and resolved.project.findings is not None:
+        return resolved.project.findings
+    return expand(read_paths(policy_path).findings, anchor)
 
 
-def resolve_evaluations_dir(repo: Path, policy_path: Path | None) -> Path:
-    """The directory of evaluation reports and raw data `paths.evaluations` sets for `repo`."""
-    return expand(read_paths(policy_path).evaluations, repo)
+def resolve_evaluations_dir(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The directory of evaluation reports and raw data for `repo`: from `projects.toml` when configured, else `paths.evaluations`."""
+    resolved, anchor = _project_anchor(repo, project)
+    if resolved is not None and resolved.project.evaluations is not None:
+        return resolved.project.evaluations
+    return expand(read_paths(policy_path).evaluations, anchor)
 
 
-def resolve_expectations_dir(repo: Path, policy_path: Path | None) -> Path:
+def resolve_expectations_dir(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
     """The directory of expectation files `paths.expectations` sets for `repo`."""
-    return expand(read_paths(policy_path).expectations, repo)
+    _, anchor = _project_anchor(repo, project)
+    return expand(read_paths(policy_path).expectations, anchor)
 
 
-def resolve_audit_dir(repo: Path, policy_path: Path | None) -> Path:
-    """The directory of the skill audit CSVs `paths.audit` sets for `repo`."""
-    return expand(read_paths(policy_path).audit, repo)
+def resolve_audit_dir(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The directory of the skill audit CSVs for `repo`: from `projects.toml` when configured, else `paths.audit`."""
+    resolved, anchor = _project_anchor(repo, project)
+    if resolved is not None and resolved.project.audit is not None:
+        return resolved.project.audit
+    return expand(read_paths(policy_path).audit, anchor)
 
 
-def resolve_audit_checks_dir(repo: Path, policy_path: Path | None) -> Path:
-    """The directory of the audit check files `paths.audit_checks` sets for `repo`."""
-    return expand(read_paths(policy_path).audit_checks, repo)
+def resolve_audit_checks_dir(repo: Path, policy_path: Path | None, *, project: str | None = None) -> Path:
+    """The directory of the audit check files for `repo`: from `projects.toml` when configured, else `paths.audit_checks`."""
+    resolved, anchor = _project_anchor(repo, project)
+    if resolved is not None and resolved.project.audit_checks is not None:
+        return resolved.project.audit_checks
+    return expand(read_paths(policy_path).audit_checks, anchor)
 
 
-def resolve_all(repo: Path, policy_path: Path | None) -> dict[str, Path]:
-    """Every place `paths:` sets for `repo`, by key: `runs`, `worktrees`, `feedback`, `findings`,
-    `evaluations`, `expectations`, `audit`, `audit_checks`."""
-    spec = read_paths(policy_path)
-    return {key: expand(value, repo) for key, value in spec.model_dump().items()}
+def resolve_all(repo: Path, policy_path: Path | None, *, project: str | None = None) -> dict[str, Path]:
+    """Every place resolved for `repo` (and optional `project`), by key: `runs`, `worktrees`, `feedback`,
+    `findings`, `evaluations`, `expectations`, `audit`, `audit_checks`."""
+    return {
+        "runs": resolve_runs_dir(repo, policy_path, project=project),
+        "worktrees": resolve_worktrees_dir(repo, policy_path, project=project),
+        "feedback": resolve_feedback_path(repo, policy_path, project=project),
+        "findings": resolve_findings_path(repo, policy_path, project=project),
+        "evaluations": resolve_evaluations_dir(repo, policy_path, project=project),
+        "expectations": resolve_expectations_dir(repo, policy_path, project=project),
+        "audit": resolve_audit_dir(repo, policy_path, project=project),
+        "audit_checks": resolve_audit_checks_dir(repo, policy_path, project=project),
+    }
 
 
 def runtime_suffixes(spec: PathsSpec) -> set[str]:

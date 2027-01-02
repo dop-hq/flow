@@ -75,13 +75,14 @@ dop init [OPTIONS]
 
 ## `dop paths`
 
-Print the places `paths:` of the policy sets for the repository, resolved: the runs, worktrees, feedback file, findings file, evaluations, expectations, audit and audit check directories. A skill reads them here instead of naming them. `$DOP_FEEDBACK` and `$DOP_FINDINGS` replace the feedback and findings files. Reads the policy; writes nothing.
+Print the places resolved for the project or repository: the runs, worktrees, feedback file, findings file, evaluations, expectations, audit and audit check directories. A skill reads them here instead of naming them. `$DOP_FEEDBACK` and `$DOP_FINDINGS` replace the feedback and findings files. Reads `projects.toml` and policy; writes nothing.
 
 ```text
 dop paths [OPTIONS]
 ```
 
 - `--repo`: Repository root
+- `--project`: Project name from ~/.config/dop/projects.toml (wins over current folder)
 - `--policy, -p`: Path to policy.yaml (read for paths)
 - `--json`: Print the paths as a JSON object
 
@@ -118,11 +119,12 @@ Strictly read-only preview of accounts, quotas, experiment arm, planned nodes an
 dop plan [OPTIONS] [workflow]
 ```
 
-- `workflow`: Path to workflow.yaml
+- `workflow`: Path to workflow.yaml (default: workflow from projects.toml for this repo)
 - `--policy, -p`: Path to policy.yaml
 - `--only`: Plan for a single task ID
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root for workspace inspection
+- `--project`: Project name from ~/.config/dop/projects.toml (wins over current folder)
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
 - `--prefer`: For this run, every route's preference in place of policy.prefer and the routes' own: order, least-busy, least-headroom or most-headroom
@@ -131,7 +133,7 @@ dop plan [OPTIONS] [workflow]
 - `--stop-at`: For this run, the quota utilisation at which the router stops picking an account, replacing its stop_at: <account>=<percent> for both windows, or <account>=<window>:<percent>[,<window>:<percent>] with windows 5h and 7d; account * for every account, an account's own entry over *. Repeatable
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--base-ref`: Git base ref for worktree inspection
 - `--intake`: For this run, narrow the workflow's intake to the tasks that meet <field>=<value> or <field>!=<value>: a task field (status, label, kind, tier, parent) or a key of the board's task metadata, such as milestone. Clauses separated by commas all apply. Repeatable
 
@@ -143,7 +145,7 @@ Run a workflow: one task with --only, otherwise every task the intake admits, in
 dop run [OPTIONS] [workflow]
 ```
 
-- `workflow`: Path to workflow.yaml
+- `workflow`: Path to workflow.yaml (default: workflow from projects.toml for this repo)
 - `--policy, -p`: Path to policy.yaml
 - `--only`: Run this one task; without it the scheduler works through the board
 - `--harness`: Explicit harness override (name of an installed harness)
@@ -155,10 +157,11 @@ dop run [OPTIONS] [workflow]
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--run-id`: Explicit run ID to start or resume
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
+- `--project`: Project name from ~/.config/dop/projects.toml (wins over current folder)
 - `--base-ref`: Git base ref a new run starts from; a resumed run keeps the base it journaled at its start
 - `--no-land`: Do not run the scheduler.land flow in this run; the lane stays as it is
 - `--accept-changes`: Accept configuration changes since an interrupted run started when resuming under resume.on_change: stop
@@ -175,7 +178,7 @@ Continue every interrupted run of the workflow in parallel lanes, without pickin
 dop resume [OPTIONS] [workflow]
 ```
 
-- `workflow`: Path to workflow.yaml
+- `workflow`: Path to workflow.yaml (default: workflow from projects.toml for this repo)
 - `--policy, -p`: Path to policy.yaml
 - `--harness`: Explicit harness override (name of an installed harness)
 - `--on-harness-switch`: When resuming with another harness, or when an account limit resets beyond policy.wait_for_reset_up_to_min: park, takeover, restart
@@ -186,9 +189,10 @@ dop resume [OPTIONS] [workflow]
 - `--order`: Start order of a wave run's pools, over the workflow's `order:` for this run: critical-path (the unit heading the longest dependency chain first) or board
 - `--intake-mode`: Whether a wave run's pools take in what the intake admits while they run, over the workflow's `intake:` for this run: live, or fixed (only the units they start with)
 - `--concurrency`: Units run at once for this run, over scheduler.concurrency (or over each pool's concurrency in a wave workflow), still capped by the accounts' combined max_concurrent
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
+- `--project`: Project name from ~/.config/dop/projects.toml (wins over current folder)
 - `--base-ref`: Git base ref a new run starts from; a resumed run keeps the base it journaled at its start
 - `--log`: Print each journal event live, as dop run --log
 - `--log-full`: Like --log, with outputs whole, as dop run --log-full
@@ -206,7 +210,7 @@ dop stop [OPTIONS]
 
 - `--now`: Cancel the running sessions; dop resume continues them
 - `--undo`: Take a soft stop back while the wave or scheduler still runs
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop close`
 
@@ -217,7 +221,7 @@ dop close [OPTIONS] {run_id}
 ```
 
 - `run_id`: Run id to mark closed
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--reason, -r`: Optional reason for closing the run
 
 ## `dop move`
@@ -232,7 +236,7 @@ dop move [OPTIONS] {task_id}
 - `--workflow, -w`: Path to workflow.yaml
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--dry-run`: Name the overlaps and record nothing
 
 ## `dop reset`
@@ -248,7 +252,7 @@ dop reset [OPTIONS] {task_id}
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
 - `--reason, -r`: Optional reason for resetting the task's rounds
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop status`
 
@@ -258,7 +262,8 @@ Show the running scheduler, or else the latest run reconstructed from `events.js
 dop status [OPTIONS]
 ```
 
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--project`: Project name from ~/.config/dop/projects.toml (wins over current folder)
 - `--json`: Print the scheduler, or else the latest run, as one JSON object, once
 - `--watch`: With --json, stay open and print the object again as one line after each change
 - `--context`: With --json, print compact `{stages, next}` header summary for yard-tui
@@ -272,7 +277,7 @@ dop tail [OPTIONS] [run_id]
 ```
 
 - `run_id`: Run id (default: the one open run, else the run that started last)
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop feedback`
 
@@ -300,7 +305,7 @@ dop feedback [OPTIONS] {RUN_OR_TASK}
 - `--follow-up-task`
 - `--note`
 - `--feedback`: Feedback file to append to (default: $DOP_FEEDBACK, else paths.feedback of the policy)
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--repo`: Repository whose paths.feedback is the default file
 - `--policy, -p`: Path to policy.yaml (read for paths.feedback)
 - `--json`: Print the line written as JSON
@@ -314,7 +319,7 @@ dop compare [OPTIONS] [experiment]
 ```
 
 - `experiment`: Compare only this experiment (default: every experiment)
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another) Repeat it to read several; a run found in two counts once.
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another) Repeat it to read several; a run found in two counts once.
 - `--after`: Only runs that started after this run
 - `--last`: Only the last <n> runs
 - `--policy, -p`: Path to policy.yaml
@@ -333,7 +338,7 @@ dop expectations [OPTIONS] [run_id]
 ```
 
 - `run_id`: Wave run id (default: the latest wave run)
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--repo`: Repository root
 - `--policy, -p`: Path to policy.yaml (read for paths.runs and paths.expectations)
 - `--summary`: The evaluation collector's JSON: its `summary` gives the collector's metric names
@@ -363,7 +368,7 @@ dop report [OPTIONS] [run_ids]...
 
 - `run_ids`: Run ids (default: the latest run)
 - `--since`: Every run that started at or after this run (by its start time; an id without its run directory names only its minute)
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--repo`: Repo searched for the run's commit
 - `--json`: Print the report as JSON
 - `--feedback`: Feedback file with human verdicts (default: $DOP_FEEDBACK, else paths.feedback of the policy)
@@ -377,7 +382,7 @@ dop audit [OPTIONS] {rev}
 ```
 
 - `rev`: The commit (a sha or any git revision), a range `a..b`, or a node attempt `<run>/<task>/<node>#<attempt>`
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--repo`: Repo the commit is in
 - `--json`: Print the audit as JSON
 - `--feedback`: Feedback file with human verdicts (default: $DOP_FEEDBACK, else paths.feedback of the policy)
@@ -415,7 +420,7 @@ dop wave add [OPTIONS] {task_id}
 - `--workflow, -w`: Path to workflow.yaml (defaults to the running wave's)
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop wave refresh`
 
@@ -428,7 +433,7 @@ dop wave refresh [OPTIONS]
 - `--workflow, -w`: Path to workflow.yaml (defaults to the running wave's)
 - `--tasks`: Path to tasks.yaml or Backlog.md root
 - `--repo`: Repository root
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop wave drop`
 
@@ -439,7 +444,7 @@ dop wave drop [OPTIONS] {task_id}
 ```
 
 - `task_id`: Task id or unit id of the waiting unit to drop
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop wave move`
 
@@ -452,7 +457,7 @@ dop wave move [OPTIONS] {task_id}
 - `task_id`: Task id or unit id of the waiting unit to move
 - `--up`: Move the unit one place earlier in the start order
 - `--down`: Move the unit one place later in the start order
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop board`
 
@@ -559,7 +564,7 @@ dop session list [OPTIONS] [run_id]
 
 - `run_id`: A run, or a wave with its unit runs (default: the last ones)
 - `--last`: Without a run id: how many waves and runs of their own to go back
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--json`: Print the sessions as JSON
 
 ### `dop session prompt`
@@ -572,7 +577,7 @@ dop session prompt [OPTIONS] {SESSION}
 
 - `ref`: A session as `dop session list` names it: <run>/<task>/<node>#<attempt>
 - `--raw`: Print the prompt file unchanged, without a header
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop session diff`
 
@@ -583,7 +588,7 @@ dop session diff [OPTIONS] {SESSION}
 ```
 
 - `ref`: A session as `dop session list` names it: <run>/<task>/<node>#<attempt>
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop session said`
 
@@ -595,7 +600,7 @@ dop session said [OPTIONS] {ref}
 
 - `ref`: A run, for all its sessions, or one session
 - `--newest-first`: Begin with what was said last
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop session log`
 
@@ -607,7 +612,7 @@ dop session log [OPTIONS] {SESSION}
 
 - `ref`: A session as `dop session list` names it: <run>/<task>/<node>#<attempt>
 - `--full`: Print each tool's whole output
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ### `dop session outline`
 
@@ -618,7 +623,7 @@ dop session outline [OPTIONS] {run_id}
 ```
 
 - `run_id`: A run; a wave run shows its own steps and names its unit runs
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 
 ## `dop findings`
 
@@ -638,7 +643,7 @@ dop findings collect [OPTIONS] [run_ids]...
 
 - `run_ids`: Optional run IDs to scan (default: all runs under --runs-dir)
 - `--since`: Only scan runs started at or after this run ID or ISO-8601 timestamp
-- `--runs-dir`: Directory containing run event journals (default: paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
+- `--runs-dir`: Directory containing run event journals (default: the project's runs directory in projects.toml, else paths.runs of the policy, {repo}/.dopflow/runs unless it sets another)
 - `--output, -o`: Target triage JSONL file (default: $DOP_FINDINGS, else paths.findings of the policy)
 - `--severity`: Comma-separated severities to collect, or 'all'
 - `--node`: Filter to specific review node name(s); repeatable

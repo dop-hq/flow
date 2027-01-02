@@ -31,8 +31,12 @@ Each adapter kind and what it implements:
 `read_only_git(args, cwd)` runs a git command that reads, such as a diff or a log, and starts no program
 the git configuration names: a workspace provider shows a lane through it.
 
-`resolve_runs_dir(repo, policy_path)` is the runs directory `paths.runs` of the policy file sets for
-`repo`: a companion that reads run journals finds them where `dop` writes them. A companion that
+`resolve_runs_dir(repo, policy_path, *, project=None)` is the runs directory for `repo`: from the
+project's entry in `~/.config/dop/projects.toml` when inside a listed project (or when `project` is
+named), else `paths.runs` of the policy file. `load_projects`, `projects_path` and `resolve_project`
+read and resolve `~/.config/dop/projects.toml` into `ProjectsCatalog`, `ProjectEntry`, `ProjectRepo`,
+`ProjectYard` and `ResolvedProject` (raising `ProjectsError` on invalid files or unknown project names).
+A companion that reads run journals finds them where `dop` writes them. A companion that
 shows runs reads them through `read_wave`, `read_run`, `read_attempt_prompt` and `read_attempt_log`
 (`dopflow.run_read`), which return the read models `WaveRead`, `RunRead`, `AttemptRead`,
 `WorkflowRead` and `AttemptLog` and write nothing; `read_experiments(policy_path)` returns the
@@ -83,6 +87,17 @@ from dopflow.journal import (
     UnitRunParkedEvent,
 )
 from dopflow.paths import resolve_runs_dir
+from dopflow.projects import (
+    ProjectEntry,
+    ProjectRepo,
+    ProjectsCatalog,
+    ProjectsError,
+    ProjectYard,
+    ResolvedProject,
+    load_projects,
+    projects_path,
+    resolve_project,
+)
 from dopflow.protocols import (
     CONTRACT_VERSION,
     HUMAN_MARKER,
@@ -233,8 +248,14 @@ __all__ = [
     "OutputReaderRead",
     "ProcessResult",
     "ProcessSpawner",
+    "ProjectEntry",
+    "ProjectRepo",
+    "ProjectYard",
+    "ProjectsCatalog",
+    "ProjectsError",
     "RateWindow",
     "RemoteRun",
+    "ResolvedProject",
     "RetryOnExitRead",
     "RoundEnded",
     "RoundStarted",
@@ -273,6 +294,8 @@ __all__ = [
     "default_process_spawner",
     "ended_by_cancel",
     "fits_one_argument",
+    "load_projects",
+    "projects_path",
     "read_attempt_log",
     "read_attempt_prompt",
     "read_events",
@@ -283,6 +306,7 @@ __all__ = [
     "read_run",
     "read_wave",
     "read_workflow",
+    "resolve_project",
     "resolve_runs_dir",
     "run_is_live",
     "tier_effort",

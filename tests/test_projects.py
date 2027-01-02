@@ -273,3 +273,205 @@ def test_cli_projects_names_json_check_and_error(tmp_path: Path, monkeypatch: py
     res_bad = runner.invoke(app, ["projects", "--file", str(bad)])
     assert res_bad.exit_code == 1
     assert f"{bad}:2:" in res_bad.output
+
+
+def _init_git_repo(path: Path) -> None:
+    import subprocess
+
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+    (path / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
+
+
+def _minimal_workflow(path: Path, name: str = "demo") -> Path:
+    path.write_text(
+        f"""\
+version: 1
+name: {name}
+entry: main
+modules:
+  echo:
+    type: exec
+    cmd: "python3 -c 'print(1)'"
+flows:
+  main:
+    - id: step1
+      use: echo
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_resolve_project_in_repo_subfolder_and_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from dopflow.paths import (
+        resolve_evaluations_dir,
+        resolve_feedback_path,
+        resolve_runs_dir,
+        resolve_worktrees_dir,
+    )
+    from dopflow.projects import resolve_project
+
+    alpha = _mk_project_dirs(tmp_path, "alpha")
+    evals = alpha["home"] / "evaluations"
+    evals.mkdir(parents=True, exist_ok=True)
+    _init_git_repo(alpha["code"])
+    sub = alpha["code"] / "src" / "pkg"
+    sub.mkdir(parents=True)
+    wt = tmp_path / "external-wt"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "feat", str(wt)], cwd=alpha["code"], check=True)
+
+    cfg = tmp_path / "projects.toml"
+    cfg.write_text(
+        f"""\
+[projects.alpha]
+root = "{alpha['root']}"
+folder = "{alpha['code']}"
+runs = ["{alpha['runs']}"]
+lanes = ["{alpha['lanes']}"]
+evaluations = "{evals}"
+yard = {{ send = true, details = true }}
+
+[projects.alpha.repos.code]
+path = "{alpha['code']}"
+workflow = "{alpha['workflow']}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(DOP_PROJECTS_ENV, str(cfg))
+
+    for location in (alpha["code"], sub, wt):
+        resolved = resolve_project(location)
+        assert resolved is not None
+        assert resolved.name == "alpha"
+        assert resolved.repo is not None
+        assert resolved.repo.name == "code"
+        assert resolve_runs_dir(location, None) == alpha["runs"]
+        assert resolve_worktrees_dir(location, None) == alpha["lanes"]
+        assert resolve_evaluations_dir(location, None) == evals
+        assert resolve_feedback_path(location, None) == evals / "feedback.jsonl"
+
+    # Project root itself resolves to alpha (never outside the project)
+    resolved_root = resolve_project(alpha["root"])
+    assert resolved_root is not None
+    assert resolved_root.name == "alpha"
+    assert resolve_runs_dir(alpha["root"], None) == alpha["runs"]
+
+
+def test_two_projects_without_explicit_runs_never_share_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dopflow.paths import resolve_runs_dir, resolve_worktrees_dir
+
+    alpha = _mk_project_dirs(tmp_path, "alpha")
+    beta = _mk_project_dirs(tmp_path, "beta")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text('version: 1\npaths:\n  runs: "{repo}/../work/runs"\n  worktrees: "{repo}/../work/lanes"\n', encoding="utf-8")
+
+    cfg = tmp_path / "projects.toml"
+    cfg.write_text(
+        f"""\
+[projects.alpha]
+repos = {{ code = "{alpha['code']}" }}
+
+[projects.beta]
+repos = {{ code = "{beta['code']}" }}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(DOP_PROJECTS_ENV, str(cfg))
+
+    runs_a = resolve_runs_dir(alpha["code"], policy)
+    runs_b = resolve_runs_dir(beta["code"], policy)
+    lanes_a = resolve_worktrees_dir(alpha["code"], policy)
+    lanes_b = resolve_worktrees_dir(beta["code"], policy)
+    assert runs_a != runs_b
+    assert lanes_a != lanes_b
+    assert runs_a == alpha["code"] / ".dopflow" / "runs"
+    assert runs_b == beta["code"] / ".dopflow" / "runs"
+
+
+def test_cli_project_flag_wins_workflow_default_and_output_names_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alpha = _mk_project_dirs(tmp_path, "alpha")
+    beta = _mk_project_dirs(tmp_path, "beta")
+    _init_git_repo(alpha["code"])
+    _init_git_repo(beta["code"])
+    _minimal_workflow(alpha["workflow"], name="alpha-wf")
+    _minimal_workflow(beta["workflow"], name="beta-wf")
+
+    cfg = tmp_path / "projects.toml"
+    cfg.write_text(
+        f"""\
+[projects.alpha]
+root = "{alpha['root']}"
+folder = "{alpha['code']}"
+runs = ["{alpha['runs']}"]
+lanes = ["{alpha['lanes']}"]
+yard = true
+
+[projects.alpha.repos.code]
+path = "{alpha['code']}"
+workflow = "{alpha['workflow']}"
+
+[projects.beta]
+root = "{beta['root']}"
+folder = "{beta['code']}"
+runs = ["{beta['runs']}"]
+lanes = ["{beta['lanes']}"]
+
+[projects.beta.repos.code]
+path = "{beta['code']}"
+workflow = "{beta['workflow']}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(DOP_PROJECTS_ENV, str(cfg))
+
+    # --project alpha from inside beta wins over beta
+    monkeypatch.chdir(beta["code"])
+    res_paths = runner.invoke(app, ["paths", "--project", "alpha", "--json"])
+    assert res_paths.exit_code == 0, res_paths.output
+    assert json.loads(res_paths.stdout)["runs"] == str(alpha["runs"])
+
+    # dop plan without workflow path takes alpha's workflow and names the project
+    res_plan = runner.invoke(app, ["plan", "--project", "alpha"])
+    assert res_plan.exit_code == 0, res_plan.output
+    assert "Project: alpha" in res_plan.output
+
+    # dop status names the project (even when no runs exist yet)
+    res_status = runner.invoke(app, ["status", "--project", "alpha"])
+    assert res_status.exit_code == 1
+    assert "alpha" in res_status.output
+
+    # dop status --json includes project name
+    res_status_json = runner.invoke(app, ["status", "--project", "alpha", "--json"])
+    assert res_status_json.exit_code == 0, res_status_json.output
+    assert json.loads(res_status_json.stdout)["project"] == "alpha"
+
+    # Outside every listed project: dop run without a workflow path starts nothing and says what to do
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    res_outside = runner.invoke(app, ["run"])
+    assert res_outside.exit_code == 1
+    assert "outside every listed project" in res_outside.output.lower()
+    assert "projects.toml" in res_outside.output
+
+    # Outside every listed project WITH an explicit workflow path works as today
+    standalone_wf = _minimal_workflow(outside / "custom.yaml", name="standalone")
+    res_standalone = runner.invoke(app, ["plan", str(standalone_wf)])
+    assert res_standalone.exit_code == 0, res_standalone.output
+
+    # yard_send_projects lists only projects with yard send enabled
+    catalog = load_projects(cfg)
+    assert [p.name for p in catalog.yard_send_projects()] == ["alpha"]

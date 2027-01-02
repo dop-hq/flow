@@ -129,16 +129,22 @@ class FeedbackFile(BaseModel):
         ]
 
 
-def feedback_path(flag: Path | None, *, repo: Path | None = None, policy_path: Path | None = None) -> Path:
-    """The feedback file: `--feedback`, else `$DOP_FEEDBACK`, else `paths.feedback` of the policy file
-    at `policy_path` (default `{repo}/docs/evaluations/feedback.jsonl`) for `repo` (the current directory
-    without one)."""
+def feedback_path(
+    flag: Path | None,
+    *,
+    repo: Path | None = None,
+    policy_path: Path | None = None,
+    project: str | None = None,
+) -> Path:
+    """The feedback file: `--feedback`, else `$DOP_FEEDBACK`, else the project entry's feedback file,
+    else `paths.feedback` of the policy file at `policy_path` (default `{repo}/docs/evaluations/feedback.jsonl`)
+    for `repo` (the current directory without one)."""
     if flag is not None:
         return flag
     env = os.environ.get(FEEDBACK_ENV)
     if env:
         return Path(env)
-    return resolve_feedback_path(repo if repo is not None else Path.cwd(), policy_path)
+    return resolve_feedback_path(repo if repo is not None else Path.cwd(), policy_path, project=project)
 
 
 def read_feedback(path: Path) -> FeedbackFile | None:

@@ -14,6 +14,7 @@ import glob as globlib
 import os
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,10 +33,17 @@ _PROJECT_KEYS = (
     "checks",
     "automation",
     "handoffs",
+    "evaluations",
+    "feedback",
+    "findings",
+    "audit",
+    "audit_checks",
+    "yard",
     "plugins",
 )
 _REPO_KEYS = ("path", "workflow")
 _BOARD_KEYS = ("board", "repo")
+_YARD_KEYS = ("send", "details")
 
 _LINE_IN_TOML_ERR = re.compile(r"\(at line (\d+)")
 _STRING_LITERAL = re.compile(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'')
@@ -87,6 +95,20 @@ class ProjectBoard:
 
 
 @dataclass(frozen=True)
+class ProjectYard:
+    """Whether `dop yard follow` sends this project's runs to the hosted yard, and with details."""
+
+    send: bool = False
+    details: bool = False
+
+    def to_dict(self) -> dict[str, bool]:
+        return {
+            "send": self.send,
+            "details": self.details,
+        }
+
+
+@dataclass(frozen=True)
 class ProjectEntry:
     """One project in `~/.config/dop/projects.toml`."""
 
@@ -101,6 +123,12 @@ class ProjectEntry:
     automation: tuple[str, ...]
     handoffs: Path | None
     plugins: tuple[str, ...]
+    evaluations: Path | None = None
+    feedback: Path | None = None
+    findings: Path | None = None
+    audit: Path | None = None
+    audit_checks: Path | None = None
+    yard: ProjectYard = ProjectYard()
 
     def runs_dirs(self) -> tuple[Path, ...]:
         """Concrete runs directories, expanding any `*` globs against the filesystem now."""
@@ -113,6 +141,51 @@ class ProjectEntry:
     def check_dirs(self) -> tuple[Path, ...]:
         """Concrete test-run directories, expanding any `*` globs against the filesystem now."""
         return _expand_dir_entries(self.checks)
+
+    def primary_runs_dir(self) -> Path:
+        """Primary writable runs directory: first non-glob entry in `runs`, else `<anchor>/.dopflow/runs`."""
+        for entry in self.runs:
+            if not _has_glob(entry):
+                return Path(entry)
+        return (self.root or self.folder) / ".dopflow" / "runs"
+
+    def primary_lanes_dir(self) -> Path:
+        """Primary writable lanes directory: first non-glob entry in `lanes`, else `<anchor>/.dopflow/worktrees`."""
+        for entry in self.lanes:
+            if not _has_glob(entry):
+                return Path(entry)
+        return (self.root or self.folder) / ".dopflow" / "worktrees"
+
+    def feedback_path(self) -> Path | None:
+        """Configured feedback file, or `<evaluations>/feedback.jsonl` when `evaluations` is set."""
+        if self.feedback is not None:
+            return self.feedback
+        if self.evaluations is not None:
+            return self.evaluations / "feedback.jsonl"
+        return None
+
+    def repo_for_path(self, target: Path, *, main: Path | None = None) -> ProjectRepo | None:
+        """The repository of this project holding `target` or its main checkout `main`, deepest first."""
+        resolved_target = target.resolve()
+        resolved_main = main.resolve() if main is not None else None
+        best: tuple[int, ProjectRepo] | None = None
+        for repo in self.repos:
+            repo_root = repo.path.resolve()
+            if resolved_target.is_relative_to(repo_root) or (
+                resolved_main is not None and resolved_main.is_relative_to(repo_root)
+            ):
+                depth = len(repo_root.parts)
+                if best is None or depth > best[0]:
+                    best = (depth, repo)
+        return best[1] if best is not None else None
+
+    def default_repo(self) -> ProjectRepo | None:
+        """The repository matching `folder`, or the sole repository of the project, else None."""
+        folder_root = self.folder.resolve()
+        for repo in self.repos:
+            if repo.path.resolve() == folder_root:
+                return repo
+        return self.repos[0] if len(self.repos) == 1 else None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,8 +202,26 @@ class ProjectEntry:
             "checks_patterns": list(self.checks),
             "automation": list(self.automation),
             "handoffs": str(self.handoffs) if self.handoffs is not None else None,
+            "evaluations": str(self.evaluations) if self.evaluations is not None else None,
+            "feedback": str(self.feedback_path()) if self.feedback_path() is not None else None,
+            "findings": str(self.findings) if self.findings is not None else None,
+            "audit": str(self.audit) if self.audit is not None else None,
+            "audit_checks": str(self.audit_checks) if self.audit_checks is not None else None,
+            "yard": self.yard.to_dict(),
             "plugins": list(self.plugins),
         }
+
+
+@dataclass(frozen=True)
+class ResolvedProject:
+    """A project matched from `projects.toml`, together with the repository matched inside it."""
+
+    project: ProjectEntry
+    repo: ProjectRepo | None = None
+
+    @property
+    def name(self) -> str:
+        return self.project.name
 
 
 @dataclass(frozen=True)
@@ -150,6 +241,52 @@ class ProjectsCatalog:
         for project in self.projects:
             if project.name == name:
                 return project
+        return None
+
+    def yard_send_projects(self) -> tuple[ProjectEntry, ...]:
+        """Projects whose entry allows `dop yard follow` to send runs."""
+        return tuple(project for project in self.projects if project.yard.send)
+
+    def resolve(
+        self,
+        cwd: Path | None = None,
+        *,
+        project_name: str | None = None,
+        main_checkout_fn: Callable[[Path], Path] | None = None,
+    ) -> ResolvedProject | None:
+        """Resolve a project from `--project NAME` (which wins) or from `cwd` (including subfolders and linked worktrees)."""
+        target = (cwd if cwd is not None else Path.cwd()).resolve()
+        main = main_checkout_fn(target).resolve() if main_checkout_fn is not None else target
+
+        if project_name is not None:
+            project = self.by_name(project_name)
+            if project is None:
+                known = ", ".join(self.names())
+                raise ProjectsError(self.path, f"unknown project '{project_name}' (known projects: {known})")
+            repo = project.repo_for_path(target, main=main) or project.default_repo()
+            return ResolvedProject(project=project, repo=repo)
+
+        best_repo: tuple[int, ProjectEntry, ProjectRepo] | None = None
+        for project in self.projects:
+            if (repo := project.repo_for_path(target, main=main)) is not None:
+                depth = len(repo.path.resolve().parts)
+                if best_repo is None or depth > best_repo[0]:
+                    best_repo = (depth, project, repo)
+        if best_repo is not None:
+            return ResolvedProject(project=best_repo[1], repo=best_repo[2])
+
+        best_anchor: tuple[int, ProjectEntry] | None = None
+        for project in self.projects:
+            for anchor in (project.folder, project.root):
+                if anchor is None:
+                    continue
+                anchor_root = anchor.resolve()
+                if target.is_relative_to(anchor_root) or main.is_relative_to(anchor_root):
+                    depth = len(anchor_root.parts)
+                    if best_anchor is None or depth > best_anchor[0]:
+                        best_anchor = (depth, project)
+        if best_anchor is not None:
+            return ResolvedProject(project=best_anchor[1], repo=None)
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -192,6 +329,32 @@ def load_projects(path: Path | None = None, *, check_exists: bool = True) -> Pro
         raise ProjectsError(target, f"cannot read file: {exc}") from exc
 
     return parse_projects(raw_text, path=target, check_exists=check_exists)
+
+
+def resolve_project(
+    cwd: Path | None = None,
+    *,
+    project_name: str | None = None,
+    path: Path | None = None,
+    main_checkout_fn: Callable[[Path], Path] | None = None,
+) -> ResolvedProject | None:
+    """Resolve the active project from `projects.toml`, or None when outside every listed project.
+
+    When `project_name` is given (`--project NAME`), it wins over `cwd` and raises `ProjectsError`
+    if `projects.toml` does not exist or does not list that project. When `project_name` is None and
+    `projects.toml` does not exist, returns None.
+    """
+    target = projects_path(path)
+    if not target.is_file():
+        if project_name is not None:
+            raise ProjectsError(target, f"cannot select project '{project_name}': projects file does not exist")
+        return None
+    catalog = load_projects(target, check_exists=False)
+    if main_checkout_fn is None:
+        from dopflow.paths import main_checkout
+
+        main_checkout_fn = main_checkout
+    return catalog.resolve(cwd, project_name=project_name, main_checkout_fn=main_checkout_fn)
 
 
 def parse_projects(raw_text: str, *, path: Path, check_exists: bool = True) -> ProjectsCatalog:
@@ -274,6 +437,33 @@ def parse_projects(raw_text: str, *, path: Path, check_exists: bool = True) -> P
             handoffs_raw = _expect_str(raw_entry["handoffs"], (*section, "handoffs"), index, path)
             handoffs_path = _check_dir(handoffs_raw, (*section, "handoffs"), index, path, check_exists=check_exists)
 
+        evaluations_path: Path | None = None
+        if "evaluations" in raw_entry:
+            eval_raw = _expect_str(raw_entry["evaluations"], (*section, "evaluations"), index, path)
+            evaluations_path = _check_dir(eval_raw, (*section, "evaluations"), index, path, check_exists=check_exists)
+
+        feedback_path: Path | None = None
+        if "feedback" in raw_entry:
+            fb_raw = _expect_str(raw_entry["feedback"], (*section, "feedback"), index, path)
+            feedback_path = _check_file_path(fb_raw, (*section, "feedback"), index, path, check_exists=check_exists)
+
+        findings_path: Path | None = None
+        if "findings" in raw_entry:
+            fn_raw = _expect_str(raw_entry["findings"], (*section, "findings"), index, path)
+            findings_path = _check_file_path(fn_raw, (*section, "findings"), index, path, check_exists=check_exists)
+
+        audit_path: Path | None = None
+        if "audit" in raw_entry:
+            au_raw = _expect_str(raw_entry["audit"], (*section, "audit"), index, path)
+            audit_path = _check_dir(au_raw, (*section, "audit"), index, path, check_exists=check_exists)
+
+        audit_checks_path: Path | None = None
+        if "audit_checks" in raw_entry:
+            ac_raw = _expect_str(raw_entry["audit_checks"], (*section, "audit_checks"), index, path)
+            audit_checks_path = _check_dir(ac_raw, (*section, "audit_checks"), index, path, check_exists=check_exists)
+
+        yard_cfg = _parse_yard(raw_entry.get("yard"), (*section, "yard"), index, path)
+
         plugins = _parse_string_list(raw_entry.get("plugins", []), (*section, "plugins"), index, path, unique=True)
 
         entries.append(
@@ -289,6 +479,12 @@ def parse_projects(raw_text: str, *, path: Path, check_exists: bool = True) -> P
                 automation=automation,
                 handoffs=handoffs_path,
                 plugins=plugins,
+                evaluations=evaluations_path,
+                feedback=feedback_path,
+                findings=findings_path,
+                audit=audit_path,
+                audit_checks=audit_checks_path,
+                yard=yard_cfg,
             )
         )
 
@@ -456,6 +652,49 @@ def _expand_dir_entries(entries: tuple[str, ...]) -> tuple[Path, ...]:
                 seen.add(candidate)
                 result.append(candidate)
     return tuple(result)
+
+
+def _has_glob(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def _parse_yard(
+    raw: Any,
+    key_path: tuple[str, ...],
+    index: _TomlLineIndex,
+    path: Path,
+) -> ProjectYard:
+    if raw is None:
+        return ProjectYard()
+    if isinstance(raw, bool):
+        return ProjectYard(send=raw, details=False)
+    if isinstance(raw, dict):
+        _check_keys(raw, _YARD_KEYS, key_path, index, path)
+        send = raw.get("send", False)
+        details = raw.get("details", False)
+        if not isinstance(send, bool):
+            raise ProjectsError(path, f"{_dot((*key_path, 'send'))}: expected true or false", line=index.line_of((*key_path, "send")))
+        if not isinstance(details, bool):
+            raise ProjectsError(path, f"{_dot((*key_path, 'details'))}: expected true or false", line=index.line_of((*key_path, "details")))
+        return ProjectYard(send=send, details=details)
+    raise ProjectsError(path, f"{_dot(key_path)}: expected true, false, or a table with `send` / `details`", line=index.line_of(key_path))
+
+
+def _check_file_path(
+    raw: str,
+    key_path: tuple[str, ...],
+    index: _TomlLineIndex,
+    path: Path,
+    *,
+    check_exists: bool,
+) -> Path:
+    line = index.value_line(key_path, raw) or index.line_of(key_path)
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute():
+        raise ProjectsError(path, f"{_dot(key_path)}: path must be absolute or start with `~`: {raw}", line=line)
+    if check_exists and not expanded.parent.is_dir():
+        raise ProjectsError(path, f"folder does not exist: {expanded.parent}", line=line)
+    return expanded
 
 
 def _check_dir(
