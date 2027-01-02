@@ -699,6 +699,7 @@ class NodeMixin(EngineHost):
                     "DOP_LANE": ws.lane,
                     RUN_ENV: journal.run_id,
                     "TMPDIR": str(tmp_dir),
+                    **({"DOP_POLICY": str(self.policy_path.resolve())} if self.policy_path is not None else {}),
                     **_deprecated_env(task.id),
                 }
                 meta_file = Path(exec_env.setdefault(EXEC_META_FILE_ENV, str(meta_path)))

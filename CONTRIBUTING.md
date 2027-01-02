@@ -10,8 +10,8 @@ Thank you for contributing to `dopflow`. Read [AGENTS.md](https://github.com/dop
 uv sync
 ```
 
-The repository is a uv workspace: `uv sync` installs `dopflow` and the adapter distributions under `packages/` (`dopflow-claude`, `dopflow-agy`, `dopflow-yaml`, `dopflow-backlog-md`, `dopflow-git-worktree`, `dopflow-dir`, each with its own `pyproject.toml`, tests and fixtures) in editable mode.
-`uv run pytest` runs the core tests (against fake providers) and all six adapter suites, including the contract test kits.
+The repository is a uv workspace: `uv sync` installs `dopflow` and the eight adapter and plugin distributions under `packages/` (`dopflow-claude`, `dopflow-agy`, `dopflow-yaml`, `dopflow-backlog-md`, `dopflow-git-worktree`, `dopflow-dir`, `dopflow-pm`, `dopflow-pr-live`, each with its own `pyproject.toml`, tests and fixtures) in editable mode.
+`uv run pytest` runs the core tests (against fake providers) and all eight package suites, including the contract test kits.
 
 Verify your environment with a static workflow check:
 

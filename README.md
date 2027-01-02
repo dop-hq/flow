@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dop-hq/flow/actions/workflows/ci.yml/badge.svg)](https://github.com/dop-hq/flow/actions/workflows/ci.yml)
 
-**Deterministic Orchestration Pipeline** for coding agents.
+**Workflow orchestrator for the Deterministic Orchestration Platform (`dop`).**
 
 > Deterministic orchestration for nondeterministic colleagues.
 
@@ -37,7 +37,7 @@ dopflow ships no prices: they change, and they belong to your policy ([Policy](d
 <!-- --8<-- [start:quickstart] -->
 ## Installation
 
-Every runner adapter, task provider and workspace provider is a distribution of its own, installed through an extra of `dopflow` (`claude`, `agy`, `yaml`, `backlog-md`, `git-worktree`, `dir`, or `all`).
+Every runner adapter, task provider, workspace provider and companion plugin is a distribution of its own, installed through an extra of `dopflow` (`claude`, `agy`, `yaml`, `backlog-md`, `git-worktree`, `dir`, `pm`, `pr-live`, or `all`).
 `dopflow` depends on `dopflow-yaml` and `dopflow-dir`, so every install has a task provider and a plain-directory workspace, and no runner harness.
 
 ```bash
@@ -47,7 +47,7 @@ uv tool install dopflow                                    # core with yaml and 
 ```
 
 A `dop run` whose workflow needs a provider that is not installed — including `git-worktree` inside a git repository — stops before its first node and names the extra to install.
-To work on dopflow itself, `uv sync` in a clone installs the core and all six adapter packages from `packages/`.
+To work on dopflow itself, `uv sync` in a clone installs the core and all eight packages from `packages/`.
 
 ## Quickstart
 
